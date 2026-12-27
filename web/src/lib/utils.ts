@@ -5,8 +5,11 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
 }
 
-export function formatRelativeTime(isoString: string): string {
-  const diffMs = Date.now() - new Date(isoString).getTime()
+export function formatRelativeTime(isoString?: string | null): string {
+  if (!isoString) return '-'
+  const ts = new Date(isoString).getTime()
+  if (Number.isNaN(ts)) return '-'
+  const diffMs = Date.now() - ts
   const mins = Math.max(0, Math.floor(diffMs / 60000))
   if (mins < 1) return '刚刚'
   if (mins < 60) return `${mins} 分钟前`
@@ -15,8 +18,10 @@ export function formatRelativeTime(isoString: string): string {
   return `${Math.floor(hours / 24)} 天前`
 }
 
-export function formatTimeShort(isoString: string): string {
+export function formatTimeShort(isoString?: string | null): string {
+  if (!isoString) return '-'
   const d = new Date(isoString)
+  if (Number.isNaN(d.getTime())) return '-'
   return d.toLocaleTimeString('zh-CN', {
     hour: '2-digit',
     minute: '2-digit',
@@ -24,8 +29,10 @@ export function formatTimeShort(isoString: string): string {
   })
 }
 
-export function formatDateTime(isoString: string): string {
+export function formatDateTime(isoString?: string | null): string {
+  if (!isoString) return '-'
   const d = new Date(isoString)
+  if (Number.isNaN(d.getTime())) return '-'
   return d.toLocaleString('zh-CN', {
     month: '2-digit',
     day: '2-digit',

@@ -495,6 +495,9 @@ func (h *AdminHandler) UpdateChannel(c *gin.Context) {
 	updates := map[string]any{}
 	if req.ProbeEnabled != nil {
 		updates["probe_enabled"] = *req.ProbeEnabled
+		if *req.ProbeEnabled && ch.LastStatus == "skipped" {
+			updates["last_status"] = "pending"
+		}
 	}
 	if req.ExcludedFromPublic != nil {
 		updates["excluded_from_public"] = *req.ExcludedFromPublic

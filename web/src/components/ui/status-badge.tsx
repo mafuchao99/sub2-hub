@@ -2,15 +2,12 @@ import { cn } from '@/lib/utils'
 import type { LineStatus, ProbeVerdict, UpstreamStatus } from '@/types/monitor'
 
 interface StatusBadgeProps {
-  status: LineStatus | UpstreamStatus | ProbeVerdict | 'isolated'
+  status: LineStatus | UpstreamStatus | ProbeVerdict | 'isolated' | string
   size?: 'sm' | 'md'
   pulse?: boolean
 }
 
-const CONFIG: Record<
-  StatusBadgeProps['status'],
-  { label: string; dot: string; pill: string }
-> = {
+const CONFIG: Record<string, { label: string; dot: string; pill: string }> = {
   healthy: {
     label: '满血正常',
     dot: 'bg-emerald-500',
@@ -51,6 +48,11 @@ const CONFIG: Record<
     dot: 'bg-slate-500',
     pill: 'bg-slate-500/15 text-slate-600 dark:text-slate-300 border-slate-500/30',
   },
+  pending: {
+    label: '待首次探测',
+    dot: 'bg-sky-500',
+    pill: 'bg-sky-500/10 text-sky-700 dark:text-sky-300 border-sky-500/25',
+  },
   skipped: {
     label: '已过滤 · 不探测',
     dot: 'bg-slate-400',
@@ -63,12 +65,21 @@ const CONFIG: Record<
   },
 }
 
+const FALLBACK_META = {
+  label: '未知状态',
+  dot: 'bg-slate-400',
+  pill: 'bg-slate-500/10 text-slate-600 dark:text-slate-300 border-slate-500/25',
+}
+
 export function StatusBadge({
   status,
   size = 'sm',
   pulse = false,
 }: StatusBadgeProps) {
-  const item = CONFIG[status]
+  const item = CONFIG[status] ?? {
+    ...FALLBACK_META,
+    label: status || FALLBACK_META.label,
+  }
   return (
     <span
       className={cn(
@@ -96,11 +107,16 @@ export function StatusBadge({
 }
 
 export function ScorePill({ score }: { score: number }) {
+  const safe = Number.isFinite(score) ? score : 0
   const color =
-    score >= 90
+    safe >= 90
       ? 'text-emerald-600 dark:text-emerald-400'
-      : score >= 75
+      : safe >= 75
         ? 'text-amber-600 dark:text-amber-400'
         : 'text-rose-600 dark:text-rose-400'
-  return <span className={cn('font-semibold tabular-nums', color)}>{score.toFixed(1)}</span>
+  return (
+    <span className={cn('font-semibold tabular-nums', color)}>
+      {safe.toFixed(1)}
+    </span>
+  )
 }

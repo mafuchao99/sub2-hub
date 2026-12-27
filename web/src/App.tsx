@@ -175,6 +175,10 @@ export function App() {
   const [probeRuns, setProbeRuns] = useState<ProbeRunRecord[]>(
     allowDemoFallback ? INITIAL_PROBE_RUNS : []
   )
+  const [actionBanner, setActionBanner] = useState<{
+    type: 'ok' | 'err'
+    text: string
+  } | null>(null)
   const [probingChannelId, setProbingChannelId] = useState<number | null>(null)
 
   useEffect(() => {
@@ -431,15 +435,29 @@ export function App() {
     if (!group || !channel) return
 
     setProbingChannelId(channelId)
+    setActionBanner(null)
     try {
       if (isLiveBackend && adminToken) {
-        await hubApi.triggerChannelProbe(adminToken, channelId, suite)
+        const res = await hubApi.triggerChannelProbe(
+          adminToken,
+          channelId,
+          suite
+        )
         await loadLiveAdmin(adminToken)
+        setActionBanner({
+          type: res.verdict === 'pass' ? 'ok' : 'err',
+          text: `${channel.name}（${suite === 'panda' ? '熊猫创作' : '糖果答题'}）完成：判定 ${res.verdict} · 得分 ${res.totalScore} · 思考 ${res.reasoningTokens} tok${res.errorMessage ? ` · ${res.errorMessage}` : ''}`,
+        })
         return
       }
       await new Promise((r) => setTimeout(r, 600))
       const newRun = generateSimulatedChannelProbe(group, channel)
       setProbeRuns((prev) => [newRun, ...prev])
+    } catch (err) {
+      setActionBanner({
+        type: 'err',
+        text: `触发探测失败：${err instanceof Error ? err.message : String(err)}`,
+      })
     } finally {
       setProbingChannelId(null)
     }
@@ -546,6 +564,28 @@ export function App() {
               退出纯净嵌入预览
             </button>
           )}
+        </div>
+      )}
+
+      {actionBanner && viewMode === 'admin' && (
+        <div className='mx-auto max-w-7xl px-4 pt-3 lg:px-6'>
+          <div
+            className={cn(
+              'flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs',
+              actionBanner.type === 'ok'
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+            )}
+          >
+            <span>{actionBanner.text}</span>
+            <button
+              type='button'
+              onClick={() => setActionBanner(null)}
+              className='shrink-0 underline opacity-80 hover:opacity-100'
+            >
+              关闭
+            </button>
+          </div>
         </div>
       )}
 

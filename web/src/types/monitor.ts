@@ -8,6 +8,7 @@ export type UpstreamStatus =
   | 'suspected_degraded'
   | 'offline'
   | 'skipped'
+  | 'pending'
 export type LineStatus = 'healthy' | 'degraded' | 'unhealthy'
 export type ScheduleMode = 'interval' | 'window' | 'fixed_times'
 export type AccountType = 'apikey' | 'api_key' | 'upstream' | 'oauth'

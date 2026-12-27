@@ -15,6 +15,7 @@ services:
       - sub2_hub_data:/app/data
     networks:
       - shared_net
+      - sub2_net
     deploy:
       resources:
         limits:
@@ -26,5 +27,9 @@ volumes:
 networks:
   shared_net:
     external: true
-    # 与 /opt/new-api-plus 的 Docker 网络保持一致，使 sub2-hub 可内网访问 postgres 与 sub2api-postgres
-    name: ${EXTERNAL_DOCKER_NETWORK:-new-api-plus_default}
+    # new-api / postgres 所在的 Docker 网络名
+    name: ${EXTERNAL_DOCKER_NETWORK:-new-api-plus_new-api-network}
+  sub2_net:
+    external: true
+    # sub2api / sub2api-postgres 所在的 Docker 网络名（若与 shared_net 同网则填相同网络名即可）
+    name: ${SUB2_DOCKER_NETWORK:-deploy_sub2api-network}

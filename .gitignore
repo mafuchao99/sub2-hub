@@ -1,0 +1,27 @@
+# Environment & secrets (NEVER commit real credentials)
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Frontend dependencies & build outputs
+web/node_modules/
+web/dist/
+
+# Backend runtime data, SQLite databases & built binaries
+backend/data/
+backend/sub2-hub
+backend/server
+*.db
+*.db-shm
+*.db-wal
+
+# Embedded frontend build artifacts (keep placeholder index.html so `go test ./...` works on fresh clone)
+backend/webdist/dist/static/
+backend/webdist/dist/favicon*

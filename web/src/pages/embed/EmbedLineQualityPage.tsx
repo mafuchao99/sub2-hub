@@ -1,0 +1,724 @@
+import {
+  ArrowUpRight,
+  Brain,
+  Candy,
+  CheckCircle2,
+  Eye,
+  Layers,
+  Palette,
+  ShieldCheck,
+  Sparkles,
+} from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import {
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  YAxis,
+} from 'recharts'
+import { PandaArtworkCanvas } from '@/components/panda/PandaArtworkCanvas'
+import { PandaArtworkModal } from '@/components/panda/PandaArtworkModal'
+import { StatusBadge } from '@/components/ui/status-badge'
+import { cn } from '@/lib/utils'
+import type {
+  PandaArtworkSample,
+  PublicVirtualLineSummary,
+  SuiteCheckRecord,
+} from '@/types/monitor'
+import { ModelDetailDrawer } from './ModelDetailDrawer'
+
+interface EmbedLineQualityPageProps {
+  lines: PublicVirtualLineSummary[]
+  embedded?: boolean
+}
+
+type TimelineSuiteTab = 'candy' | 'panda'
+
+export function EmbedLineQualityPage({
+  lines,
+  embedded = false,
+}: EmbedLineQualityPageProps) {
+  const [selectedSlug, setSelectedSlug] = useState<string>(
+    lines[0]?.slug ?? ''
+  )
+  const [activeSuite, setActiveSuite] = useState<TimelineSuiteTab>('candy')
+  const [selectedSampleId, setSelectedSampleId] = useState<string>('')
+  const [hoveredDot, setHoveredDot] = useState<{
+    record: SuiteCheckRecord
+    index: number
+  } | null>(null)
+  const [previewArtwork, setPreviewArtwork] =
+    useState<PandaArtworkSample | null>(null)
+  const [detailOpen, setDetailOpen] = useState(false)
+
+  const activeLine = useMemo(
+    () => lines.find((l) => l.slug === selectedSlug) ?? lines[0] ?? null,
+    [lines, selectedSlug]
+  )
+
+  const activeModel = activeLine?.models[0] ?? null
+
+  useEffect(() => {
+    if (activeModel?.pandaSamples[0]) {
+      setSelectedSampleId(activeModel.pandaSamples[0].id)
+    }
+  }, [activeLine?.slug, activeModel?.model, activeModel?.pandaSamples.length])
+
+  if (!activeLine || !activeModel) {
+    return (
+      <div className='mx-auto max-w-5xl px-4 py-12 text-center text-sm text-slate-500'>
+        暂无已公开的企业线路观测对象，请在管理后台配置数据源、同步分组并开启对外展示。
+      </div>
+    )
+  }
+
+  const activeTimeline =
+    activeSuite === 'candy'
+      ? activeModel.candyTimeline60
+      : activeModel.pandaTimeline60
+
+  const selectedSample =
+    activeModel.pandaSamples.find((s) => s.id === selectedSampleId) ??
+    activeModel.pandaSamples[0] ??
+    null
+
+  const firstTrendTime = activeModel.qualityTrend24[0]?.time ?? '--:--'
+  const lastTrendTime =
+    activeModel.qualityTrend24[activeModel.qualityTrend24.length - 1]?.time ??
+    '--:--'
+
+  return (
+    <div
+      className={cn(
+        'mx-auto w-full max-w-5xl space-y-7',
+        embedded ? 'px-4 py-5 sm:px-6' : 'px-4 py-7 sm:px-6'
+      )}
+    >
+      {/* 顶部观测对象标题区 */}
+      <header className='flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between'>
+        <div className='space-y-2'>
+          <div className='text-muted-copy text-xs font-medium tracking-wide'>
+            当前观测对象
+          </div>
+          <div className='flex flex-wrap items-center gap-3'>
+            <h1 className='text-2xl font-bold tracking-tight sm:text-[28px]'>
+              {activeLine.name}
+            </h1>
+            <StatusBadge status={activeLine.status} size='md' pulse />
+          </div>
+          <div className='flex flex-wrap items-center gap-2 pt-0.5'>
+            <span className='bg-muted-surface text-foreground rounded-md border px-2 py-0.5 text-xs font-medium'>
+              {activeLine.badge}
+            </span>
+            <span className='text-muted-copy font-mono text-xs'>
+              {activeModel.model}
+            </span>
+            <span className='text-muted-copy hidden text-xs sm:inline'>·</span>
+            <span className='text-muted-copy hidden text-xs sm:inline'>
+              reasoning: {activeModel.reasoningEffort} · 多节点冗余守护
+            </span>
+          </div>
+        </div>
+
+        {lines.length > 1 && (
+          <div className='bg-muted-surface inline-flex self-start rounded-xl border p-1 sm:self-auto'>
+            {lines.map((line) => (
+              <button
+                key={line.slug}
+                type='button'
+                onClick={() => setSelectedSlug(line.slug)}
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all',
+                  line.slug === activeLine.slug
+                    ? 'bg-card-surface text-foreground shadow-xs'
+                    : 'text-muted-copy hover:text-foreground'
+                )}
+              >
+                <Layers className='h-3.5 w-3.5 text-emerald-500' />
+                {line.name}
+              </button>
+            ))}
+          </div>
+        )}
+      </header>
+
+      {/* Hero 双列观测区：左「满血综合指数曲线」，右「糖果答题 + 熊猫创作」 */}
+      <section className='grid gap-4 lg:grid-cols-2'>
+        <div className='bg-card-surface flex flex-col justify-between rounded-2xl border p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]'>
+          <div>
+            <div className='flex items-center justify-between text-xs'>
+              <span className='text-muted-copy inline-flex items-center gap-1.5 font-medium'>
+                <Sparkles className='h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400' />
+                满血综合指数
+              </span>
+              <span className='text-muted-copy'>防降智双维核验</span>
+            </div>
+
+            <div className='mt-3 flex flex-wrap items-end justify-between gap-3'>
+              <div className='flex items-baseline gap-2.5'>
+                <span className='text-4xl font-bold tracking-tight tabular-nums text-emerald-600 dark:text-emerald-400'>
+                  {activeModel.recentAvgScore.toFixed(1)}
+                </span>
+                <div className='leading-tight'>
+                  <div className='text-muted-copy text-xs font-medium'>分</div>
+                  <div className='text-muted-copy text-[11px]'>
+                    近 5 次核验均值
+                  </div>
+                </div>
+              </div>
+
+              <div className='flex flex-wrap items-center gap-1.5 text-[11px]'>
+                <span className='inline-flex items-center gap-1 rounded-full border border-emerald-500/20 bg-emerald-500/8 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-400'>
+                  <Brain className='h-3 w-3' />
+                  思考链 {activeModel.reasoningIntegrityRate}%
+                </span>
+                <span className='bg-muted-surface text-muted-copy inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium'>
+                  <ShieldCheck className='h-3 w-3 text-emerald-500' />
+                  指纹一致 {activeModel.modelConsistencyRate}%
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className='mt-4'>
+            <div className='h-24 w-full'>
+              {activeModel.qualityTrend24.length > 0 ? (
+                <ResponsiveContainer width='100%' height='100%'>
+                  <LineChart
+                    data={activeModel.qualityTrend24}
+                    margin={{ top: 8, right: 6, left: 6, bottom: 4 }}
+                  >
+                    <YAxis domain={[70, 100]} hide />
+                    <Tooltip
+                      cursor={{ stroke: 'rgba(16,185,129,0.25)', strokeWidth: 1 }}
+                      content={({ active, payload }) => {
+                        if (!active || !payload?.length) return null
+                        const d = payload[0].payload as {
+                          time: string
+                          score: number
+                          reasoningTokens: number
+                        }
+                        return (
+                          <div className='bg-card-surface rounded-lg border px-2.5 py-1.5 text-[11px] shadow-md'>
+                            <div className='font-medium'>{d.time}</div>
+                            <div className='text-emerald-600 dark:text-emerald-400'>
+                              综合指数：{d.score} 分
+                            </div>
+                            <div className='text-muted-copy'>
+                              思考深度：{d.reasoningTokens} tokens
+                            </div>
+                          </div>
+                        )
+                      }}
+                    />
+                    <Line
+                      type='monotone'
+                      dataKey='score'
+                      stroke='#0d9488'
+                      strokeWidth={2}
+                      dot={{
+                        r: 2.5,
+                        fill: '#0d9488',
+                        stroke: '#ffffff',
+                        strokeWidth: 1,
+                      }}
+                      activeDot={{
+                        r: 4.5,
+                        fill: '#10b981',
+                        stroke: '#ffffff',
+                        strokeWidth: 1.5,
+                      }}
+                    />
+                  </LineChart>
+                </ResponsiveContainer>
+              ) : (
+                <div className='text-muted-copy flex h-full items-center justify-center text-xs'>
+                  等待首次探测完成生成走势曲线
+                </div>
+              )}
+            </div>
+
+            <div className='text-muted-copy mt-1 flex items-center justify-between text-[11px] tabular-nums'>
+              <span>{firstTrendTime}</span>
+              <span>
+                最近 {activeModel.qualityTrend24.length} 次 · {lastTrendTime}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* 右侧堆叠双卡：糖果答题 + 熊猫创作 */}
+        <div className='flex flex-col justify-between gap-3'>
+          <div className='grid flex-1 gap-3'>
+            <div
+              role='button'
+              tabIndex={0}
+              onClick={() => setActiveSuite('candy')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') setActiveSuite('candy')
+              }}
+              className={cn(
+                'bg-card-surface group flex cursor-pointer items-center justify-between rounded-2xl border px-5 py-4 transition-all',
+                activeSuite === 'candy'
+                  ? 'border-amber-500/45 shadow-xs'
+                  : 'hover:border-slate-300 dark:hover:border-slate-700'
+              )}
+            >
+              <div className='flex items-center gap-3.5'>
+                <div className='flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400'>
+                  <Candy className='h-5 w-5' />
+                </div>
+                <div>
+                  <div className='flex items-center gap-2'>
+                    <span className='text-sm font-semibold'>糖果答题</span>
+                    <span className='bg-muted-surface text-muted-copy rounded border px-1.5 py-0.5 font-mono text-[10px]'>
+                      动态逻辑
+                    </span>
+                  </div>
+                  <div className='text-muted-copy mt-0.5 text-xs tabular-nums'>
+                    {activeModel.candyPassCount} / {activeModel.candyTotalCount}{' '}
+                    次正常 · 每次随机参数防缓存
+                  </div>
+                </div>
+              </div>
+
+              <div className='text-right'>
+                <div className='text-2xl font-bold tracking-tight tabular-nums'>
+                  {activeModel.logicPassRate}
+                  <span className='text-muted-copy ml-0.5 text-xs font-medium'>
+                    %
+                  </span>
+                </div>
+                <button
+                  type='button'
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setDetailOpen(true)
+                  }}
+                  className='text-muted-copy hover:text-foreground mt-0.5 inline-flex items-center gap-0.5 text-[11px] underline-offset-2 hover:underline'
+                >
+                  看最新原题
+                  <ArrowUpRight className='h-3 w-3' />
+                </button>
+              </div>
+            </div>
+
+            <div
+              role='button'
+              tabIndex={0}
+              onClick={() => setActiveSuite('panda')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') setActiveSuite('panda')
+              }}
+              className={cn(
+                'bg-card-surface group flex cursor-pointer items-center justify-between rounded-2xl border px-5 py-4 transition-all',
+                activeSuite === 'panda'
+                  ? 'border-indigo-500/45 shadow-xs'
+                  : 'hover:border-slate-300 dark:hover:border-slate-700'
+              )}
+            >
+              <div className='flex items-center gap-3.5'>
+                <div className='flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-indigo-500/30 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400'>
+                  <Palette className='h-5 w-5' />
+                </div>
+                <div>
+                  <div className='flex items-center gap-2'>
+                    <span className='text-sm font-semibold'>熊猫创作</span>
+                    <span className='bg-muted-surface text-muted-copy rounded border px-1.5 py-0.5 font-mono text-[10px]'>
+                      SVG + 视觉裁判
+                    </span>
+                  </div>
+                  <div className='text-muted-copy mt-0.5 text-xs tabular-nums'>
+                    {activeModel.pandaPassCount} / {activeModel.pandaTotalCount}{' '}
+                    次正常
+                    {activeModel.pandaFailCount > 0
+                      ? ` · ${activeModel.pandaFailCount} 次未通过`
+                      : ''}
+                  </div>
+                </div>
+              </div>
+
+              <div className='text-right'>
+                <div className='text-2xl font-bold tracking-tight tabular-nums'>
+                  {activeModel.pandaPassRate}
+                  <span className='text-muted-copy ml-0.5 text-xs font-medium'>
+                    %
+                  </span>
+                </div>
+                <button
+                  type='button'
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    document
+                      .getElementById('panda-gallery')
+                      ?.scrollIntoView({ behavior: 'smooth' })
+                  }}
+                  className='text-muted-copy hover:text-foreground mt-0.5 inline-flex items-center gap-0.5 text-[11px] underline-offset-2 hover:underline'
+                >
+                  看生成作品
+                  <ArrowUpRight className='h-3 w-3' />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className='text-muted-copy flex flex-wrap items-center justify-between gap-2 px-1 text-[11px]'>
+            <span className='inline-flex items-center gap-1.5'>
+              <span className='h-1.5 w-1.5 rounded-full bg-emerald-500' />
+              自动观测已开启 · 仅校验满血智能（连通与延迟见「性能健康」）
+            </span>
+            <span className='tabular-nums'>
+              平均思考 {activeModel.avgReasoningTokens} tokens
+            </span>
+          </div>
+        </div>
+      </section>
+
+      {/* 01 检测时间线 */}
+      <section className='space-y-3 border-t pt-6'>
+        <div className='flex items-center justify-between'>
+          <div className='flex items-center gap-2'>
+            <span className='text-muted-copy font-mono text-xs'>01</span>
+            <h2 className='text-sm font-semibold'>检测时间线</h2>
+          </div>
+          <span className='text-muted-copy text-xs'>
+            最近 {activeTimeline.length} 次
+          </span>
+        </div>
+
+        <div className='flex flex-wrap items-center justify-between gap-3'>
+          <div className='bg-muted-surface inline-flex rounded-xl border p-1'>
+            <button
+              type='button'
+              onClick={() => setActiveSuite('candy')}
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-all',
+                activeSuite === 'candy'
+                  ? 'bg-card-surface text-foreground shadow-xs'
+                  : 'text-muted-copy hover:text-foreground'
+              )}
+            >
+              <Candy className='h-3.5 w-3.5 text-amber-500' />
+              糖果答题
+            </button>
+            <button
+              type='button'
+              onClick={() => setActiveSuite('panda')}
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-all',
+                activeSuite === 'panda'
+                  ? 'bg-card-surface text-foreground shadow-xs'
+                  : 'text-muted-copy hover:text-foreground'
+              )}
+            >
+              <Palette className='h-3.5 w-3.5 text-indigo-500' />
+              熊猫创作
+            </button>
+          </div>
+
+          <span className='text-muted-copy text-xs'>
+            {activeSuite === 'candy'
+              ? activeModel.scheduleSummary
+              : activeModel.pandaScheduleSummary}
+          </span>
+        </div>
+
+        <div className='bg-card-surface relative rounded-2xl border p-4 sm:p-5'>
+          <div className='relative'>
+            {activeTimeline.length > 0 ? (
+              <div className='grid grid-cols-15 gap-1.5 sm:grid-cols-30'>
+                {activeTimeline.map((item, idx) => {
+                  const blockColor =
+                    item.status === 'pass'
+                      ? 'bg-emerald-500/85 hover:bg-emerald-400'
+                      : item.status === 'fail'
+                        ? 'bg-amber-400/95 hover:bg-amber-300'
+                        : 'bg-rose-500/90 hover:bg-rose-400'
+
+                  return (
+                    <button
+                      key={item.id}
+                      type='button'
+                      onMouseEnter={() =>
+                        setHoveredDot({ record: item, index: idx })
+                      }
+                      onMouseLeave={() => setHoveredDot(null)}
+                      onClick={() => {
+                        if (activeSuite === 'panda' && item.sampleId) {
+                          setSelectedSampleId(item.sampleId)
+                        } else if (activeSuite === 'candy') {
+                          setDetailOpen(true)
+                        }
+                      }}
+                      aria-label={`${item.fullTime} ${item.status === 'pass' ? '通过' : '未通过'}`}
+                      className={cn(
+                        'h-4 w-full rounded-[4px] transition-transform duration-150 focus:outline-none',
+                        blockColor,
+                        hoveredDot?.record.id === item.id &&
+                          'scale-115 ring-2 ring-slate-900/20 dark:ring-white/40'
+                      )}
+                    />
+                  )
+                })}
+              </div>
+            ) : (
+              <div className='text-muted-copy py-4 text-center text-xs'>
+                暂无探测记录，等待调度器执行或前往管理后台手动触发一次探测。
+              </div>
+            )}
+
+            {hoveredDot && (
+              <div
+                className='bg-card-surface pointer-events-none absolute -top-2 z-30 w-60 -translate-y-full rounded-xl border p-3 text-xs shadow-xl'
+                style={{
+                  left: `clamp(0px, calc(${(((hoveredDot.index % 30) + 0.5) / 30) * 100}% - 120px), calc(100% - 240px))`,
+                }}
+              >
+                <div className='flex items-center justify-between gap-2 font-medium'>
+                  <span className='font-mono text-[11px]'>
+                    {hoveredDot.record.fullTime}
+                  </span>
+                  <span
+                    className={cn(
+                      'rounded px-1.5 py-0.5 text-[10px] font-semibold',
+                      hoveredDot.record.status === 'pass'
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                        : hoveredDot.record.status === 'fail'
+                          ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
+                          : 'bg-rose-500/15 text-rose-700 dark:text-rose-400'
+                    )}
+                  >
+                    {hoveredDot.record.status === 'pass'
+                      ? `通过 · ${hoveredDot.record.score}分`
+                      : hoveredDot.record.status === 'fail'
+                        ? '未通过'
+                        : '异常'}
+                  </span>
+                </div>
+                <p className='text-muted-copy mt-1.5 text-[11px] leading-relaxed'>
+                  {hoveredDot.record.summary}
+                </p>
+                <div className='text-muted-copy mt-1.5 flex items-center justify-between border-t pt-1.5 text-[11px]'>
+                  <span>思考链深度</span>
+                  <span className='text-foreground font-mono font-medium'>
+                    {hoveredDot.record.reasoningTokens} tokens
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className='text-muted-copy mt-3.5 flex flex-wrap items-center justify-between gap-2 text-[11px]'>
+            <span className='font-mono'>
+              最近检测 {activeModel.lastCheckedFullTime}
+            </span>
+            <div className='flex items-center gap-3'>
+              <span className='inline-flex items-center gap-1'>
+                <span className='h-2 w-2 rounded-full bg-emerald-500' />
+                通过
+              </span>
+              <span className='inline-flex items-center gap-1'>
+                <span className='h-2 w-2 rounded-full bg-amber-400' />
+                未通过
+              </span>
+              <span className='inline-flex items-center gap-1'>
+                <span className='h-2 w-2 rounded-full bg-rose-500' />
+                异常
+              </span>
+            </div>
+          </div>
+
+          {activeSuite === 'candy' && activeModel.latestCandySample && (
+            <div className='bg-muted-surface/55 mt-3.5 flex flex-col gap-2 rounded-xl border px-3.5 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between'>
+              <div className='flex items-center gap-2'>
+                <CheckCircle2
+                  className={cn(
+                    'h-3.5 w-3.5 shrink-0',
+                    activeModel.latestCandySample.passed
+                      ? 'text-emerald-500'
+                      : 'text-amber-500'
+                  )}
+                />
+                <span className='text-muted-copy'>
+                  最新动态糖果题{' '}
+                  <code className='text-foreground font-mono'>
+                    #{activeModel.latestCandySample.seed}
+                  </code>{' '}
+                  · 思考 {activeModel.latestCandySample.reasoningTokens} tokens ·{' '}
+                  {activeModel.latestCandySample.passed
+                    ? '4 轮约束推导与严格 JSON 校验通过'
+                    : activeModel.latestCandySample.note}
+                </span>
+              </div>
+              <button
+                type='button'
+                onClick={() => setDetailOpen(true)}
+                className='text-foreground hover:bg-card-surface inline-flex shrink-0 items-center gap-1 self-start rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors sm:self-auto'
+              >
+                查看题目与能力明细
+                <ArrowUpRight className='h-3 w-3' />
+              </button>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* 02 创作样本室（熊猫随机命题 SVG + 方案 A 独立视觉裁判验收） */}
+      <section id='panda-gallery' className='space-y-3 border-t pt-6'>
+        <div className='flex flex-wrap items-center justify-between gap-2'>
+          <div className='flex items-center gap-2'>
+            <span className='text-muted-copy font-mono text-xs'>02</span>
+            <h2 className='text-sm font-semibold'>创作样本室</h2>
+            <span className='text-muted-copy hidden text-xs sm:inline'>
+              · 动态随机命题熊猫 SVG + 独立视觉裁判验收，彻底防静态图作弊
+            </span>
+          </div>
+          <span className='text-muted-copy font-mono text-xs'>
+            熊猫 SVG · {activeModel.model}
+          </span>
+        </div>
+
+        {selectedSample ? (
+          <div className='grid gap-4 lg:grid-cols-12'>
+            <div className='bg-card-surface overflow-hidden rounded-2xl border p-3 shadow-[0_1px_2px_rgba(15,23,42,0.03)] lg:col-span-9'>
+              <div
+                role='button'
+                tabIndex={0}
+                onClick={() => setPreviewArtwork(selectedSample)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ')
+                    setPreviewArtwork(selectedSample)
+                }}
+                className='group relative cursor-pointer overflow-hidden rounded-xl'
+              >
+                <PandaArtworkCanvas
+                  themeKey={selectedSample.themeKey}
+                  title={selectedSample.title}
+                  subtitle={selectedSample.subtitle}
+                  edition={selectedSample.edition}
+                  sanitizedSvg={selectedSample.sanitizedSvg}
+                  interactive
+                />
+              </div>
+
+              <div className='mt-3 flex flex-wrap items-center justify-between gap-2 px-1 text-xs'>
+                <div className='text-muted-copy flex flex-wrap items-center gap-2.5'>
+                  <span className='font-mono'>{selectedSample.fullTime}</span>
+                  <span>·</span>
+                  <span>思考 {selectedSample.reasoningTokens} tokens</span>
+                  <span>·</span>
+                  <span
+                    className={cn(
+                      'inline-flex items-center gap-1',
+                      selectedSample.passed
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                    )}
+                  >
+                    <Eye className='h-3.5 w-3.5' />
+                    {selectedSample.judgeUsed
+                      ? selectedSample.passed
+                        ? `视觉裁判通过 (${selectedSample.score}分)`
+                        : `视觉裁判未通过 (${selectedSample.score}分)`
+                      : selectedSample.passed
+                        ? `${selectedSample.svgElementsCount} 个矢量组件通过（未启视觉裁判）`
+                        : '结构核验未通过'}
+                  </span>
+                </div>
+                <button
+                  type='button'
+                  onClick={() => setPreviewArtwork(selectedSample)}
+                  className='text-foreground hover:bg-muted-surface inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition-colors'
+                >
+                  查看完整作品
+                  <ArrowUpRight className='h-3.5 w-3.5' />
+                </button>
+              </div>
+            </div>
+
+            <div className='flex flex-col justify-between gap-3 lg:col-span-3'>
+              <div className='grid grid-cols-3 gap-2.5 lg:grid-cols-1'>
+                {activeModel.pandaSamples.map((sample, idx) => {
+                  const isSelected = sample.id === selectedSample.id
+                  return (
+                    <button
+                      key={sample.id}
+                      type='button'
+                      onClick={() => setSelectedSampleId(sample.id)}
+                      className={cn(
+                        'bg-card-surface flex flex-col gap-2 rounded-2xl border p-2.5 text-left transition-all lg:flex-row lg:items-center lg:gap-3',
+                        isSelected
+                          ? 'border-emerald-500/50 bg-emerald-500/[0.04] shadow-xs'
+                          : 'hover:border-slate-300 dark:hover:border-slate-700'
+                      )}
+                    >
+                      <div className='w-full shrink-0 overflow-hidden rounded-lg lg:w-16'>
+                        <PandaArtworkCanvas
+                          themeKey={sample.themeKey}
+                          title={sample.title}
+                          subtitle={sample.subtitle}
+                          edition={sample.edition}
+                          sanitizedSvg={sample.sanitizedSvg}
+                          compact
+                          interactive={false}
+                        />
+                      </div>
+                      <div className='min-w-0 flex-1'>
+                        <div className='flex items-center gap-1.5 text-xs font-semibold'>
+                          <span className='truncate'>{sample.label}</span>
+                          {idx === 0 && (
+                            <span className='h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500' />
+                          )}
+                        </div>
+                        <div className='text-muted-copy mt-0.5 text-[11px] tabular-nums'>
+                          {sample.timeShort} ·{' '}
+                          <span
+                            className={
+                              sample.passed
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-amber-600'
+                            }
+                          >
+                            {sample.passed ? '通过' : '未通过'}
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+
+              <div className='text-muted-copy px-1 text-[11px] leading-relaxed'>
+                <div>保留近期 {activeModel.pandaSamples.length} 份创作</div>
+                <div>点击大画布可查看随机命题、视觉裁判评分与源码</div>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className='bg-card-surface text-muted-copy rounded-2xl border p-8 text-center text-xs'>
+            尚无熊猫 SVG 创作样本，开启分组「熊猫创作核验」或在管理后台触发一次创作测试后将在此展示。
+          </div>
+        )}
+      </section>
+
+      <footer className='text-muted-copy flex flex-col items-start justify-between gap-2 border-t pt-4 text-[11px] sm:flex-row sm:items-center'>
+        <span>
+          检测声明：本页专注于模型防降智与满血能力核验（动态糖果推理 + 随机命题熊猫 SVG 视觉裁判），服务连通性与延迟请查看「性能健康」。
+        </span>
+        <span className='shrink-0 font-mono'>Powered by sub2-hub</span>
+      </footer>
+
+      <PandaArtworkModal
+        sample={previewArtwork}
+        onClose={() => setPreviewArtwork(null)}
+      />
+
+      <ModelDetailDrawer
+        lineName={activeLine.name}
+        model={detailOpen ? activeModel : null}
+        onClose={() => setDetailOpen(false)}
+      />
+    </div>
+  )
+}

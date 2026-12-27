@@ -1,0 +1,10 @@
+.git
+.idea
+node_modules
+web/node_modules
+web/dist
+backend/data
+*.db
+*.db-shm
+*.db-wal
+.env

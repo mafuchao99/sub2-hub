@@ -89,7 +89,13 @@ export function ProbeSnapshotDrawer({
       .then((res) => {
         if (!controller.signal.aborted) {
           if (res) {
-            artworkCacheRef.current.set(run.id, res)
+            // P2-08: Cap in-memory artwork cache at 24 entries to prevent unbounded browser memory growth.
+            const cache = artworkCacheRef.current
+            if (cache.size >= 24) {
+              const oldestKey = cache.keys().next().value
+              if (oldestKey !== undefined) cache.delete(oldestKey)
+            }
+            cache.set(run.id, res)
           }
           setArtwork(res)
         }
@@ -112,13 +118,27 @@ export function ProbeSnapshotDrawer({
     }
   }, [run?.id, run?.suite, run?.hasArtwork, onFetchArtwork])
 
+  useEffect(() => {
+    if (!run) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [run, onClose])
+
   if (!run) return null
 
   const isPanda = run.suite === 'panda'
   const pandaSnap = run.pandaSnapshot
 
   return (
-    <div className='fixed inset-0 z-50 flex justify-end'>
+    <div
+      role='dialog'
+      aria-modal='true'
+      aria-label={`探测快照 ${run.channelName}`}
+      className='fixed inset-0 z-50 flex justify-end'
+    >
       <div
         className='fixed inset-0 bg-slate-950/50 backdrop-blur-[2px]'
         onClick={onClose}
@@ -242,10 +262,15 @@ export function ProbeSnapshotDrawer({
               </div>
             </div>
             <div className='bg-muted-surface/60 rounded-xl border p-3'>
-              <div className='text-muted-copy text-[11px]'>响应 / 总耗时</div>
+              <div className='text-muted-copy text-[11px]'>
+                首包 / 首字 / 总耗时
+              </div>
               <div className='mt-1 text-sm font-semibold tabular-nums'>
                 {run.ttftMs > 0 ? `${run.ttftMs}ms` : '--'} /{' '}
-                {(run.totalMs / 1000).toFixed(2)}s
+                {run.firstTokenMs && run.firstTokenMs > 0
+                  ? `${run.firstTokenMs}ms`
+                  : '--'}{' '}
+                / {(run.totalMs / 1000).toFixed(2)}s
               </div>
             </div>
             <div className='bg-muted-surface/60 rounded-xl border p-3'>

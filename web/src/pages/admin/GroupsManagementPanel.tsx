@@ -26,6 +26,7 @@ import { ScorePill, StatusBadge } from '@/components/ui/status-badge'
 import { UptimeBar } from '@/components/ui/uptime-bar'
 import { cn } from '@/lib/utils'
 import type {
+  ActiveManualProbeJob,
   ProbeRunRecord,
   Sub2Group,
   Sub2SourceConfig,
@@ -48,7 +49,7 @@ interface GroupsManagementPanelProps {
   groups: Sub2Group[]
   sources: Sub2SourceConfig[]
   probeRuns: ProbeRunRecord[]
-  probingTarget: { channelId: number; suite: 'candy' | 'panda' } | null
+  probingJobs: Record<number, ActiveManualProbeJob>
   isLiveBackend: boolean
   syncing: boolean
   onSyncFromSub2: (sourceId?: number) => void
@@ -74,7 +75,7 @@ export function GroupsManagementPanel({
   groups,
   sources,
   probeRuns,
-  probingTarget,
+  probingJobs,
   isLiveBackend,
   syncing,
   onSyncFromSub2,
@@ -442,18 +443,34 @@ export function GroupsManagementPanel({
                 {kpi.degradedList.length > 0 ? '需关注上游' : '全部正常'}
               </span>
             </div>
-            <button
-              type='button'
-              disabled={syncing}
-              onClick={() => onSyncFromSub2(sources[0]?.id)}
-              title='从 sub2api-postgres 只读同步最新分组开关状态与上游渠道'
-              className='bg-card-surface inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium shadow-2xs hover:border-emerald-400/70 hover:bg-emerald-50 hover:text-emerald-700 hover:shadow-xs disabled:opacity-50 dark:hover:border-emerald-500/50 dark:hover:bg-emerald-500/15 dark:hover:text-emerald-300'
-            >
-              <RefreshCw
-                className={cn('h-3 w-3', syncing && 'animate-spin')}
-              />
-              {syncing ? '同步中' : '同步 Sub2'}
-            </button>
+            {(() => {
+              const targetSource =
+                (activeItem
+                  ? sources.find((s) => s.name === activeItem.group.sourceName)
+                  : undefined) ?? sources[0]
+              return (
+                <button
+                  type='button'
+                  disabled={syncing || (isLiveBackend && !targetSource)}
+                  onClick={() => onSyncFromSub2(targetSource?.id)}
+                  title={
+                    targetSource
+                      ? `从数据源「${targetSource.name}」只读同步最新分组与上游渠道`
+                      : '请先在「Sub2 只读源」中配置数据源'
+                  }
+                  className='bg-card-surface inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium shadow-2xs hover:border-emerald-400/70 hover:bg-emerald-50 hover:text-emerald-700 hover:shadow-xs disabled:opacity-50 dark:hover:border-emerald-500/50 dark:hover:bg-emerald-500/15 dark:hover:text-emerald-300'
+                >
+                  <RefreshCw
+                    className={cn('h-3 w-3', syncing && 'animate-spin')}
+                  />
+                  {syncing
+                    ? '同步中'
+                    : targetSource && sources.length > 1
+                      ? `同步 ${targetSource.name}`
+                      : '同步 Sub2'}
+                </button>
+              )
+            })()}
           </div>
         </div>
       </div>
@@ -857,12 +874,14 @@ export function GroupsManagementPanel({
                       ({ channel, skipReason, category, ruleBlock }) => {
                         const isActive = category === 'active'
                         const isFiltered = category === 'filtered'
-                        const isProbingAny =
-                          probingTarget?.channelId === channel.id
-                        const isProbingCandy =
-                          isProbingAny && probingTarget?.suite === 'candy'
-                        const isProbingPanda =
-                          isProbingAny && probingTarget?.suite === 'panda'
+                        const activeJob = probingJobs[channel.id]
+                        const isProbingAny = Boolean(activeJob)
+                        const isProbingCandy = activeJob?.suite === 'candy'
+                        const isProbingPanda = activeJob?.suite === 'panda'
+                        const elapsedLabel =
+                          activeJob?.elapsedSec && activeJob.elapsedSec > 0
+                            ? `${activeJob.elapsedSec}s`
+                            : '探测中'
                         const sub2Badge = getSub2ChannelLabel(channel)
 
                         return (
@@ -1039,7 +1058,7 @@ export function GroupsManagementPanel({
                                         ) : (
                                           <Candy className='h-3 w-3 text-amber-500' />
                                         )}
-                                        {isProbingCandy ? '探测中' : '测糖果'}
+                                        {isProbingCandy ? elapsedLabel : '测糖果'}
                                       </button>
 
                                       <button
@@ -1066,7 +1085,7 @@ export function GroupsManagementPanel({
                                         ) : (
                                           <Palette className='h-3 w-3 text-indigo-500' />
                                         )}
-                                        {isProbingPanda ? '探测中' : '测 SVG'}
+                                        {isProbingPanda ? elapsedLabel : '测 SVG'}
                                       </button>
 
                                       <button

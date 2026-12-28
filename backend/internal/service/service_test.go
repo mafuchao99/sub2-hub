@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1108,12 +1111,12 @@ func TestAggregatorMultiSourceSameGroupIDDoesNotFlipOnPause(t *testing.T) {
 	require.NoError(t, gdb.Create(&model.ChannelConfig{
 		SourceID: src1.ID, Sub2GroupID: 10, Sub2AccountID: 1, Name: "c1", AccountType: "apikey",
 		Sub2Status: "active", Sub2Schedulable: true, Weight: 50, ProbeEnabled: true,
-		LastStatus: "healthy", LastScore: 95, LastProbedAt: &now, RedFlagsJSON: "[]",
+		LastStatus: "healthy", LastScore: 95, LastProbedModel: "model-from-src1", LastProbedAt: &now, RedFlagsJSON: "[]",
 	}).Error)
 	require.NoError(t, gdb.Create(&model.ChannelConfig{
 		SourceID: src2.ID, Sub2GroupID: 10, Sub2AccountID: 2, Name: "c2", AccountType: "apikey",
 		Sub2Status: "active", Sub2Schedulable: true, Weight: 50, ProbeEnabled: true,
-		LastStatus: "healthy", LastScore: 99, LastProbedAt: &now, RedFlagsJSON: "[]",
+		LastStatus: "healthy", LastScore: 99, LastProbedModel: "model-from-src2", LastProbedAt: &now, RedFlagsJSON: "[]",
 	}).Error)
 
 	vl := model.VirtualLine{Slug: "s10", Name: "Line 10", VisibleToPublic: true, HealthyWeightThreshold: 0.5, HealthyScoreThreshold: 80}
@@ -1587,7 +1590,9 @@ func TestAggregatorRollupSimultaneousBurstAndPreserveStaggeredDots(t *testing.T)
 	assert.Equal(t, 3, passCnt)
 	assert.Equal(t, "19:00", timeline[0].TimeLabel)
 	assert.Equal(t, "pass", timeline[0].Status)
-	assert.Contains(t, timeline[0].Summary, "同批次 8 个上游汇总：7/8 通过")
+	assert.Contains(t, timeline[0].Summary, "同批次多节点并发汇总 · 通过率 88%")
+	assert.NotContains(t, timeline[0].Summary, "8 个上游", "public summary must not disclose exact upstream channel counts")
+	assert.NotContains(t, timeline[0].Summary, "7/8", "public summary must not disclose exact upstream counts")
 	assert.Equal(t, "19:08", timeline[1].TimeLabel)
 	assert.Equal(t, "19:16", timeline[2].TimeLabel)
 
@@ -1661,4 +1666,965 @@ func TestRunnerPersistsPandaRecordEvenWhenContextCanceledMidStream(t *testing.T)
 	require.NoError(t, gdb.Where("run_uid = ?", run.RunUID).First(&art).Error)
 	assert.NotEmpty(t, art.Prompt)
 	assert.Contains(t, art.RawOutput, `<svg viewBox="0 0 800 500">`)
+}
+
+func TestSchedulerCrossGroupPhaseSpreadAndClampedCoverage(t *testing.T) {
+	gdb, err := db.Open(&config.Config{DatabaseDriver: "sqlite", DatabaseDSN: ":memory:"})
+	require.NoError(t, err)
+	cipher := crypto.NewCipher("unit-test-key-32-bytes-minimum!!")
+	encDSN, err := cipher.Encrypt("postgres://sub2_ro:secret@sub2api-postgres:5432/sub2api")
+	require.NoError(t, err)
+
+	src := model.Sub2Source{Name: "spread-src", ReadonlyPGDSNEnc: encDSN, Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+
+	// Create 20 groups with identical default schedules to verify deterministic cross-group phase spreading (TEST-01).
+	for g := 1; g <= 20; g++ {
+		p := model.Sub2GroupPolicy{
+			SourceID: src.ID, Sub2GroupID: int64(100 + g), GroupName: fmt.Sprintf("grp-%d", g), DisplayAlias: fmt.Sprintf("G-%d", g),
+			Platform: "openai", Sub2Status: "active", TargetModel: "gpt-6.3-astra", APIMode: "responses", ReasoningEffort: "high",
+			MinReasoningTokens: 80, ScheduleMode: "window", IntervalMinutes: 60, WindowStart: "09:00", WindowEnd: "23:00",
+			FixedTimesJSON: "[]", CandyPacingMode: "stagger", EnablePandaProbe: false, PandaIntervalMinutes: 120,
+			PandaSampleMode: "rotate", OnlyAPIKey: true, OnlySchedulable: true, NewChannelPolicy: "manual",
+			ExcludeKeywordsJSON: "[]", NewAPIChannelIDsJSON: "[]", Enabled: true,
+		}
+		require.NoError(t, gdb.Create(&p).Error)
+		ch := model.ChannelConfig{
+			SourceID: src.ID, Sub2GroupID: p.Sub2GroupID, Sub2AccountID: int64(1000 + g), Name: fmt.Sprintf("ch-%d", g),
+			AccountType: "apikey", BaseURLDisplay: "https://api.example.com", ProxyLabel: "直连",
+			Sub2Status: "active", Sub2Schedulable: true, Weight: 50, ProbeEnabled: true, LastStatus: "pending", RedFlagsJSON: "[]",
+		}
+		require.NoError(t, gdb.Create(&ch).Error)
+	}
+
+	runner := NewProbeRunner(gdb, cipher, nil, probe.NewOpenAIClient(5*time.Second), nil, nil, 4)
+	loc := time.FixedZone("CST", 8*3600)
+	sched := NewScheduler(gdb, runner, nil, loc, 4, 30)
+	sched.Configure(SchedulerOptions{GroupSpreadWindow: 60 * time.Second})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		sched.Wait()
+	})
+
+	t0 := time.Date(2026, 12, 28, 9, 0, 0, 0, loc).UTC()
+	sched.nowFunc = func() time.Time { return t0 }
+	sched.evaluateDueProbes(ctx, t0)
+
+	sched.qMu.Lock()
+	delayedCount := len(sched.delayed)
+	distinctDelays := make(map[time.Duration]bool)
+	for _, item := range sched.delayed {
+		d := item.notBefore.Sub(t0)
+		assert.Greater(t, d, time.Duration(0))
+		assert.Less(t, d, 60*time.Second)
+		distinctDelays[d] = true
+	}
+	sched.qMu.Unlock()
+
+	assert.GreaterOrEqual(t, delayedCount, 18, "cross-group phase spread should place nearly all 20 groups into delayed heap")
+	assert.GreaterOrEqual(t, len(distinctDelays), 10, "groups must spread across multiple distinct launch offsets")
+
+	// TEST-03: 30m interval with 60 channels -> 1m floor clamps pace, estimated cycle = 60m.
+	pol60 := model.Sub2GroupPolicy{ScheduleMode: "interval", IntervalMinutes: 30, CandyPacingMode: "stagger"}
+	pace, estMin, clamped := CandyScheduleStats(pol60, 60)
+	assert.Equal(t, time.Minute, pace)
+	assert.True(t, clamped)
+	assert.Equal(t, 60, estMin)
+}
+
+func TestRunnerAccountLockBeforeSemaphorePreventsQueuedDoubleSpend(t *testing.T) {
+	gdb, err := db.Open(&config.Config{DatabaseDriver: "sqlite", DatabaseDSN: ":memory:"})
+	require.NoError(t, err)
+	cipher := crypto.NewCipher("unit-test-key-32-bytes-minimum!!")
+	encDSN, err := cipher.Encrypt("postgres://sub2_ro:secret@sub2api-postgres:5432/sub2api")
+	require.NoError(t, err)
+
+	var hits atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "gpt-6.3-astra", "status": "completed",
+			"output_text": `{"lin":1,"su":1,"gu":1,"total":3}`,
+			"usage":       map[string]any{"input_tokens": 50, "output_tokens": 50, "output_tokens_details": map[string]any{"reasoning_tokens": 100}},
+		})
+	}))
+	defer srv.Close()
+
+	src := model.Sub2Source{Name: "lock-src", ReadonlyPGDSNEnc: encDSN, Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+	fakeReader := &fakeSub2Reader{
+		groups:   []sub2.GroupMeta{{ID: 120, Name: "g-lock", Platform: "openai", Status: "active"}},
+		accounts: []sub2.AccountMeta{{AccountID: 1201, GroupID: 120, Name: "acc-1", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true}},
+		creds: map[int64]*sub2.LiveCredential{
+			1201: {AccountID: 1201, AccountType: "apikey", Platform: "openai", Status: "active", Schedulable: true, BaseURL: srv.URL, APIKey: "sk-lock-secret-123456"},
+		},
+	}
+	syncSvc := NewSyncService(gdb, cipher, fakeReader)
+	_, err = syncSvc.SyncSource(context.Background(), src.ID)
+	require.NoError(t, err)
+	require.NoError(t, gdb.Model(&model.ChannelConfig{}).Where("sub2_account_id = ?", 1201).Update("probe_enabled", true).Error)
+	var ch model.ChannelConfig
+	require.NoError(t, gdb.Where("sub2_account_id = ?", 1201).First(&ch).Error)
+
+	// Worker concurrency = 1 (TEST-05): second concurrent call for same channel MUST fail fast with ErrProbeInFlight!
+	runner := NewProbeRunner(gdb, cipher, fakeReader, probe.NewOpenAIClient(5*time.Second), nil, nil, 1)
+
+	done1 := make(chan error, 1)
+	go func() {
+		_, e := runner.RunChannelProbe(context.Background(), ch.ID, "candy", true)
+		done1 <- e
+	}()
+	<-entered
+
+	_, err2 := runner.RunChannelProbe(context.Background(), ch.ID, "candy", true)
+	require.ErrorIs(t, err2, ErrProbeInFlight, "duplicate probe while worker=1 is busy must fail fast instead of queueing a second paid call")
+
+	close(release)
+	require.NoError(t, <-done1)
+	assert.Equal(t, int32(1), hits.Load(), "must incur at most 1 upstream call")
+}
+
+func TestSchedulerCycleAwareDedupDoesNotMaskNewCycle(t *testing.T) {
+	gdb, err := db.Open(&config.Config{DatabaseDriver: "sqlite", DatabaseDSN: ":memory:"})
+	require.NoError(t, err)
+	runner := NewProbeRunner(gdb, nil, nil, probe.NewOpenAIClient(5*time.Second), nil, nil, 1)
+	sched := NewScheduler(gdb, runner, nil, time.UTC, 1, 30)
+
+	// Simulate an old cycle still sitting in queued for channel 1:candy.
+	sched.qMu.Lock()
+	sched.queued["1:candy"] = struct{}{}
+	sched.queuedCycle["1:candy"] = "cycle-old"
+	sched.qMu.Unlock()
+
+	// New cycle "cycle-new" MUST NOT be counted as enqueued (P1-02 / TEST-07)!
+	cOK, _ := sched.tryEnqueueSuitesScheduled(context.Background(), 1, 10, map[string]string{"candy": "cycle-new"}, []string{"candy"}, nil, nil, nil, time.Time{})
+	assert.False(t, cOK, "old cycle in queue must not falsely mark new cycle as enqueued")
+
+	// Re-checking the SAME cycle "cycle-old" IS treated as already accepted.
+	cSame, _ := sched.tryEnqueueSuitesScheduled(context.Background(), 1, 10, map[string]string{"candy": "cycle-old"}, []string{"candy"}, nil, nil, nil, time.Time{})
+	assert.True(t, cSame, "same cycle already queued should be recognized as accepted")
+}
+
+func TestModelSwitchBlocksInFlightContaminationAndLongPromptPersistsWithSecretScrubbing(t *testing.T) {
+	gdb, err := db.Open(&config.Config{DatabaseDriver: "sqlite", DatabaseDSN: ":memory:"})
+	require.NoError(t, err)
+	cipher := crypto.NewCipher("unit-test-key-32-bytes-minimum!!")
+	encDSN, err := cipher.Encrypt("postgres://sub2_ro:superSecretPwd@sub2api-postgres:5432/sub2api")
+	require.NoError(t, err)
+
+	secretKey := "sk-live-very-secret-token-99999"
+	// Upstream echoes the secret inside an SVG <text> node (which XML sanitization preserves!) -> R1-B02 must block it from public PandaArtwork!
+	svgWithSecret := strings.Replace(buildValidMockSVG(), "</svg>", "<text x=\"10\" y=\"20\">"+secretKey+"</text></svg>", 1)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(entered)
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "model-A", "status": "completed", "output_text": svgWithSecret,
+			"usage": map[string]any{"input_tokens": 200, "output_tokens": 500, "output_tokens_details": map[string]any{"reasoning_tokens": 150}},
+		})
+	}))
+	defer srv.Close()
+
+	src := model.Sub2Source{Name: "model-switch-src", ReadonlyPGDSNEnc: encDSN, Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+	fakeReader := &fakeSub2Reader{
+		groups:   []sub2.GroupMeta{{ID: 130, Name: "g-switch", Platform: "openai", Status: "active", DefaultMappedModel: "model-A"}},
+		accounts: []sub2.AccountMeta{{AccountID: 1301, GroupID: 130, Name: "ch-switch", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true}},
+		creds: map[int64]*sub2.LiveCredential{
+			1301: {AccountID: 1301, AccountType: "apikey", Platform: "openai", Status: "active", Schedulable: true, BaseURL: srv.URL, APIKey: secretKey},
+		},
+	}
+	syncSvc := NewSyncService(gdb, cipher, fakeReader)
+	_, err = syncSvc.SyncSource(context.Background(), src.ID)
+	require.NoError(t, err)
+	require.NoError(t, gdb.Model(&model.ChannelConfig{}).Where("sub2_account_id = ?", 1301).Update("probe_enabled", true).Error)
+
+	// Configure an EXACT 2000-rune Chinese SVG prompt (TEST-12 / P0-01).
+	longPrompt := strings.Repeat("画一只樱花树下骑单车企鹅", 166) + "动画效果完整闭合" // 166*12 + 8 = 2000 runes
+	require.Equal(t, 2000, len([]rune(longPrompt)))
+	require.NoError(t, gdb.Where("1 = 1").Delete(&model.SVGPrompt{}).Error)
+	lp := model.SVGPrompt{Title: "超长提示词测试", Content: longPrompt, Enabled: true, SortOrder: 10}
+	require.NoError(t, gdb.Create(&lp).Error)
+	require.NoError(t, gdb.Model(&model.SVGPromptConfig{}).Where("1 = 1").Updates(map[string]any{
+		"selection_mode":  "fixed",
+		"fixed_prompt_id": lp.ID,
+	}).Error)
+
+	var ch model.ChannelConfig
+	require.NoError(t, gdb.Where("sub2_account_id = ?", 1301).First(&ch).Error)
+
+	runner := NewProbeRunner(gdb, cipher, fakeReader, probe.NewOpenAIClient(5*time.Second), nil, nil, 2)
+	doneCh := make(chan *model.ProbeRun, 1)
+	go func() {
+		r, runErr := runner.RunChannelProbe(context.Background(), ch.ID, "panda", true)
+		require.NoError(t, runErr)
+		doneCh <- r
+	}()
+	<-entered
+
+	// Admin switches target_model from model-A -> model-B WHILE model-A probe is in-flight (TEST-09 / P0-05).
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 130).Update("target_model", "model-B").Error)
+	require.NoError(t, gdb.Model(&model.ChannelConfig{}).Where("id = ?", ch.ID).Updates(map[string]any{
+		"last_status":       "pending",
+		"last_score":        0,
+		"last_probed_model": "model-B",
+	}).Error)
+
+	close(release)
+	run := <-doneCh
+	require.NotNil(t, run)
+
+	// 1. Secret-echoing SVG MUST be blocked from entering public PandaArtwork (R1-B02), while scrubbed ProbeArtifact is saved.
+	var artCount int64
+	require.NoError(t, gdb.Model(&model.PandaArtwork{}).Where("run_uid = ?", run.RunUID).Count(&artCount).Error)
+	assert.Equal(t, int64(0), artCount, "SVG echoing live secret must NEVER be stored in public PandaArtwork")
+	assert.Contains(t, run.RedFlagsJSON, "svg_secret_echo_blocked")
+
+	var artifact model.ProbeArtifact
+	require.NoError(t, gdb.Where("run_uid = ?", run.RunUID).First(&artifact).Error)
+	assert.Equal(t, longPrompt, artifact.Prompt)
+	assert.NotContains(t, artifact.RawOutput, secretKey, "raw artifact must scrub live API key (TEST-19)")
+	assert.Contains(t, artifact.RawOutput, "[REDACTED]")
+
+	// 2. Channel rolling state MUST stay clean for model-B (NOT overwritten by late-finishing model-A run!).
+	var reloaded model.ChannelConfig
+	require.NoError(t, gdb.First(&reloaded, ch.ID).Error)
+	assert.Equal(t, "pending", reloaded.LastStatus, "late model-A run must not overwrite model-B rolling state")
+	assert.Equal(t, 0.0, reloaded.LastScore)
+	assert.Equal(t, "model-B", reloaded.LastProbedModel)
+
+	// 3. Clean SVG with exact 2000-rune prompt persists PandaArtwork completely (P0-01 / TEST-12).
+	cleanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "model-B", "status": "completed", "output_text": buildValidMockSVG(),
+			"usage": map[string]any{"input_tokens": 200, "output_tokens": 500, "output_tokens_details": map[string]any{"reasoning_tokens": 150}},
+		})
+	}))
+	defer cleanSrv.Close()
+	fakeReader.creds[1301].BaseURL = cleanSrv.URL
+	cleanRun, cleanErr := runner.RunChannelProbe(context.Background(), ch.ID, "panda", true)
+	require.NoError(t, cleanErr)
+	var cleanArt model.PandaArtwork
+	require.NoError(t, gdb.Where("run_uid = ?", cleanRun.RunUID).First(&cleanArt).Error)
+	assert.Equal(t, longPrompt, cleanArt.SceneSubtitle)
+	assert.Equal(t, longPrompt, cleanArt.RequiredProps)
+}
+
+func TestAggregatorSingleflightBarrierInvalidationAndInterleavedCycleRollup(t *testing.T) {
+	gdb, err := db.Open(&config.Config{DatabaseDriver: "sqlite", DatabaseDSN: ":memory:"})
+	require.NoError(t, err)
+
+	vl := model.VirtualLine{Slug: "sf-line", Name: "Singleflight Line", VisibleToPublic: true, HealthyWeightThreshold: 0.7, HealthyScoreThreshold: 85}
+	require.NoError(t, gdb.Create(&vl).Error)
+
+	agg := NewAggregatorService(gdb, time.UTC)
+
+	// TEST-13: 60 concurrent BuildPublicLines calls on cold cache trigger EXACTLY 1 rebuild!
+	var buildCount atomic.Int32
+	agg.onBuildStart = func() {
+		buildCount.Add(1)
+		time.Sleep(30 * time.Millisecond)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 60)
+	for i := 0; i < 60; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			lines, e := agg.BuildPublicLines(context.Background(), false)
+			if e != nil {
+				errs <- e
+				return
+			}
+			if len(lines) != 1 {
+				errs <- fmt.Errorf("expected 1 line, got %d", len(lines))
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		require.NoError(t, e)
+	}
+	assert.Equal(t, int32(1), buildCount.Load(), "60 concurrent cold requests must trigger exactly 1 rebuild")
+
+	// TEST-14 / R1-H04: Barrier-synchronized mid-rebuild invalidation!
+	// Hide line + InvalidateCache WHILE rebuild #1 is paused mid-flight -> new caller MUST NOT join stale rebuild or see hidden line!
+	agg.InvalidateCache()
+	buildEntered := make(chan struct{})
+	buildRelease := make(chan struct{})
+	var firstOnly atomic.Bool
+	agg.onBuildStart = func() {
+		if firstOnly.CompareAndSwap(false, true) {
+			close(buildEntered)
+			<-buildRelease
+		}
+	}
+
+	req1Done := make(chan []PublicVirtualLineDTO, 1)
+	go func() {
+		res, e := agg.BuildPublicLines(context.Background(), false)
+		require.NoError(t, e)
+		req1Done <- res
+	}()
+	<-buildEntered
+
+	// Admin hides the virtual line and invalidates cache while req1 is still inside buildPublicLinesUncached!
+	require.NoError(t, gdb.Model(&vl).Update("visible_to_public", false).Error)
+	agg.InvalidateCache()
+
+	// New caller arriving AFTER invalidation must immediately see 0 lines (never joining stale inflight!).
+	freshLines, err := agg.BuildPublicLines(context.Background(), false)
+	require.NoError(t, err)
+	assert.Empty(t, freshLines, "new caller after invalidation must never receive hidden line from stale rebuild")
+
+	close(buildRelease)
+	<-req1Done
+
+	// Subsequent caller after stale rebuild finishes must ALSO still see 0 lines (stale result never cached!).
+	afterAll, err := agg.BuildPublicLines(context.Background(), false)
+	require.NoError(t, err)
+	assert.Empty(t, afterAll, "stale rebuild finishing after invalidation must never overwrite cache")
+
+	// R1-H03: Interleaved A1 -> manual -> A2 merges A1+A2 into 1 cluster in BOTH timeline and trend while keeping manual separate!
+	base := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	runs := []model.ProbeRun{
+		{RunUID: "c1", Suite: "candy", CycleID: "p1-c-100", TriggerType: "scheduled", Verdict: "pass", TotalScore: 95, ReasoningTokens: 100, CreatedAt: base},
+		{RunUID: "m1", Suite: "candy", CycleID: "", TriggerType: "manual", Verdict: "pass", TotalScore: 98, ReasoningTokens: 120, CreatedAt: base.Add(30 * time.Second)},
+		{RunUID: "c2", Suite: "candy", CycleID: "p1-c-100", TriggerType: "scheduled", Verdict: "pass", TotalScore: 91, ReasoningTokens: 110, CreatedAt: base.Add(4 * time.Minute)},
+	}
+	tl, passCnt := rollupSuiteTimeline(runs, time.UTC, nil, vl, 30)
+	require.Len(t, tl, 2, "interleaved A1 + manual + A2 must produce 2 timeline points (merged cycle + manual)")
+	assert.Equal(t, 2, passCnt)
+	trend := rollupTrendPoints(runs, time.UTC, 24)
+	require.Len(t, trend, 2, "trend chart must share CycleID clustering with timeline")
+	assert.Equal(t, 93.0, trend[0].Score)
+	assert.Equal(t, 98.0, trend[1].Score)
+
+	// R1-M08: deriveArtworkStatusReason must NOT blame vision judge when judge passed but meta failed!
+	reason := deriveArtworkStatusReason(model.PandaArtwork{
+		Passed: false, JudgeUsed: true, Score: 78.0,
+	}, []probe.PandaCheckItem{
+		{Label: "独立视觉裁判核验（gpt-4.1-mini）", Passed: true, Detail: "ok"},
+		{Label: "思考链与模型指纹核验", Passed: false, Detail: "reasoning_tokens = 0"},
+	})
+	assert.Contains(t, reason, "思考链或模型指纹")
+	assert.NotContains(t, reason, "视觉裁判未通过")
+
+	// R1-H02: True round-robin across 3 ready policies (A=1, B=2, C=3) must visit 1 -> 2 -> 3 -> 1!
+	schedRR := NewScheduler(gdb, nil, nil, time.UTC, 1, 30)
+	now := time.Now().UTC()
+	for _, pid := range []uint{1, 1, 2, 2, 3, 3} {
+		schedRR.delayedSeq++
+		schedRR.delayed = append(schedRR.delayed, &delayedJobItem{
+			job:       probeJob{ChannelID: pid, PolicyID: pid, Suites: []string{"candy"}},
+			notBefore: now.Add(-time.Second),
+			seq:       schedRR.delayedSeq,
+		})
+	}
+	var order []uint
+	for i := 0; i < 6; i++ {
+		j, _, ok := schedRR.popNextReadyOrWait()
+		require.True(t, ok)
+		order = append(order, j.PolicyID)
+	}
+	assert.Equal(t, []uint{1, 2, 3, 1, 2, 3}, order, "round-robin must cycle strictly across all 3 policies without starving policy 3")
+}
+
+func TestRound3Regressions(t *testing.T) {
+	gdb, err := db.Open(&config.Config{DatabaseDriver: "sqlite", DatabaseDSN: ":memory:"})
+	require.NoError(t, err)
+	cipher := crypto.NewCipher("round3-test-enc-key-123456")
+
+	// -------------------------------------------------------------------------
+	// 1. R2-H01 / R3-M01 / R3-M03 (TEST-07/08): Deterministic pure-unit per-suite expiry pruning
+	//    (NO background dispatcher goroutine -> zero data race / dual-consumer contention).
+	//    - Head suite (candy, Attempt=3) expires -> panda survives with Attempt reset to 0!
+	//    - Trailing suite (panda) expires -> head suite (candy, Attempt=2) survives keeping Attempt=2!
+	// -------------------------------------------------------------------------
+	baseTime := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	curNow := baseTime
+	sched := NewScheduler(gdb, nil, nil, time.UTC, 1, 30)
+	sched.nowFunc = func() time.Time { return curNow }
+
+	// Case 1a: Head suite candy expires at 10:05, panda valid until 10:10 -> Attempt resets from 3 to 0.
+	guard1 := &probeScheduleGuard{
+		PolicyID: 1,
+		SuiteExpiresAt: map[string]time.Time{
+			"candy": baseTime.Add(5 * time.Minute),
+			"panda": baseTime.Add(10 * time.Minute),
+		},
+	}
+	curNow = baseTime.Add(5*time.Minute + 20*time.Second)
+	sched.qMu.Lock()
+	sched.queued["1:candy"] = struct{}{}
+	sched.queuedCycle["1:candy"] = "p1-c-1"
+	sched.queued["1:panda"] = struct{}{}
+	sched.queuedCycle["1:panda"] = "p1-p-1"
+	sched.delayedSeq++
+	sched.delayed = append(sched.delayed, &delayedJobItem{
+		job: probeJob{
+			ChannelID:      1,
+			PolicyID:       1,
+			CycleID:        "p1-c-1",
+			SuiteCycleIDs:  map[string]string{"candy": "p1-c-1", "panda": "p1-p-1"},
+			TriggerType:    "fallback",
+			Suites:         []string{"candy", "panda"},
+			Attempt:        3,
+			CandyFallbacks: []uint{2},
+			PandaFallbacks: []uint{3},
+			Guard:          guard1,
+			NotBefore:      curNow.Add(-time.Second),
+			ExpiresAt:      baseTime.Add(5 * time.Minute),
+		},
+		notBefore: curNow.Add(-time.Second),
+		expiresAt: baseTime.Add(5 * time.Minute),
+		seq:       sched.delayedSeq,
+	})
+	sched.qMu.Unlock()
+
+	popped, _, ok := sched.popNextReadyOrWait()
+	require.True(t, ok, "panda suite must survive candy expiration")
+	assert.Equal(t, []string{"panda"}, popped.Suites)
+	assert.Equal(t, 0, popped.Attempt, "promoted surviving suite must reset Attempt to 0 for its full retry budget")
+	assert.Equal(t, "p1-p-1", popped.CycleID)
+	assert.Equal(t, "fallback", popped.TriggerType)
+	assert.Empty(t, popped.CandyFallbacks)
+	assert.Equal(t, []uint{3}, popped.PandaFallbacks)
+	assert.Equal(t, baseTime.Add(10*time.Minute), popped.ExpiresAt)
+	sched.qMu.Lock()
+	_, candyStillQueued := sched.queued["1:candy"]
+	_, pandaStillQueued := sched.queued["1:panda"]
+	sched.qMu.Unlock()
+	assert.False(t, candyStillQueued, "expired candy dedup key must be released")
+	assert.True(t, pandaStillQueued, "valid panda dedup key must remain reserved")
+
+	// Case 1b: Reverse order — trailing suite panda expires at 10:05 while head suite candy (Attempt=2) is valid until 10:10.
+	guard2 := &probeScheduleGuard{
+		PolicyID: 1,
+		SuiteExpiresAt: map[string]time.Time{
+			"candy": baseTime.Add(10 * time.Minute),
+			"panda": baseTime.Add(5 * time.Minute),
+		},
+	}
+	sched.qMu.Lock()
+	sched.queued["2:candy"] = struct{}{}
+	sched.queuedCycle["2:candy"] = "p1-c-2"
+	sched.queued["2:panda"] = struct{}{}
+	sched.queuedCycle["2:panda"] = "p1-p-2"
+	sched.delayedSeq++
+	sched.delayed = append(sched.delayed, &delayedJobItem{
+		job: probeJob{
+			ChannelID:      2,
+			PolicyID:       1,
+			CycleID:        "p1-c-2",
+			SuiteCycleIDs:  map[string]string{"candy": "p1-c-2", "panda": "p1-p-2"},
+			TriggerType:    "scheduled",
+			Suites:         []string{"candy", "panda"},
+			Attempt:        2,
+			CandyFallbacks: []uint{4},
+			PandaFallbacks: []uint{5},
+			Guard:          guard2,
+			NotBefore:      curNow.Add(-time.Second),
+			ExpiresAt:      baseTime.Add(5 * time.Minute),
+		},
+		notBefore: curNow.Add(-time.Second),
+		expiresAt: baseTime.Add(5 * time.Minute),
+		seq:       sched.delayedSeq,
+	})
+	sched.qMu.Unlock()
+
+	popped2, _, ok2 := sched.popNextReadyOrWait()
+	require.True(t, ok2, "candy head suite must survive trailing panda expiration")
+	assert.Equal(t, []string{"candy"}, popped2.Suites)
+	assert.Equal(t, 2, popped2.Attempt, "head suite Attempt must be preserved when only trailing suite expired")
+	assert.Equal(t, "p1-c-2", popped2.CycleID)
+	assert.Equal(t, []uint{4}, popped2.CandyFallbacks)
+	assert.Empty(t, popped2.PandaFallbacks)
+	sched.qMu.Lock()
+	_, candy2Queued := sched.queued["2:candy"]
+	_, panda2Queued := sched.queued["2:panda"]
+	sched.qMu.Unlock()
+	assert.True(t, candy2Queued)
+	assert.False(t, panda2Queued)
+
+	// -------------------------------------------------------------------------
+	// 2. R2-H05 (TEST-14): 3 consecutive visibility invalidations AFTER SQL reads
+	//    the public line must NEVER return the hidden line (fail closed with ErrPublicCacheContended),
+	//    while routine metrics invalidations still succeed without 503 storms!
+	// -------------------------------------------------------------------------
+	vl := model.VirtualLine{Slug: "r3-vis", Name: "Vis Line", VisibleToPublic: true, HealthyWeightThreshold: 0.5, HealthyScoreThreshold: 80}
+	require.NoError(t, gdb.Create(&vl).Error)
+	agg := NewAggregatorService(gdb, time.UTC)
+
+	var visInvalidations atomic.Int32
+	agg.onAfterLinesQuery = func() {
+		// Every single attempt gets visibility-invalidated AFTER reading VirtualLines from DB!
+		if visInvalidations.Add(1) <= 3 {
+			require.NoError(t, gdb.Model(&vl).Update("visible_to_public", false).Error)
+			agg.InvalidateCache()
+		}
+	}
+	resContended, errContended := agg.BuildPublicLines(context.Background(), false)
+	require.ErrorIs(t, errContended, ErrPublicCacheContended, "3 consecutive visibility invalidations must fail closed instead of returning hidden line")
+	assert.Nil(t, resContended)
+
+	// Restore visibility and verify routine InvalidateMetricsCache() does NOT fail-closed!
+	require.NoError(t, gdb.Model(&vl).Update("visible_to_public", true).Error)
+	agg.InvalidateCache()
+	var metTicks atomic.Int32
+	agg.onAfterLinesQuery = func() {
+		if metTicks.Add(1) <= 3 {
+			agg.InvalidateMetricsCache()
+		}
+	}
+	resMet, errMet := agg.BuildPublicLines(context.Background(), false)
+	require.NoError(t, errMet, "routine metrics invalidation with unchanged visibility must not fail closed")
+	require.Len(t, resMet, 1)
+	agg.onAfterLinesQuery = nil
+
+	// -------------------------------------------------------------------------
+	// 3. R2-B01 (TEST-10 / TEST-19) & R2-H02 (TEST-20) & R2-H04:
+	//    - Judge key/model rotation during semaphore wait -> rejected before HTTP spend, 0 leaks
+	//    - Legacy channel LastProbedModel="model-A" under live policy "model-B" updates cleanly
+	//    - Credential expiring during host-semaphore wait -> 0 upstream HTTP spend (ErrProbeSkipped)
+	// -------------------------------------------------------------------------
+	encDSN, err := cipher.Encrypt("postgres://ro:pass@db.internal:5432/sub2api")
+	require.NoError(t, err)
+	src := model.Sub2Source{Name: "r3-src", BaseURL: "http://example", ReadonlyPGDSNEnc: encDSN, Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+
+	pol := model.Sub2GroupPolicy{
+		SourceID: src.ID, Sub2GroupID: 55, GroupName: "g55", DisplayAlias: "G55", Platform: "openai",
+		TargetModel: "model-B", APIMode: "responses", ReasoningEffort: "low", MinReasoningTokens: 10,
+		ScheduleMode: "interval", IntervalMinutes: 60, WindowStart: "00:00", WindowEnd: "23:59", FixedTimesJSON: "[]",
+		EnablePandaProbe: true, PandaIntervalMinutes: 120, PandaSampleMode: "rotate",
+		OnlyAPIKey: true, OnlySchedulable: true, NewChannelPolicy: "manual", ExcludeKeywordsJSON: "[]", NewAPIChannelIDsJSON: "[]",
+		Enabled: true,
+	}
+	require.NoError(t, gdb.Create(&pol).Error)
+
+	oldNow := time.Now().UTC().Add(-time.Hour)
+	ch1 := model.ChannelConfig{
+		SourceID: src.ID, Sub2GroupID: 55, Sub2AccountID: 5501, Name: "ch-r3-1", AccountType: "apikey",
+		Sub2Status: "active", Sub2Schedulable: true, Weight: 50, ProbeEnabled: true,
+		LastStatus: "healthy", LastScore: 80, LastProbedModel: "model-A", LastProbedAt: &oldNow, RedFlagsJSON: "[]",
+	}
+	ch2 := model.ChannelConfig{
+		SourceID: src.ID, Sub2GroupID: 55, Sub2AccountID: 5502, Name: "ch-r3-2", AccountType: "apikey",
+		Sub2Status: "active", Sub2Schedulable: true, Weight: 50, ProbeEnabled: true,
+		LastStatus: "pending", RedFlagsJSON: "[]",
+	}
+	require.NoError(t, gdb.Create(&ch1).Error)
+	require.NoError(t, gdb.Create(&ch2).Error)
+
+	// Upstream returns valid SVG with legitimate id="mask-background" (R2-M03!).
+	var upstreamHits atomic.Int32
+	upstreamEntered := make(chan struct{}, 4)
+	upstreamRelease := make(chan struct{})
+	var holdFirstUpstream atomic.Bool
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := upstreamHits.Add(1)
+		if holdFirstUpstream.Load() && n == 1 {
+			upstreamEntered <- struct{}{}
+			<-upstreamRelease
+		}
+		w.Header().Set("Content-Type", "application/json")
+		var svgBuf strings.Builder
+		svgBuf.WriteString(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600"><defs><mask id="mask-background"><rect width="800" height="600" fill="#ffffff"/></mask></defs><g id="task-panel" mask="url(#mask-background)">`)
+		for i := 0; i < 20; i++ {
+			fmt.Fprintf(&svgBuf, `<circle cx="%d" cy="%d" r="%d" fill="#224466" stroke="#112233" stroke-width="2"/><path d="M%d %d L%d %d Q%d %d %d %d" fill="none" stroke="#335577" stroke-width="3"/>`,
+				60+i*30, 80+i*15, 18+i%7, 40+i*25, 220+i*8, 120+i*25, 260+i*8, 160+i*20, 290+i*5, 200+i*20, 310+i*6)
+		}
+		svgBuf.WriteString(`</g></svg>`)
+		svg := svgBuf.String()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":       "model-B",
+			"status":      "completed",
+			"output_text": svg,
+			"usage": map[string]any{
+				"input_tokens":          50,
+				"output_tokens":         200,
+				"output_tokens_details": map[string]any{"reasoning_tokens": 120},
+			},
+		})
+	}))
+	defer upstreamSrv.Close()
+
+	// Judge server blocks on call 1 so call 2 waits on MaxConcurrency=1 while we rotate key A -> key B!
+	const nonStdKeyA = "custom_alpha_judge_9911"
+	const nonStdKeyB = "custom_beta_judge_8822"
+	var judgeHits atomic.Int32
+	var sawKeyB atomic.Bool
+	judgeEntered := make(chan struct{})
+	judgeRelease := make(chan struct{})
+	judgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Authorization"), nonStdKeyB) {
+			sawKeyB.Store(true)
+		}
+		if judgeHits.Add(1) == 1 {
+			close(judgeEntered)
+			<-judgeRelease
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "judge-model-A",
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": `{"has_subject":true,"has_scene":true,"has_accessory":true,"has_prop_item":true,"coherent_composition":true,"visual_score":92,"reason":"构图完整清晰"}`},
+			}},
+		})
+	}))
+	defer judgeSrv.Close()
+
+	encKeyA, err := cipher.Encrypt(nonStdKeyA)
+	require.NoError(t, err)
+	encKeyB, err := cipher.Encrypt(nonStdKeyB)
+	require.NoError(t, err)
+	require.NoError(t, gdb.Create(&model.VisionJudgeConfig{
+		Enabled: true, BaseURL: judgeSrv.URL, APIKeyEnc: encKeyA, Model: "judge-model-A", MinScore: 70, TimeoutSec: 10,
+	}).Error)
+
+	expTime := time.Now().UTC().Add(time.Hour)
+	reader := &fakeSub2Reader{
+		creds: map[int64]*sub2.LiveCredential{
+			5501: {AccountID: 5501, Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURL: upstreamSrv.URL, APIKey: "sk-up-5501", ExpiresAt: &expTime},
+			5502: {AccountID: 5502, Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURL: upstreamSrv.URL, APIKey: "sk-up-5502", ExpiresAt: &expTime},
+		},
+	}
+	oaClient := probe.NewOpenAIClientWithOptions(probe.OpenAIClientOptions{
+		Timeout: 5 * time.Second, AllowInsecureHTTP: true, HostConcurrency: 2,
+	})
+	jClient := probe.NewHTTPVisionJudgeWithOptions(probe.HTTPVisionJudgeOptions{
+		AllowInsecureHTTP: true, MaxConcurrency: 1,
+	})
+	runner := NewProbeRunner(gdb, cipher, reader, oaClient, fakeSVGRenderer{}, jClient, 4)
+	runner.SetAggregator(agg)
+
+	// Start panda probe #1 on ch1 (will block inside judgeSrv on key A).
+	p1Done := make(chan error, 1)
+	go func() {
+		_, e := runner.RunChannelProbe(context.Background(), ch1.ID, "panda", true)
+		p1Done <- e
+	}()
+	<-judgeEntered
+
+	// Start panda probe #2 on ch2 (completes SVG, then queues behind judge semaphore).
+	p2Done := make(chan *model.ProbeRun, 1)
+	p2Err := make(chan error, 1)
+	go func() {
+		r, e := runner.RunChannelProbe(context.Background(), ch2.ID, "panda", true)
+		p2Done <- r
+		p2Err <- e
+	}()
+	time.Sleep(80 * time.Millisecond)
+
+	// Rotate vision judge config from model A / key A -> model B / key B while probe #2 is queued!
+	require.NoError(t, gdb.Model(&model.VisionJudgeConfig{}).Where("id > 0").Updates(map[string]any{
+		"api_key_enc": encKeyB,
+		"model":       "judge-model-B",
+	}).Error)
+	close(judgeRelease)
+
+	require.NoError(t, <-p1Done)
+	require.NoError(t, <-p2Err)
+	run2 := <-p2Done
+	require.NotNil(t, run2)
+
+	// Verify R2-B01: Judge #2 was rejected before HTTP spend (0 calls with key B!), persisted with vision_judge_skipped_paused, and NO key leaked anywhere!
+	assert.False(t, sawKeyB.Load(), "rotated judge key B must NEVER be called by a queued pre-rotation probe")
+	assert.Equal(t, int32(1), judgeHits.Load(), "only pre-rotation judge #1 must reach judge HTTP server")
+	assert.Contains(t, run2.RedFlagsJSON, "vision_judge_skipped_paused")
+	assert.NotContains(t, run2.SnapshotJSON, nonStdKeyA)
+	assert.NotContains(t, run2.SnapshotJSON, nonStdKeyB)
+
+	// Verify R2-M03 + R2-H02 (TEST-20): ch1 (with legacy LastProbedModel="model-A" and SVG id="mask-background")
+	// passed cleanly and updated its rolling state to "model-B"!
+	var gotCh1 model.ChannelConfig
+	require.NoError(t, gdb.First(&gotCh1, ch1.ID).Error)
+	assert.Equal(t, "model-B", gotCh1.LastProbedModel, "legacy channel under switched policy model-B must update cleanly")
+	assert.Equal(t, "healthy", gotCh1.LastStatus)
+
+	// Verify R2-H04: Credential expiring while waiting on host semaphore incurs 0 upstream HTTP hits!
+	upstreamHits.Store(0)
+	holdFirstUpstream.Store(true)
+	oaHost1 := probe.NewOpenAIClientWithOptions(probe.OpenAIClientOptions{
+		Timeout: 5 * time.Second, AllowInsecureHTTP: true, HostConcurrency: 1,
+	})
+	shortExp := time.Now().UTC().Add(120 * time.Millisecond)
+	reader.creds[5502].ExpiresAt = &shortExp
+	runnerHost1 := NewProbeRunner(gdb, cipher, reader, oaHost1, fakeSVGRenderer{}, jClient, 4)
+
+	h1Done := make(chan error, 1)
+	go func() {
+		_, e := runnerHost1.RunChannelProbe(context.Background(), ch1.ID, "candy", true)
+		h1Done <- e
+	}()
+	<-upstreamEntered
+
+	h2Done := make(chan error, 1)
+	go func() {
+		_, e := runnerHost1.RunChannelProbe(context.Background(), ch2.ID, "candy", true)
+		h2Done <- e
+	}()
+	// Wait past shortExp (120ms) while ch2 is blocked on HostConcurrency=1!
+	time.Sleep(160 * time.Millisecond)
+	close(upstreamRelease)
+
+	require.NoError(t, <-h1Done)
+	errH2 := <-h2Done
+	require.ErrorIs(t, errH2, ErrProbeSkipped, "credential that expired during host-semaphore wait must abort before HTTP spend")
+	assert.Equal(t, int32(1), upstreamHits.Load(), "expired credential must incur 0 upstream HTTP requests")
+}
+
+type blockingCredentialReader struct {
+	fakeSub2Reader
+	calls   atomic.Int32
+	onFetch func(callNum int32)
+}
+
+func (b *blockingCredentialReader) FetchLiveCredential(ctx context.Context, dsn string, groupID, accountID int64) (*sub2.LiveCredential, error) {
+	n := b.calls.Add(1)
+	if b.onFetch != nil {
+		b.onFetch(n)
+	}
+	return b.fakeSub2Reader.FetchLiveCredential(ctx, dsn, groupID, accountID)
+}
+
+func TestRound4SplitSecretAndRefreshAuth(t *testing.T) {
+	gdb, err := db.Open(&config.Config{DatabaseDriver: "sqlite", DatabaseDSN: ":memory:"})
+	require.NoError(t, err)
+	cipher := crypto.NewCipher("round4-test-enc-key-123456")
+
+	encDSN, err := cipher.Encrypt("postgres://ro:pass@db.internal:5432/sub2api")
+	require.NoError(t, err)
+	src := model.Sub2Source{Name: "r4-src", BaseURL: "http://example", ReadonlyPGDSNEnc: encDSN, Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+
+	pol := model.Sub2GroupPolicy{
+		SourceID: src.ID, Sub2GroupID: 66, GroupName: "g66", DisplayAlias: "G66", Platform: "openai",
+		TargetModel: "model-r4", APIMode: "responses", ReasoningEffort: "low", MinReasoningTokens: 10,
+		ScheduleMode: "interval", IntervalMinutes: 60, WindowStart: "00:00", WindowEnd: "23:59", FixedTimesJSON: "[]",
+		EnablePandaProbe: true, PandaIntervalMinutes: 120, PandaSampleMode: "rotate",
+		OnlyAPIKey: true, OnlySchedulable: true, NewChannelPolicy: "manual", ExcludeKeywordsJSON: "[]", NewAPIChannelIDsJSON: "[]",
+		Enabled: true,
+	}
+	require.NoError(t, gdb.Create(&pol).Error)
+
+	ch := model.ChannelConfig{
+		SourceID: src.ID, Sub2GroupID: 66, Sub2AccountID: 6601, Name: "ch-r4", AccountType: "apikey",
+		Sub2Status: "active", Sub2Schedulable: true, Weight: 50, ProbeEnabled: true,
+		LastStatus: "pending", RedFlagsJSON: "[]",
+	}
+	require.NoError(t, gdb.Create(&ch).Error)
+
+	vl := model.VirtualLine{Slug: "r4-line", Name: "R4 Line", VisibleToPublic: true, HealthyWeightThreshold: 0.5, HealthyScoreThreshold: 80}
+	require.NoError(t, gdb.Create(&vl).Error)
+	require.NoError(t, gdb.Create(&model.VirtualLineBinding{VirtualLineID: vl.ID, PolicyID: pol.ID, Sub2GroupID: 66, Weight: 100, IncludeInPublic: true}).Error)
+
+	// -------------------------------------------------------------------------
+	// 1. R3-B01: Whitespace-split non-standard secrets MUST NEVER enter ProbeArtifact,
+	//    ProbeRun, PandaArtwork, or public DTO JSON (both normal and error responses).
+	// -------------------------------------------------------------------------
+	const upSecret = "upstream_custom_secret_7744"
+	const judgeSecret = "judge_custom_secret_5533"
+
+	var failMode atomic.Bool
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if failMode.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = fmt.Fprint(w, `{"error":{"message":"upstream_custom_\nsecret_7744 gateway err"}}`)
+			return
+		}
+		var svgBuf strings.Builder
+		svgBuf.WriteString(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600"><defs><mask id="mask-background"><rect width="800" height="600" fill="#ffffff"/></mask></defs><g id="task-panel" mask="url(#mask-background)">`)
+		for i := 0; i < 20; i++ {
+			fmt.Fprintf(&svgBuf, `<circle cx="%d" cy="%d" r="%d" fill="#224466"/><path d="M%d %d L%d %d Q%d %d %d %d" fill="none" stroke="#335577" stroke-width="3"/>`,
+				60+i*30, 80+i*15, 18+i%7, 40+i*25, 220+i*8, 120+i*25, 260+i*8, 160+i*20, 290+i*5, 200+i*20, 310+i*6)
+		}
+		svgBuf.WriteString(`</g></svg>`)
+		// Append a whitespace-split upstream secret OUTSIDE the <svg> tag so it hits ProbeArtifact.RawOutput
+		// while the valid SVG still reaches the judge!
+		rawOut := svgBuf.String() + "\n<!-- debug upstream_custom_\n  secret_7744 -->"
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "model-r4", "status": "completed", "output_text": rawOut,
+			"usage": map[string]any{"input_tokens": 20, "output_tokens": 120, "output_tokens_details": map[string]any{"reasoning_tokens": 90}},
+		})
+	}))
+	defer upSrv.Close()
+
+	// Judge echoes its OWN non-standard secret split across whitespace in verdict.Reason!
+	jSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		content, _ := json.Marshal(map[string]any{
+			"has_subject": true, "has_scene": true, "has_accessory": true, "has_prop_item": true,
+			"coherent_composition": true, "visual_score": 93,
+			"reason": "构图优秀 judge_custom_\nsecret_5533 通过",
+		})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":   "judge-r4",
+			"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"content": string(content)}}},
+		})
+	}))
+	defer jSrv.Close()
+
+	encJKey, err := cipher.Encrypt(judgeSecret)
+	require.NoError(t, err)
+	require.NoError(t, gdb.Create(&model.VisionJudgeConfig{
+		Enabled: true, BaseURL: jSrv.URL, APIKeyEnc: encJKey, Model: "judge-r4", MinScore: 70, TimeoutSec: 10,
+	}).Error)
+
+	expFuture := time.Now().UTC().Add(time.Hour)
+	plainReader := &fakeSub2Reader{
+		creds: map[int64]*sub2.LiveCredential{
+			6601: {AccountID: 6601, Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURL: upSrv.URL, APIKey: upSecret, ExpiresAt: &expFuture},
+		},
+	}
+	oa := probe.NewOpenAIClientWithOptions(probe.OpenAIClientOptions{Timeout: 5 * time.Second, AllowInsecureHTTP: true})
+	jc := probe.NewHTTPVisionJudgeWithOptions(probe.HTTPVisionJudgeOptions{AllowInsecureHTTP: true, MaxConcurrency: 2})
+	agg := NewAggregatorService(gdb, time.UTC)
+	runner := NewProbeRunner(gdb, cipher, plainReader, oa, fakeSVGRenderer{}, jc, 4)
+	runner.SetAggregator(agg)
+
+	// 1a. Normal Panda run (valid mask-background SVG + split secrets in RawOutput and JudgeReason).
+	okRun, err := runner.RunChannelProbe(context.Background(), ch.ID, "panda", true)
+	require.NoError(t, err)
+	require.Equal(t, "pass", okRun.Verdict, "valid mask-background SVG must still pass")
+
+	// 1b. Failed Panda run (HTTP 502 error body echoing split upstream secret).
+	failMode.Store(true)
+	errRun, err := runner.RunChannelProbe(context.Background(), ch.ID, "panda", true)
+	require.NoError(t, err)
+	require.Equal(t, "infra_error", errRun.Verdict)
+
+	stripWS := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			if unicode.IsSpace(r) {
+				return -1
+			}
+			return r
+		}, s)
+	}
+	var assertDecodedNoSecret func(v any, label string)
+	assertDecodedNoSecret = func(v any, label string) {
+		switch x := v.(type) {
+		case string:
+			assert.NotContains(t, stripWS(x), upSecret, "decoded %s must not contain upSecret", label)
+			assert.NotContains(t, stripWS(x), judgeSecret, "decoded %s must not contain judgeSecret", label)
+		case []any:
+			for i, item := range x {
+				assertDecodedNoSecret(item, fmt.Sprintf("%s[%d]", label, i))
+			}
+		case map[string]any:
+			for k, val := range x {
+				assertDecodedNoSecret(k, label+".key")
+				assertDecodedNoSecret(val, label+"."+k)
+			}
+		}
+	}
+
+	var runs []model.ProbeRun
+	require.NoError(t, gdb.Find(&runs).Error)
+	require.Len(t, runs, 2)
+	for _, r := range runs {
+		assert.NotContains(t, stripWS(r.ErrorMessage), upSecret)
+		assert.NotContains(t, stripWS(r.ErrorMessage), judgeSecret)
+		// R4-M02: Unmarshal SnapshotJSON so JSON-escaped \n sequences are decoded before checking!
+		var snapObj any
+		require.NoError(t, json.Unmarshal([]byte(r.SnapshotJSON), &snapObj))
+		assertDecodedNoSecret(snapObj, "ProbeRun.SnapshotJSON")
+	}
+
+	var artifacts []model.ProbeArtifact
+	require.NoError(t, gdb.Find(&artifacts).Error)
+	require.Len(t, artifacts, 2)
+	for _, a := range artifacts {
+		assert.NotContains(t, stripWS(a.RawOutput), upSecret)
+		assert.NotContains(t, stripWS(a.AuditError), upSecret)
+	}
+
+	var artworks []model.PandaArtwork
+	require.NoError(t, gdb.Find(&artworks).Error)
+	require.Len(t, artworks, 1)
+	assert.NotContains(t, stripWS(artworks[0].JudgeReason), judgeSecret)
+	assert.NotContains(t, stripWS(artworks[0].SanitizedSVG), upSecret)
+	var checksObj any
+	require.NoError(t, json.Unmarshal([]byte(artworks[0].ChecksJSON), &checksObj))
+	assertDecodedNoSecret(checksObj, "PandaArtwork.ChecksJSON")
+
+	// R4-M02: Explicitly assert non-empty target line, model, and artwork sample BEFORE checking decoded fields!
+	pubLines, err := agg.BuildPublicLines(context.Background(), false)
+	require.NoError(t, err)
+	require.Len(t, pubLines, 1, "public lines must contain the target virtual line")
+	assert.Equal(t, "r4-line", pubLines[0].Slug)
+	require.Len(t, pubLines[0].Models, 1, "public virtual line must contain target model")
+	assert.Equal(t, "model-r4", pubLines[0].Models[0].Model)
+	require.Len(t, pubLines[0].Models[0].PandaSamples, 1, "public model summary must contain the persisted artwork sample")
+
+	pubJSON, err := json.Marshal(pubLines)
+	require.NoError(t, err)
+	var pubDecoded any
+	require.NoError(t, json.Unmarshal(pubJSON, &pubDecoded))
+	assertDecodedNoSecret(pubDecoded, "PublicVirtualLineDTO")
+
+	// -------------------------------------------------------------------------
+	// 2. R3-H01: Channel paused WHILE the 2nd live FetchLiveCredential refresh is in flight
+	//    inside postWaitAuth must abort BEFORE HTTP spend (0 upstream hits!).
+	// -------------------------------------------------------------------------
+	var r3h01UpstreamHits atomic.Int32
+	r3h01Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		r3h01UpstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"model": "model-r4", "status": "completed", "output_text": `{}`})
+	}))
+	defer r3h01Srv.Close()
+
+	enteredRefresh := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	blkReader := &blockingCredentialReader{
+		fakeSub2Reader: fakeSub2Reader{
+			creds: map[int64]*sub2.LiveCredential{
+				6601: {AccountID: 6601, Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURL: r3h01Srv.URL, APIKey: upSecret, ExpiresAt: &expFuture},
+			},
+		},
+		onFetch: func(callNum int32) {
+			if callNum == 2 {
+				close(enteredRefresh)
+				<-releaseRefresh
+			}
+		},
+	}
+	oaFast := probe.NewOpenAIClientWithOptions(probe.OpenAIClientOptions{
+		Timeout: 5 * time.Second, AllowInsecureHTTP: true, StartGap: 5 * time.Millisecond,
+	})
+	runnerRefresh := NewProbeRunner(gdb, cipher, blkReader, oaFast, fakeSVGRenderer{}, jc, 4)
+	runnerRefresh.credRefreshAfter = 1 * time.Nanosecond // force 2nd FetchLiveCredential inside postWaitAuth
+
+	doneRefresh := make(chan error, 1)
+	go func() {
+		_, e := runnerRefresh.RunChannelProbe(context.Background(), ch.ID, "candy", false)
+		doneRefresh <- e
+	}()
+	<-enteredRefresh
+	// Admin pauses channel WHILE the 2nd read-only FetchLiveCredential is blocked!
+	require.NoError(t, gdb.Model(&ch).Update("probe_enabled", false).Error)
+	close(releaseRefresh)
+
+	errRefresh := <-doneRefresh
+	require.ErrorIs(t, errRefresh, ErrProbeSkipped, "pausing channel during live credential refresh must abort with ErrProbeSkipped")
+	assert.Equal(t, int32(2), blkReader.calls.Load(), "must have performed both initial and refresh credential reads")
+	assert.Equal(t, int32(0), r3h01UpstreamHits.Load(), "upstream must receive 0 HTTP requests when authorization expires during refresh")
 }

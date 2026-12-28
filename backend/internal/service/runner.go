@@ -7,13 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math/big"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"sub2-hub/internal/crypto"
 	"sub2-hub/internal/model"
@@ -26,7 +27,11 @@ var (
 	ErrProbeSkipped  = errors.New("channel is currently ineligible for probing")
 )
 
-var reSecretToken = regexp.MustCompile(`(?i)(bearer\s+[a-z0-9._\-]+|sk-[a-z0-9._\-]{8,})`)
+// ProbeExecMeta carries optional scheduling cycle metadata into ProbeRun persistence (P1-16).
+type ProbeExecMeta struct {
+	CycleID     string
+	TriggerType string // "scheduled" | "manual" | "fallback"
+}
 
 // ProbeRunner executes point-to-point Candy and Panda verification probes against individual upstream channels.
 type ProbeRunner struct {
@@ -38,7 +43,8 @@ type ProbeRunner struct {
 	judge      probe.VisionJudge
 	aggregator *AggregatorService
 
-	sem chan struct{} // shared concurrency cap across BOTH scheduled and manual probes
+	sem              chan struct{} // shared concurrency cap across BOTH scheduled and manual probes
+	credRefreshAfter time.Duration // re-fetch live read-only credential if queued longer than this (R2-H04)
 
 	mu        sync.Mutex
 	promptMu  sync.Mutex
@@ -59,15 +65,16 @@ func NewProbeRunner(
 		maxConcurrency = 4
 	}
 	return &ProbeRunner{
-		db:        db,
-		cipher:    cipher,
-		reader:    reader,
-		openai:    openai,
-		renderer:  renderer,
-		judge:     judge,
-		sem:       make(chan struct{}, maxConcurrency),
-		inFlight:  make(map[string]struct{}),
-		stateLock: make(map[uint]*sync.Mutex),
+		db:               db,
+		cipher:           cipher,
+		reader:           reader,
+		openai:           openai,
+		renderer:         renderer,
+		judge:            judge,
+		sem:              make(chan struct{}, maxConcurrency),
+		credRefreshAfter: 5 * time.Second,
+		inFlight:         make(map[string]struct{}),
+		stateLock:        make(map[uint]*sync.Mutex),
 	}
 }
 
@@ -107,17 +114,37 @@ func (r *ProbeRunner) getChannelStateMutex(channelID uint) *sync.Mutex {
 // RunChannelProbe executes either "candy" or "panda" verification directly against the channel's upstream base_url.
 // Performs full final eligibility validation right before any outbound HTTP call so disabled/paused channels incur ZERO token spend.
 func (r *ProbeRunner) RunChannelProbe(ctx context.Context, channelID uint, suite string, manual bool) (*model.ProbeRun, error) {
-	return r.RunChannelProbeWithGuard(ctx, channelID, suite, manual, nil)
+	trigger := "scheduled"
+	if manual {
+		trigger = "manual"
+	}
+	return r.RunChannelProbeWithMeta(ctx, channelID, suite, manual, nil, ProbeExecMeta{TriggerType: trigger})
 }
 
 // RunChannelProbeWithGuard executes a probe and, for non-manual runs, invokes an optional preOutboundCheck
-// right after acquiring the concurrency semaphore & account lock and right before any paid outbound call.
+// right after acquiring the account lock & concurrency semaphore and right before any paid outbound call.
 func (r *ProbeRunner) RunChannelProbeWithGuard(
 	ctx context.Context,
 	channelID uint,
 	suite string,
 	manual bool,
 	preOutboundCheck func(context.Context) bool,
+) (*model.ProbeRun, error) {
+	trigger := "scheduled"
+	if manual {
+		trigger = "manual"
+	}
+	return r.RunChannelProbeWithMeta(ctx, channelID, suite, manual, preOutboundCheck, ProbeExecMeta{TriggerType: trigger})
+}
+
+// RunChannelProbeWithMeta executes a probe with explicit scheduling cycle metadata and unified pre-spend checks.
+func (r *ProbeRunner) RunChannelProbeWithMeta(
+	ctx context.Context,
+	channelID uint,
+	suite string,
+	manual bool,
+	preOutboundCheck func(context.Context) bool,
+	meta ProbeExecMeta,
 ) (*model.ProbeRun, error) {
 	if suite != "candy" && suite != "panda" {
 		return nil, fmt.Errorf("unsupported probe suite %q", suite)
@@ -128,6 +155,14 @@ func (r *ProbeRunner) RunChannelProbeWithGuard(
 		return nil, fmt.Errorf("load channel: %w", err)
 	}
 
+	// P0-04: Acquire account-level lock BEFORE blocking on the global concurrency semaphore so
+	// duplicate manual/scheduled requests for the same real API key immediately fail fast with
+	// ErrProbeInFlight instead of queuing behind a busy worker and double-spending back-to-back.
+	if !r.acquireAccountLock(ch.SourceID, ch.Sub2AccountID) {
+		return nil, ErrProbeInFlight
+	}
+	defer r.releaseAccountLock(ch.SourceID, ch.Sub2AccountID)
+
 	// Shared concurrency cap across scheduled + manual runs.
 	select {
 	case r.sem <- struct{}{}:
@@ -135,12 +170,6 @@ func (r *ProbeRunner) RunChannelProbeWithGuard(
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-
-	// Account-level lock prevents concurrent probing of the same real API key across groups or suites.
-	if !r.acquireAccountLock(ch.SourceID, ch.Sub2AccountID) {
-		return nil, ErrProbeInFlight
-	}
-	defer r.releaseAccountLock(ch.SourceID, ch.Sub2AccountID)
 
 	// Re-read fresh config inside lock to avoid TOCTOU races after admin disables channel/source/policy.
 	if err := r.db.WithContext(ctx).First(&ch, channelID).Error; err != nil {
@@ -183,6 +212,7 @@ func (r *ProbeRunner) RunChannelProbeWithGuard(
 	if err != nil {
 		return nil, fmt.Errorf("fetch live sub2 credential: %w", err)
 	}
+	credFetchedAt := time.Now().UTC()
 	if !strings.EqualFold(cred.Platform, "openai") {
 		return nil, fmt.Errorf("%w: account platform %q is not openai", ErrProbeSkipped, cred.Platform)
 	}
@@ -193,27 +223,64 @@ func (r *ProbeRunner) RunChannelProbeWithGuard(
 		return nil, fmt.Errorf("%w: live sub2api account is not active/schedulable", ErrProbeSkipped)
 	}
 	// Always respect live expiration, 429 cooldown, overload, and temp-unschedulable protection windows.
-	if cooldown := cred.CooldownReason(time.Now().UTC()); cooldown != "" {
+	if cooldown := cred.CooldownReason(credFetchedAt); cooldown != "" {
 		return nil, fmt.Errorf("%w: %s", ErrProbeSkipped, cooldown)
 	}
 
-	// Re-verify full auto-schedule eligibility (including scheduler guard: window/fixed_times/config fingerprint)
-	// immediately before outbound spend, AFTER waiting on semaphore, account lock, and live credential fetch.
-	if !manual {
-		if !r.isAutoProbeStillEnabled(ctx, src.ID, policy.ID, ch.ID, suite) ||
-			(preOutboundCheck != nil && !preOutboundCheck(ctx)) {
-			return nil, fmt.Errorf("%w: source, group policy, schedule guard, or channel is no longer eligible before upstream call", ErrProbeSkipped)
-		}
+	// P0-03: Unified final pre-spend validation for BOTH manual and scheduled runs right after
+	// waiting on semaphore and live credential fetch.
+	if err := r.validateBeforeSpend(ctx, src.ID, policy.ID, ch.ID, suite, manual, preOutboundCheck, policy.TargetModel, src.ReadonlyPGDSNEnc); err != nil {
+		return nil, err
 	}
 
 	effectiveModel := sub2.ResolveMappedModel(policy.TargetModel, cred.ModelMapping, cred.DefaultMapping)
 	runUID := newPublicRunUID()
+	secrets := []string{cred.APIKey, cred.ProxyURL, dsn}
+
+	// R1-B01 / R2-H04: Post-wait authorization callback invoked by OpenAIClient AFTER acquiring proxy/host
+	// concurrency slots and global start-gap pacer, immediately before issuing the outbound HTTP call.
+	// Re-verifies local config/guards, cached credential expiration/cooldown, and refreshes live read-only
+	// sub2api account state when the wait exceeded credRefreshAfter.
+	postWaitAuth := func(checkCtx context.Context) error {
+		if err := r.validateBeforeSpend(checkCtx, src.ID, policy.ID, ch.ID, suite, manual, preOutboundCheck, policy.TargetModel, src.ReadonlyPGDSNEnc); err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		if cooldown := cred.CooldownReason(now); cooldown != "" {
+			return fmt.Errorf("%w: %s", ErrProbeSkipped, cooldown)
+		}
+		if r.credRefreshAfter > 0 && now.Sub(credFetchedAt) >= r.credRefreshAfter {
+			freshCred, refreshErr := r.reader.FetchLiveCredential(checkCtx, dsn, ch.Sub2GroupID, ch.Sub2AccountID)
+			if refreshErr != nil {
+				return fmt.Errorf("%w: re-verify live sub2 credential failed: %v", ErrProbeSkipped, refreshErr)
+			}
+			if !strings.EqualFold(freshCred.Platform, "openai") || !sub2.IsDirectAPIKeyType(freshCred.AccountType) {
+				return fmt.Errorf("%w: live sub2api account type/platform changed during wait", ErrProbeSkipped)
+			}
+			if policy.OnlySchedulable && (!freshCred.Schedulable || !strings.EqualFold(freshCred.Status, "active")) {
+				return fmt.Errorf("%w: live sub2api account became inactive/unschedulable during wait", ErrProbeSkipped)
+			}
+			freshMapped := sub2.ResolveMappedModel(policy.TargetModel, freshCred.ModelMapping, freshCred.DefaultMapping)
+			if freshCred.APIKey != cred.APIKey || freshCred.BaseURL != cred.BaseURL || freshCred.ProxyURL != cred.ProxyURL || freshMapped != effectiveModel {
+				return fmt.Errorf("%w: live sub2api credential/proxy/model mapping changed during wait", ErrProbeSkipped)
+			}
+			// R3-H01: Re-run local authorization & final cooldown check AFTER the potentially slow
+			// read-only FetchLiveCredential round-trip so pausing/switching/expiring during refresh still incurs 0 spend.
+			if err := r.validateBeforeSpend(checkCtx, src.ID, policy.ID, ch.ID, suite, manual, preOutboundCheck, policy.TargetModel, src.ReadonlyPGDSNEnc); err != nil {
+				return err
+			}
+			if cooldown := freshCred.CooldownReason(time.Now().UTC()); cooldown != "" {
+				return fmt.Errorf("%w: %s", ErrProbeSkipped, cooldown)
+			}
+		}
+		return nil
+	}
 
 	var run *model.ProbeRun
 	if suite == "candy" {
-		run, err = r.runCandyProbe(ctx, runUID, ch, policy, cred, effectiveModel)
+		run, err = r.runCandyProbe(ctx, runUID, ch, policy, cred, effectiveModel, meta, secrets, postWaitAuth)
 	} else {
-		run, err = r.runPandaProbe(ctx, runUID, ch, policy, cred, effectiveModel, manual, preOutboundCheck)
+		run, err = r.runPandaProbe(ctx, runUID, ch, policy, cred, effectiveModel, manual, preOutboundCheck, meta, secrets, postWaitAuth, src.ReadonlyPGDSNEnc)
 	}
 	if err != nil {
 		return nil, err
@@ -225,13 +292,58 @@ func (r *ProbeRunner) RunChannelProbeWithGuard(
 		return run, fmt.Errorf("update channel rolling status: %w", err)
 	}
 	if r.aggregator != nil {
-		r.aggregator.InvalidateCache()
+		r.aggregator.InvalidateMetricsCache()
 	}
 	return run, nil
 }
 
+func (r *ProbeRunner) validateBeforeSpend(
+	ctx context.Context,
+	sourceID, policyID, channelID uint,
+	suite string,
+	manual bool,
+	preOutboundCheck func(context.Context) bool,
+	expectedTargetModel string,
+	expectedDSNEnc string,
+) error {
+	var src model.Sub2Source
+	if err := r.db.WithContext(ctx).First(&src, sourceID).Error; err != nil || !src.Enabled {
+		return fmt.Errorf("%w: source is no longer enabled before upstream call", ErrProbeSkipped)
+	}
+	if expectedDSNEnc != "" && src.ReadonlyPGDSNEnc != expectedDSNEnc {
+		return fmt.Errorf("%w: source DSN rotated before upstream call", ErrProbeSkipped)
+	}
+	var p model.Sub2GroupPolicy
+	if err := r.db.WithContext(ctx).First(&p, policyID).Error; err != nil {
+		return fmt.Errorf("%w: group policy unavailable before upstream call", ErrProbeSkipped)
+	}
+	if expectedTargetModel != "" && p.TargetModel != expectedTargetModel {
+		return fmt.Errorf("%w: target model changed during wait before upstream call", ErrProbeSkipped)
+	}
+	var ch model.ChannelConfig
+	if err := r.db.WithContext(ctx).First(&ch, channelID).Error; err != nil {
+		return fmt.Errorf("%w: channel unavailable before upstream call", ErrProbeSkipped)
+	}
+	if reason := ChannelSkipReason(p, ch); reason != "" {
+		return fmt.Errorf("%w: %s", ErrProbeSkipped, reason)
+	}
+	if !manual {
+		if !p.Enabled {
+			return fmt.Errorf("%w: group policy paused before upstream call", ErrProbeSkipped)
+		}
+		if suite == "panda" && !p.EnablePandaProbe {
+			return fmt.Errorf("%w: panda probe disabled before upstream call", ErrProbeSkipped)
+		}
+		if preOutboundCheck != nil && !preOutboundCheck(ctx) {
+			return fmt.Errorf("%w: schedule guard rejected probe before upstream call", ErrProbeSkipped)
+		}
+	}
+	return nil
+}
+
 func persistContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	// R1-H08: 8s per attempt (max 2 attempts + 150ms = ~16.15s) strictly fits inside main.go's 25s unified shutdown budget.
+	return context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 }
 
 func (r *ProbeRunner) runCandyProbe(
@@ -241,6 +353,9 @@ func (r *ProbeRunner) runCandyProbe(
 	policy model.Sub2GroupPolicy,
 	cred *sub2.LiveCredential,
 	effectiveModel string,
+	meta ProbeExecMeta,
+	secrets []string,
+	postWaitAuth func(context.Context) error,
 ) (*model.ProbeRun, error) {
 	problem := probe.GenerateCandyProblem()
 	resp, callErr := r.openai.Do(ctx, probe.OpenAIRequest{
@@ -253,7 +368,13 @@ func (r *ProbeRunner) runCandyProbe(
 		SystemPrompt:    "你是一个精确的逻辑推理引擎。请仔细逐步推演后，严格只输出题目要求的 JSON 对象，不要包含多余说明。",
 		UserPrompt:      problem.Prompt,
 		MaxOutputTokens: 0,
+		KnownSecrets:    secrets,
+		PreSendCheck:    postWaitAuth,
 	})
+	// R1-B01: Post-wait pre-send rejection incurred zero upstream spend -> return clean ErrProbeSkipped.
+	if callErr != nil && errors.Is(callErr, probe.ErrPreOutboundRejected) {
+		return nil, fmt.Errorf("%w: %v", ErrProbeSkipped, callErr)
+	}
 
 	run := &model.ProbeRun{
 		RunUID:          runUID,
@@ -261,30 +382,37 @@ func (r *ProbeRunner) runCandyProbe(
 		Sub2GroupID:     ch.Sub2GroupID,
 		ChannelID:       ch.ID,
 		Sub2AccountID:   ch.Sub2AccountID,
-		ChannelName:     ch.Name,
-		GroupName:       policy.GroupName,
-		BaseURLDisplay:  ch.BaseURLDisplay,
+		ChannelName:     truncateRunes(ch.Name, 160),
+		GroupName:       truncateRunes(policy.GroupName, 120),
+		BaseURLDisplay:  truncateRunes(ch.BaseURLDisplay, 255),
 		Suite:           "candy",
-		RequestedModel:  policy.TargetModel,
-		EffectiveModel:  effectiveModel,
-		APIMode:         policy.APIMode,
-		ReasoningEffort: policy.ReasoningEffort,
+		CycleID:         truncateRunes(meta.CycleID, 64),
+		TriggerType:     truncateRunes(meta.TriggerType, 16),
+		RequestedModel:  truncateRunes(policy.TargetModel, 120),
+		EffectiveModel:  truncateRunes(effectiveModel, 120),
+		APIMode:         truncateRunes(policy.APIMode, 32),
+		ReasoningEffort: truncateRunes(policy.ReasoningEffort, 20),
 		RedFlagsJSON:    "[]",
 		SnapshotJSON:    "{}",
 		CreatedAt:       time.Now().UTC(),
 	}
 
 	if callErr != nil {
-		scrubbedErr := scrubErrorText(callErr.Error())
+		scrubbedErr := scrubErrorText(callErr.Error(), secrets...)
 		run.Verdict = "infra_error"
 		run.ErrorMessage = scrubbedErr
+		// R1-H07: Tag local concurrency/pacing waits distinctly so they never count toward upstream offline detection.
+		if errors.Is(callErr, probe.ErrLocalConcurrencyWait) {
+			run.RedFlagsJSON = MarshalStringSliceJSON([]string{"local_concurrency_wait"})
+		}
 		if resp != nil {
 			run.HTTPStatus = resp.HTTPStatus
-			run.ResponseModel = resp.ResponseModel
+			run.ResponseModel = truncateRunes(probe.ScrubSecrets(resp.ResponseModel, secrets...), 120)
 			run.InputTokens = resp.InputTokens
 			run.OutputTokens = resp.OutputTokens
 			run.ReasoningTokens = resp.ReasoningTokens
 			run.TtftMs = resp.HeaderMs
+			run.FirstTokenMs = resp.FirstTokenMs
 			run.TotalMs = resp.TotalMs
 		}
 		snap, _ := json.Marshal(map[string]any{
@@ -306,12 +434,22 @@ func (r *ProbeRunner) runCandyProbe(
 			policy.ReasoningEffort,
 			policy.MinReasoningTokens,
 		)
+		// R1-B02: Scrub any echoed credentials from Candy grade note and unexpected JSON keys before persistence.
+		grade.Note = probe.ScrubSecrets(grade.Note, secrets...)
+		if len(grade.ActualJSON) > 0 {
+			cleanActual := make(map[string]int, len(grade.ActualJSON))
+			for k, v := range grade.ActualJSON {
+				cleanActual[probe.ScrubSecrets(k, secrets...)] = v
+			}
+			grade.ActualJSON = cleanActual
+		}
 		run.HTTPStatus = resp.HTTPStatus
-		run.ResponseModel = resp.ResponseModel
+		run.ResponseModel = truncateRunes(probe.ScrubSecrets(resp.ResponseModel, secrets...), 120)
 		run.ReasoningTokens = resp.ReasoningTokens
 		run.InputTokens = resp.InputTokens
 		run.OutputTokens = resp.OutputTokens
 		run.TtftMs = resp.HeaderMs
+		run.FirstTokenMs = resp.FirstTokenMs
 		run.TotalMs = resp.TotalMs
 		run.MetaScore = grade.MetaScore
 		run.LogicScore = grade.LogicScore
@@ -325,9 +463,9 @@ func (r *ProbeRunner) runCandyProbe(
 		run.SnapshotJSON = string(snap)
 	}
 
-	persistCtx, persistCancel := persistContext(ctx)
-	defer persistCancel()
-	if err := r.db.WithContext(persistCtx).Create(run).Error; err != nil {
+	if err := r.persistWithRetry(ctx, run.RunUID, ch.ID, "candy", run.InputTokens+run.OutputTokens, func(pCtx context.Context) error {
+		return r.db.WithContext(pCtx).Create(run).Error
+	}); err != nil {
 		return nil, fmt.Errorf("persist candy probe run: %w", err)
 	}
 	return run, nil
@@ -451,11 +589,21 @@ func (r *ProbeRunner) runPandaProbe(
 	effectiveModel string,
 	manual bool,
 	preOutboundCheck func(context.Context) bool,
+	meta ProbeExecMeta,
+	secrets []string,
+	postWaitAuth func(context.Context) error,
+	origDSNEnc string,
 ) (*model.ProbeRun, error) {
 	spec, err := r.selectSVGPrompt(ctx)
 	if err != nil {
 		return nil, err
 	}
+	// P0-03: Re-verify eligibility AFTER prompt selection (which acquires promptMu & hits DB)
+	// immediately before initiating the paid outbound SVG generation request.
+	if err := r.validateBeforeSpend(ctx, ch.SourceID, policy.ID, ch.ID, "panda", manual, preOutboundCheck, policy.TargetModel, origDSNEnc); err != nil {
+		return nil, err
+	}
+
 	resp, callErr := r.openai.Do(ctx, probe.OpenAIRequest{
 		BaseURL:         cred.BaseURL,
 		APIKey:          cred.APIKey,
@@ -466,7 +614,13 @@ func (r *ProbeRunner) runPandaProbe(
 		SystemPrompt:    "你是一位精通 SVG 矢量插画与动画的前端工程师。严格只输出完整闭合的 <svg viewBox=\"0 0 800 500\" xmlns=\"http://www.w3.org/2000/svg\">...</svg> 代码，不要附带 Markdown 或解释文字，禁止包含 <script> 或外链资源。",
 		UserPrompt:      spec.Prompt,
 		MaxOutputTokens: 0,
+		KnownSecrets:    secrets,
+		PreSendCheck:    postWaitAuth,
 	})
+	// R1-B01: Post-wait pre-send rejection incurred zero upstream spend -> return clean ErrProbeSkipped.
+	if callErr != nil && errors.Is(callErr, probe.ErrPreOutboundRejected) {
+		return nil, fmt.Errorf("%w: %v", ErrProbeSkipped, callErr)
+	}
 
 	now := time.Now().UTC()
 	run := &model.ProbeRun{
@@ -475,34 +629,40 @@ func (r *ProbeRunner) runPandaProbe(
 		Sub2GroupID:     ch.Sub2GroupID,
 		ChannelID:       ch.ID,
 		Sub2AccountID:   ch.Sub2AccountID,
-		ChannelName:     ch.Name,
-		GroupName:       policy.GroupName,
-		BaseURLDisplay:  ch.BaseURLDisplay,
+		ChannelName:     truncateRunes(ch.Name, 160),
+		GroupName:       truncateRunes(policy.GroupName, 120),
+		BaseURLDisplay:  truncateRunes(ch.BaseURLDisplay, 255),
 		Suite:           "panda",
-		RequestedModel:  policy.TargetModel,
-		EffectiveModel:  effectiveModel,
-		APIMode:         policy.APIMode,
-		ReasoningEffort: policy.ReasoningEffort,
+		CycleID:         truncateRunes(meta.CycleID, 64),
+		TriggerType:     truncateRunes(meta.TriggerType, 16),
+		RequestedModel:  truncateRunes(policy.TargetModel, 120),
+		EffectiveModel:  truncateRunes(effectiveModel, 120),
+		APIMode:         truncateRunes(policy.APIMode, 32),
+		ReasoningEffort: truncateRunes(policy.ReasoningEffort, 20),
 		RedFlagsJSON:    "[]",
 		SnapshotJSON:    "{}",
 		CreatedAt:       now,
 	}
 
 	if callErr != nil {
-		scrubbedErr := scrubErrorText(callErr.Error())
+		scrubbedErr := scrubErrorText(callErr.Error(), secrets...)
 		run.Verdict = "infra_error"
 		run.ErrorMessage = scrubbedErr
+		if errors.Is(callErr, probe.ErrLocalConcurrencyWait) {
+			run.RedFlagsJSON = MarshalStringSliceJSON([]string{"local_concurrency_wait"})
+		}
 		var partialRaw, partialFinish string
 		if resp != nil {
 			run.HTTPStatus = resp.HTTPStatus
-			run.ResponseModel = resp.ResponseModel
+			run.ResponseModel = truncateRunes(probe.ScrubSecrets(resp.ResponseModel, secrets...), 120)
 			run.InputTokens = resp.InputTokens
 			run.OutputTokens = resp.OutputTokens
 			run.ReasoningTokens = resp.ReasoningTokens
 			run.TtftMs = resp.HeaderMs
+			run.FirstTokenMs = resp.FirstTokenMs
 			run.TotalMs = resp.TotalMs
-			partialRaw = capArtifactText(resp.OutputText, 256<<10)
-			partialFinish = resp.FinishReason
+			partialRaw = capArtifactText(probe.ScrubSecrets(resp.OutputText, secrets...), 256<<10)
+			partialFinish = truncateRunes(probe.ScrubSecrets(resp.FinishReason, secrets...), 64)
 		}
 		snap, _ := json.Marshal(map[string]any{
 			"panda": map[string]any{
@@ -513,23 +673,23 @@ func (r *ProbeRunner) runPandaProbe(
 			},
 		})
 		run.SnapshotJSON = string(snap)
-		persistCtx, persistCancel := persistContext(ctx)
-		defer persistCancel()
-		err = r.db.WithContext(persistCtx).Transaction(func(tx *gorm.DB) error {
-			if err := tx.Create(run).Error; err != nil {
-				return err
-			}
-			artifact := &model.ProbeArtifact{
-				RunUID:       runUID,
-				ChannelID:    ch.ID,
-				Suite:        "panda",
-				Prompt:       spec.Prompt,
-				RawOutput:    partialRaw,
-				FinishReason: partialFinish,
-				AuditError:   scrubbedErr,
-				CreatedAt:    now,
-			}
-			return tx.Create(artifact).Error
+		err = r.persistWithRetry(ctx, run.RunUID, ch.ID, "panda", run.InputTokens+run.OutputTokens, func(pCtx context.Context) error {
+			return r.db.WithContext(pCtx).Transaction(func(tx *gorm.DB) error {
+				if err := tx.Create(run).Error; err != nil {
+					return err
+				}
+				artifact := &model.ProbeArtifact{
+					RunUID:       runUID,
+					ChannelID:    ch.ID,
+					Suite:        "panda",
+					Prompt:       spec.Prompt,
+					RawOutput:    partialRaw,
+					FinishReason: partialFinish,
+					AuditError:   scrubbedErr,
+					CreatedAt:    now,
+				}
+				return tx.Create(artifact).Error
+			})
 		})
 		if err != nil {
 			return nil, fmt.Errorf("persist panda infra_error run: %w", err)
@@ -537,30 +697,30 @@ func (r *ProbeRunner) runPandaProbe(
 		return run, nil
 	}
 
-	redFlags := make([]string, 0)
-	metaScore := 100.0
-	if strings.TrimSpace(resp.ResponseModel) == "" {
-		metaScore -= 20
-		redFlags = append(redFlags, "model_missing")
-	} else if !probe.IsModelFamilyMatch(effectiveModel, resp.ResponseModel) {
-		metaScore -= 60
-		redFlags = append(redFlags, "model_mismatch")
-	}
-	requireReasoning := policy.ReasoningEffort != "" && policy.ReasoningEffort != "none"
-	if requireReasoning {
-		if resp.ReasoningTokens == 0 {
-			metaScore -= 50
-			redFlags = append(redFlags, "reasoning_tokens_zero")
-		} else if policy.MinReasoningTokens > 0 && resp.ReasoningTokens < policy.MinReasoningTokens {
-			metaScore -= 25
-			redFlags = append(redFlags, "reasoning_tokens_low")
-		}
-	}
-	if metaScore < 0 {
-		metaScore = 0
-	}
+	metaScore, redFlags := probe.EvaluateMetaScore(
+		effectiveModel,
+		resp.ResponseModel,
+		policy.ReasoningEffort,
+		resp.ReasoningTokens,
+		policy.MinReasoningTokens,
+	)
 
 	audit := probe.AuditAndSanitizePandaSVG(resp.OutputText, resp.FinishReason)
+	// R1-B02: Scrub check details and block any SVG echoing live credentials/secrets from entering public PandaArtwork!
+	for i := range audit.Checks {
+		audit.Checks[i].Detail = probe.ScrubSecrets(audit.Checks[i].Detail, secrets...)
+	}
+	svgContainsSecret := probe.ContainsKnownSecret(audit.SanitizedSVG, secrets...)
+	if svgContainsSecret {
+		audit.Valid = false
+		audit.SanitizedSVG = ""
+		audit.RedFlags = append(audit.RedFlags, "svg_secret_echo_blocked")
+		audit.Checks = append(audit.Checks, probe.PandaCheckItem{
+			Label:  "敏感凭证回显安全校验",
+			Passed: false,
+			Detail: "检测到模型输出疑似回显敏感凭据，已阻断进入公开作品库",
+		})
+	}
 	redFlags = append(redFlags, audit.RedFlags...)
 	checks := append([]probe.PandaCheckItem{}, audit.Checks...)
 
@@ -581,7 +741,7 @@ func (r *ProbeRunner) runPandaProbe(
 		// Vision Judge was enabled in DB, but failed to decrypt/load key: fail transparently as infra_error (never silently pass!).
 		redFlags = append(redFlags, "vision_judge_error")
 		run.Verdict = "infra_error"
-		run.ErrorMessage = scrubErrorText("vision judge config error: " + judgeLoadErr.Error())
+		run.ErrorMessage = scrubErrorText("vision judge config error: "+judgeLoadErr.Error(), secrets...)
 		checks = append(checks, probe.PandaCheckItem{
 			Label:  "独立视觉裁判配置校验",
 			Passed: false,
@@ -594,7 +754,7 @@ func (r *ProbeRunner) runPandaProbe(
 		if renderErr != nil {
 			redFlags = append(redFlags, "panda_render_failed")
 			run.Verdict = "infra_error"
-			run.ErrorMessage = scrubErrorText("resvg render error: " + renderErr.Error())
+			run.ErrorMessage = scrubErrorText("resvg render error: "+renderErr.Error(), secrets...)
 			checks = append(checks, probe.PandaCheckItem{
 				Label:  "矢量渲染管线（resvg）",
 				Passed: false,
@@ -602,10 +762,12 @@ func (r *ProbeRunner) runPandaProbe(
 			})
 			passed = false
 		} else {
-			if !manual && (!r.isAutoProbeStillEnabled(ctx, ch.SourceID, policy.ID, ch.ID, "panda") ||
-				(preOutboundCheck != nil && !preOutboundCheck(ctx))) {
-				// Upstream tokens were ALREADY spent: NEVER return ErrProbeSkipped (which would drop usage/artwork
-				// and trigger rotate fallback double-spend!). Persist run & artwork with judge skipped transparently.
+			// P0-03 / R1-B01: Re-check BOTH channel/policy eligibility AND live vision judge config right after render,
+			// AND attach a post-wait PreSendCheck callback to re-verify AFTER judge semaphore/start-gap/429 cooldown!
+			// Never return ErrProbeSkipped because upstream spend already occurred.
+			freshJudge, freshJudgeEnabled, freshJudgeErr := r.loadVisionJudgeSettings(ctx)
+			preJudgeErr := r.validateBeforeSpend(ctx, ch.SourceID, policy.ID, ch.ID, "panda", manual, preOutboundCheck, policy.TargetModel, origDSNEnc)
+			if preJudgeErr != nil {
 				redFlags = append(redFlags, "vision_judge_skipped_paused")
 				run.Verdict = "infra_error"
 				run.ErrorMessage = "group, schedule guard, or channel paused before vision judge call"
@@ -615,21 +777,67 @@ func (r *ProbeRunner) runPandaProbe(
 					Detail: "分组或渠道在渲染期间已暂停，已跳过视觉裁判调用以节省费用",
 				})
 				passed = false
+			} else if freshJudgeErr != nil {
+				redFlags = append(redFlags, "vision_judge_error")
+				run.Verdict = "infra_error"
+				run.ErrorMessage = scrubErrorText("vision judge config error: "+freshJudgeErr.Error(), secrets...)
+				checks = append(checks, probe.PandaCheckItem{
+					Label:  "独立视觉裁判配置校验",
+					Passed: false,
+					Detail: "视觉裁判配置在渲染期间变更且不可用，已跳过调用",
+				})
+				passed = false
+			} else if !freshJudgeEnabled {
+				// Vision judge was disabled by admin during resvg render -> skip judge cleanly.
+				judgeModel = ""
 			} else {
+				origJudge := freshJudge
+				judgeSettings = origJudge
+				judgeSettings.PreSendCheck = func(checkCtx context.Context) (*probe.VisionJudgeSettings, error) {
+					if err := r.validateBeforeSpend(checkCtx, ch.SourceID, policy.ID, ch.ID, "panda", manual, preOutboundCheck, policy.TargetModel, origDSNEnc); err != nil {
+						return nil, err
+					}
+					latestCfg, latestEnabled, latestErr := r.loadVisionJudgeSettings(checkCtx)
+					if latestErr != nil {
+						return nil, latestErr
+					}
+					if !latestEnabled {
+						return nil, errors.New("vision judge disabled while waiting for judge slot")
+					}
+					// R2-B01: Reject if judge provider, API key, or model rotated while queued so the runner's
+					// secret scrubbing set and recorded judgeModel can NEVER diverge from the actual HTTP call.
+					if latestCfg.BaseURL != origJudge.BaseURL || latestCfg.APIKey != origJudge.APIKey || latestCfg.Model != origJudge.Model {
+						return nil, errors.New("vision judge configuration rotated during queue wait")
+					}
+					return &origJudge, nil
+				}
+				judgeModel = origJudge.Model
+				judgeSecrets := append(append([]string(nil), secrets...), origJudge.APIKey)
 				verdict, judgeErr := r.judge.Evaluate(ctx, judgeSettings, spec, pngBytes)
 				if judgeErr != nil {
-					redFlags = append(redFlags, "vision_judge_error")
-					run.Verdict = "infra_error"
-					run.ErrorMessage = scrubErrorText("vision judge error: " + judgeErr.Error())
-					checks = append(checks, probe.PandaCheckItem{
-						Label:  fmt.Sprintf("独立视觉裁判（%s）", judgeSettings.Model),
-						Passed: false,
-						Detail: "视觉裁判请求异常，本次未完成视觉验收",
-					})
+					if errors.Is(judgeErr, probe.ErrPreOutboundRejected) {
+						redFlags = append(redFlags, "vision_judge_skipped_paused")
+						run.Verdict = "infra_error"
+						run.ErrorMessage = "group, schedule guard, channel, or vision judge changed during judge queue wait"
+						checks = append(checks, probe.PandaCheckItem{
+							Label:  fmt.Sprintf("独立视觉裁判（%s）", judgeSettings.Model),
+							Passed: false,
+							Detail: "排队等待期间策略或裁判状态已变更，已跳过视觉裁判调用以节省费用",
+						})
+					} else {
+						redFlags = append(redFlags, "vision_judge_error")
+						run.Verdict = "infra_error"
+						run.ErrorMessage = scrubErrorText("vision judge error: "+judgeErr.Error(), judgeSecrets...)
+						checks = append(checks, probe.PandaCheckItem{
+							Label:  fmt.Sprintf("独立视觉裁判（%s）", judgeSettings.Model),
+							Passed: false,
+							Detail: "视觉裁判请求异常，本次未完成视觉验收",
+						})
+					}
 					passed = false
 				} else {
 					judgeUsed = true
-					judgeReason = verdict.Reason
+					judgeReason = probe.ScrubSecrets(verdict.Reason, judgeSecrets...)
 					pandaScore = roundFloat1(audit.StructuralScore*0.25 + float64(verdict.VisualScore)*0.75)
 					passed = audit.Valid && metaScore >= 80 && verdict.Passed
 
@@ -643,7 +851,7 @@ func (r *ProbeRunner) runPandaProbe(
 							checkMark(verdict.HasScene),
 							checkMark(verdict.HasAccessory),
 							checkMark(verdict.HasPropItem),
-							verdict.Reason,
+							judgeReason,
 						),
 					})
 					if !verdict.Passed {
@@ -672,11 +880,12 @@ func (r *ProbeRunner) runPandaProbe(
 	artworkPassed := run.Verdict == "pass"
 
 	run.HTTPStatus = resp.HTTPStatus
-	run.ResponseModel = resp.ResponseModel
+	run.ResponseModel = truncateRunes(probe.ScrubSecrets(resp.ResponseModel, secrets...), 120)
 	run.ReasoningTokens = resp.ReasoningTokens
 	run.InputTokens = resp.InputTokens
 	run.OutputTokens = resp.OutputTokens
 	run.TtftMs = resp.HeaderMs
+	run.FirstTokenMs = resp.FirstTokenMs
 	run.TotalMs = resp.TotalMs
 	run.MetaScore = metaScore
 	run.PandaScore = pandaScore
@@ -699,55 +908,59 @@ func (r *ProbeRunner) runPandaProbe(
 	run.SnapshotJSON = string(snap)
 	checksBytes, _ := json.Marshal(checks)
 
-	persistCtx, persistCancel := persistContext(ctx)
-	defer persistCancel()
-	err = r.db.WithContext(persistCtx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Create(run).Error; err != nil {
-			return err
-		}
-		// Always persist complete raw graphic probe output & prompt for post-mortem analysis,
-		// regardless of whether the SVG passed structural/visual validation.
-		artifact := &model.ProbeArtifact{
-			RunUID:       runUID,
-			ChannelID:    ch.ID,
-			Suite:        "panda",
-			Prompt:       spec.Prompt,
-			RawOutput:    capArtifactText(resp.OutputText, 256<<10),
-			FinishReason: resp.FinishReason,
-			AuditError:   audit.ParseError,
-			CreatedAt:    now,
-		}
-		if err := tx.Create(artifact).Error; err != nil {
-			return err
-		}
-		// Only persist sanitized SVG into public gallery table when XML audit passed!
-		if audit.Valid && audit.SanitizedSVG != "" {
-			art := &model.PandaArtwork{
-				RunUID:           runUID,
-				Sub2GroupID:      ch.Sub2GroupID,
-				ChannelID:        ch.ID,
-				Model:            policy.TargetModel,
-				SceneTitle:       spec.SceneTitle,
-				SceneSubtitle:    spec.SceneSubtitle,
-				RequiredProps:    spec.RequiredProps,
-				PromptSeed:       spec.Seed,
-				Passed:           artworkPassed,
-				Score:            totalScore,
-				SVGElementsCount: audit.ElementsCount,
-				ReasoningTokens:  resp.ReasoningTokens,
-				OutputTokens:     resp.OutputTokens,
-				SanitizedSVG:     audit.SanitizedSVG,
-				ChecksJSON:       string(checksBytes),
-				JudgeUsed:        judgeUsed,
-				JudgeModel:       judgeModel,
-				JudgeReason:      judgeReason,
-				CreatedAt:        now,
-			}
-			if err := tx.Create(art).Error; err != nil {
+	scrubbedRaw := capArtifactText(probe.ScrubSecrets(resp.OutputText, secrets...), 256<<10)
+	scrubbedAuditErr := scrubErrorText(audit.ParseError, secrets...)
+	safeFinish := truncateRunes(probe.ScrubSecrets(resp.FinishReason, secrets...), 64)
+
+	err = r.persistWithRetry(ctx, run.RunUID, ch.ID, "panda", run.InputTokens+run.OutputTokens, func(pCtx context.Context) error {
+		return r.db.WithContext(pCtx).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Create(run).Error; err != nil {
 				return err
 			}
-		}
-		return nil
+			// Always persist complete raw graphic probe output & prompt for post-mortem analysis,
+			// regardless of whether the SVG passed structural/visual validation.
+			artifact := &model.ProbeArtifact{
+				RunUID:       runUID,
+				ChannelID:    ch.ID,
+				Suite:        "panda",
+				Prompt:       spec.Prompt,
+				RawOutput:    scrubbedRaw,
+				FinishReason: safeFinish,
+				AuditError:   scrubbedAuditErr,
+				CreatedAt:    now,
+			}
+			if err := tx.Create(artifact).Error; err != nil {
+				return err
+			}
+			// Only persist sanitized SVG into public gallery table when XML audit passed!
+			if audit.Valid && audit.SanitizedSVG != "" {
+				art := &model.PandaArtwork{
+					RunUID:           runUID,
+					Sub2GroupID:      ch.Sub2GroupID,
+					ChannelID:        ch.ID,
+					Model:            truncateRunes(policy.TargetModel, 120),
+					SceneTitle:       spec.SceneTitle,
+					SceneSubtitle:    spec.SceneSubtitle,
+					RequiredProps:    spec.RequiredProps,
+					PromptSeed:       truncateRunes(spec.Seed, 64),
+					Passed:           artworkPassed,
+					Score:            totalScore,
+					SVGElementsCount: audit.ElementsCount,
+					ReasoningTokens:  resp.ReasoningTokens,
+					OutputTokens:     resp.OutputTokens,
+					SanitizedSVG:     audit.SanitizedSVG,
+					ChecksJSON:       string(checksBytes),
+					JudgeUsed:        judgeUsed,
+					JudgeModel:       truncateRunes(judgeModel, 120),
+					JudgeReason:      judgeReason,
+					CreatedAt:        now,
+				}
+				if err := tx.Create(art).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
 	})
 	if err != nil {
 		return nil, fmt.Errorf("persist panda probe & artwork: %w", err)
@@ -785,11 +998,28 @@ func (r *ProbeRunner) loadVisionJudgeSettings(ctx context.Context) (probe.Vision
 }
 
 // updateChannelRollingState serializes per-channel rolling state recomputation
-// and filters strictly by requested_model so model changes never bleed old scores.
+// and verifies live policy.TargetModel inside the commit transaction with conditional WHERE
+// so in-flight runs from a previous model can NEVER race past an admin model switch (P0-05, R1-H05).
 func (r *ProbeRunner) updateChannelRollingState(ctx context.Context, channelID uint, targetModel string) error {
 	chMu := r.getChannelStateMutex(channelID)
 	chMu.Lock()
 	defer chMu.Unlock()
+
+	var ch model.ChannelConfig
+	if err := r.db.WithContext(ctx).Select("id", "source_id", "sub2_group_id").First(&ch, channelID).Error; err != nil {
+		return err
+	}
+	var livePolicy model.Sub2GroupPolicy
+	if err := r.db.WithContext(ctx).
+		Select("target_model").
+		Where("source_id = ? AND sub2_group_id = ?", ch.SourceID, ch.Sub2GroupID).
+		First(&livePolicy).Error; err != nil {
+		// R1-H05: Fail closed if policy cannot be loaded; never write unverified rolling state.
+		return fmt.Errorf("load live group policy for rolling state: %w", err)
+	}
+	if strings.TrimSpace(livePolicy.TargetModel) != "" && livePolicy.TargetModel != targetModel {
+		return nil
+	}
 
 	var recent []model.ProbeRun
 	if err := r.db.WithContext(ctx).
@@ -803,14 +1033,17 @@ func (r *ProbeRunner) updateChannelRollingState(ctx context.Context, channelID u
 		return nil
 	}
 
-	// Count consecutive leading UPSTREAM infra errors (exclude local judge/render errors from marking upstream offline).
+	// Count consecutive leading UPSTREAM infra errors (exclude local judge/render/concurrency-wait errors).
 	consecutiveUpstreamInfra := 0
 	for _, run := range recent {
 		if run.Verdict != "infra_error" {
 			break
 		}
 		flags := ParseStringSliceJSON(run.RedFlagsJSON)
-		if sliceContains(flags, "vision_judge_error") || sliceContains(flags, "panda_render_failed") || sliceContains(flags, "vision_judge_skipped_paused") {
+		if sliceContains(flags, "vision_judge_error") ||
+			sliceContains(flags, "panda_render_failed") ||
+			sliceContains(flags, "vision_judge_skipped_paused") ||
+			sliceContains(flags, "local_concurrency_wait") {
 			continue
 		}
 		consecutiveUpstreamInfra++
@@ -885,6 +1118,7 @@ func (r *ProbeRunner) updateChannelRollingState(ctx context.Context, channelID u
 		"avg_reasoning_tokens": avgReasoning,
 		"avg_ttft_ms":          avgTtft,
 		"red_flags_json":       recent[0].RedFlagsJSON,
+		"last_probed_model":    truncateRunes(targetModel, 120),
 		"last_probed_at":       recent[0].CreatedAt,
 	}
 	if len(validRuns) > 0 {
@@ -901,7 +1135,34 @@ func (r *ProbeRunner) updateChannelRollingState(ctx context.Context, channelID u
 		updates["last_panda_probed_at"] = latestAnyPanda.CreatedAt
 	}
 
-	return r.db.WithContext(ctx).Model(&model.ChannelConfig{}).Where("id = ?", channelID).Updates(updates).Error
+	// R1-H05 / R2-H02: Perform authoritative policy TargetModel check + channel UPDATE inside a single
+	// transaction (with FOR SHARE row lock on PostgreSQL; SQLite serializes via MaxOpenConns=1).
+	// Checking policy.TargetModel as the authoritative source prevents stale model A probes from clobbering
+	// a switch to model B, while ensuring valid model B probes ALWAYS succeed even on legacy channels.
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var p model.Sub2GroupPolicy
+		policyQuery := tx.Select("target_model").
+			Where("source_id = ? AND sub2_group_id = ?", ch.SourceID, ch.Sub2GroupID)
+		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+			policyQuery = policyQuery.Clauses(clause.Locking{Strength: "SHARE"})
+		}
+		if err := policyQuery.First(&p).Error; err != nil {
+			return err
+		}
+		if strings.TrimSpace(p.TargetModel) != "" && p.TargetModel != targetModel {
+			return nil
+		}
+		res := tx.Model(&model.ChannelConfig{}).
+			Where("id = ?", channelID).
+			Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return fmt.Errorf("channel %d not found when updating rolling state", channelID)
+		}
+		return nil
+	})
 }
 
 func newPublicRunUID() string {
@@ -910,13 +1171,43 @@ func newPublicRunUID() string {
 	return "pr_" + hex.EncodeToString(b)
 }
 
-func scrubErrorText(raw string) string {
-	s := reSecretToken.ReplaceAllString(raw, "[REDACTED]")
+func (r *ProbeRunner) persistWithRetry(ctx context.Context, runUID string, channelID uint, suite string, totalTokens int, fn func(context.Context) error) error {
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			time.Sleep(150 * time.Millisecond)
+		}
+		pCtx, pCancel := persistContext(ctx)
+		err := fn(pCtx)
+		pCancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+	}
+	log.Printf("[CRITICAL][BILLING_PERSIST_FAILED] run_uid=%s channel=%d suite=%s tokens=%d err=%v",
+		runUID, channelID, suite, totalTokens, scrubErrorText(lastErr.Error()))
+	return lastErr
+}
+
+func scrubErrorText(raw string, knownSecrets ...string) string {
+	s := probe.ScrubSecrets(raw, knownSecrets...)
 	runes := []rune(s)
 	if len(runes) > 500 {
 		s = string(runes[:500]) + "..."
 	}
 	return s
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
 }
 
 func capArtifactText(raw string, maxBytes int) string {

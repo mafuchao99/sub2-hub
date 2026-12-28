@@ -20,6 +20,15 @@ export function setStoredAdminToken(token: string) {
   }
 }
 
+export class ApiError extends Error {
+  status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
 async function requestJson<T>(
   path: string,
   options: RequestInit = {},
@@ -45,7 +54,7 @@ async function requestJson<T>(
     } catch {
       // ignore non-json error bodies
     }
-    throw new Error(msg)
+    throw new ApiError(res.status, msg)
   }
   return (await res.json()) as T
 }
@@ -63,10 +72,10 @@ export const hubApi = {
     })
   },
 
-  getAdminOverview(token: string) {
+  getAdminOverview(token: string, signal?: AbortSignal) {
     return requestJson<Record<string, unknown>>(
       '/api/admin/overview',
-      { method: 'GET' },
+      { method: 'GET', signal },
       token
     )
   },
@@ -79,6 +88,7 @@ export const hubApi = {
       baseUrl: string
       readonlyPgDsn: string
       enabled?: boolean
+      createOnly?: boolean
     }
   ) {
     return requestJson<{ id: number; name: string }>(
@@ -152,7 +162,7 @@ export const hubApi = {
     )
   },
 
-  getProbeJob(token: string, jobId: string) {
+  getProbeJob(token: string, jobId: string, signal?: AbortSignal) {
     return requestJson<{
       jobId: string
       channelId: number
@@ -166,7 +176,7 @@ export const hubApi = {
       responseModel?: string
       errorMessage?: string
       elapsedMs: number
-    }>(`/api/admin/probe-jobs/${encodeURIComponent(jobId)}`, { method: 'GET' }, token)
+    }>(`/api/admin/probe-jobs/${encodeURIComponent(jobId)}`, { method: 'GET', signal }, token)
   },
 
   issueEmbedToken(token: string, ttlSeconds = 600, signal?: AbortSignal) {

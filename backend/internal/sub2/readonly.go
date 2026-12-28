@@ -168,16 +168,20 @@ func (r *PGReader) getPool(ctx context.Context, dsn string) (*pgxpool.Pool, erro
 		pool.Close()
 		return existing, nil
 	}
-	// Cap total cached pools to avoid leaks across DSN rotations.
+	// Cap total cached pools to avoid leaks across DSN rotations; close evicted pool OUTSIDE the lock.
+	var evicted *pgxpool.Pool
 	if len(r.pools) >= 8 {
 		for k, old := range r.pools {
 			delete(r.pools, k)
-			old.Close()
+			evicted = old
 			break
 		}
 	}
 	r.pools[dsn] = pool
 	r.mu.Unlock()
+	if evicted != nil {
+		evicted.Close()
+	}
 	return pool, nil
 }
 
@@ -322,12 +326,15 @@ func (r *PGReader) FetchLiveCredential(ctx context.Context, dsn string, groupID,
 
 	var (
 		cred                                   LiveCredential
-		credBytes                              []byte
+		rawBaseURL, apiKey                     string
+		mappingBytes                           []byte
 		proxyID                                *int64
 		proxyProto, proxyHost, proxyUser, pass string
 		proxyPort                              int
 		proxyStatus                            string
 	)
+	// P1-15: Project ONLY the minimal fields required for probing (base_url, api_key, model_mapping),
+	// never transferring unrelated OAuth tokens or extra credentials JSON blobs over the wire.
 	err = tx.QueryRow(qCtx, `
 		SELECT
 			a.id,
@@ -340,7 +347,9 @@ func (r *PGReader) FetchLiveCredential(ctx context.Context, dsn string, groupID,
 			a.rate_limit_reset_at,
 			a.overload_until,
 			a.temp_unschedulable_until,
-			COALESCE(a.credentials, '{}'::jsonb),
+			COALESCE(a.credentials->>'base_url', ''),
+			COALESCE(a.credentials->>'api_key', ''),
+			COALESCE(a.credentials->'model_mapping', '{}'::jsonb),
 			COALESCE(g.default_mapped_model, ''),
 			a.proxy_id,
 			COALESCE(p.protocol, ''),
@@ -367,7 +376,9 @@ func (r *PGReader) FetchLiveCredential(ctx context.Context, dsn string, groupID,
 		&cred.RateLimitResetAt,
 		&cred.OverloadUntil,
 		&cred.TempUnschedulableUntil,
-		&credBytes,
+		&rawBaseURL,
+		&apiKey,
+		&mappingBytes,
 		&cred.DefaultMapping,
 		&proxyID,
 		&proxyProto,
@@ -381,16 +392,18 @@ func (r *PGReader) FetchLiveCredential(ctx context.Context, dsn string, groupID,
 		return nil, fmt.Errorf("query live account credential (group=%d, account=%d): %w", groupID, accountID, err)
 	}
 
-	rawBaseURL, apiKey, mapping := parseCredentialsJSON(credBytes)
-	// Only default to api.openai.com for openai apikey accounts; upstream accounts must declare base_url.
-	if strings.TrimSpace(rawBaseURL) == "" {
-		if strings.EqualFold(cred.Platform, "openai") && strings.EqualFold(cred.AccountType, "apikey") {
+	rawBaseURL = strings.TrimRight(strings.TrimSpace(rawBaseURL), "/")
+	apiKey = strings.TrimSpace(apiKey)
+	mapping := parseModelMappingJSON(mappingBytes)
+	// Only default to api.openai.com for openai direct apikey accounts; upstream accounts must declare base_url.
+	if rawBaseURL == "" {
+		if strings.EqualFold(cred.Platform, "openai") && IsDirectAPIKeyType(cred.AccountType) {
 			rawBaseURL = DefaultOpenAIBaseURL
 		} else {
 			return nil, ErrEmptyUpstreamURL
 		}
 	}
-	cred.BaseURL = strings.TrimRight(strings.TrimSpace(rawBaseURL), "/")
+	cred.BaseURL = rawBaseURL
 	cred.APIKey = apiKey
 	cred.ModelMapping = mapping
 

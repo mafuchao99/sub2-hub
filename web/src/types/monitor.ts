@@ -72,6 +72,7 @@ export interface PandaArtworkSample {
   judgeUsed?: boolean
   judgeModel?: string
   judgeReason?: string
+  statusReason?: string
   checks: PandaVerificationCheck[]
   codeSnippet?: string
 }
@@ -106,6 +107,9 @@ export interface GroupProbeConfig {
   windowEnd: string
   fixedTimes: string[]
   candyPacingMode?: CandyPacingMode
+  effectivePaceSeconds?: number
+  estimatedCycleMinutes?: number
+  paceClamped?: boolean
   enablePandaProbe: boolean
   pandaIntervalMinutes: number
   pandaSampleMode?: PandaSampleMode
@@ -301,6 +305,7 @@ export interface ProbeRunRecord {
   inputTokens: number
   outputTokens: number
   ttftMs: number
+  firstTokenMs?: number
   totalMs: number
   httpStatus: number
   redFlags: string[]
@@ -362,6 +367,13 @@ export interface SVGPromptConfigDTO {
 export interface SVGPromptsOverviewDTO {
   config: SVGPromptConfigDTO
   items: SVGPromptItem[]
+}
+
+export interface ActiveManualProbeJob {
+  channelId: number
+  suite: 'candy' | 'panda'
+  jobId?: string
+  elapsedSec?: number
 }
 
 export interface MockSub2ErrorLog {

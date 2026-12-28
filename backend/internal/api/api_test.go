@@ -2,10 +2,12 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -642,4 +644,147 @@ func TestAdminAsyncProbeJobReturnsAcceptedAndPollsError(t *testing.T) {
 		}
 		return jobResp.Status == "error" && jobResp.ErrorMessage != ""
 	}, 2*time.Second, 20*time.Millisecond)
+}
+
+func TestAdminHardeningMalformedJSONDedupModelSwitchAndMaskDSN(t *testing.T) {
+	router, cfg, _, _, _, _ := setupTestRouter(t, false)
+
+	// 1. /readyz reports ready when own DB is reachable (P1-22).
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"ready"`)
+
+	// 2. Malformed non-empty JSON to TriggerChannelProbe returns 400 (P0-03).
+	w = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/channels/1/probe", bytes.NewBufferString(`{"suite":`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+
+	// 3. maskPGDSN parses URL & KV DSNs safely via pgx and fails closed on invalid input (P0-02).
+	assert.Equal(t, "postgres://sub2_ro:••••@db.internal:5432/sub2api", maskPGDSN("postgres://sub2_ro:p%40ss%3Fword@db.internal:5432/sub2api?sslmode=disable"))
+	maskedKV := maskPGDSN("host=db.internal port=5432 user=sub2_ro password='my secret pass' dbname=sub2api")
+	assert.Equal(t, "postgres://sub2_ro:••••@db.internal:5432/sub2api", maskedKV)
+	assert.NotContains(t, maskedKV, "my secret pass")
+	assert.Equal(t, "postgres://***masked***", maskPGDSN("postgres://sub2_ro:p@ss?word@db.internal:5432/sub2api"))
+	assert.Equal(t, "postgres://***masked***", maskPGDSN("postgres://[::1:bad"))
+	assert.Equal(t, "postgres://***masked***", maskPGDSN("raw-secret-without-kv"))
+
+	// 4. R1-H06 / R2-M04: createOnly=true strictly enforces backend validation (rejects ID, empty DSN, and duplicate name with 409).
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/sources", bytes.NewBufferString(`{"id":1,"name":"s-new","baseUrl":"http://new","readonlyPgDsn":"postgres://u:p@h:5432/sub2api","createOnly":true}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/sources", bytes.NewBufferString(`{"name":"s-new","baseUrl":"http://new","createOnly":true}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/sources", bytes.NewBufferString(`{"name":"s1","baseUrl":"http://new","readonlyPgDsn":"postgres://u:p@h:5432/sub2api","createOnly":true}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusConflict, w.Code)
+
+	// 5. P0-05: Switching targetModel via PUT /api/admin/groups/1/policy succeeds and clears stale model attribution.
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/api/admin/groups/1/policy", bytes.NewBufferString(`{"targetModel":"gpt-6.4-next"}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+}
+
+func TestAdminManualProbeHTTPDedupAndAccountConflict(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{
+		DatabaseDriver:        "sqlite",
+		DatabaseDSN:           ":memory:",
+		AdminToken:            "test-admin-token-123456",
+		EmbedSecret:           "test-embed-secret-123456",
+		EncryptionKey:         "test-enc-key-1234567890",
+		AllowedFrameAncestors: "'self'",
+		Location:              time.UTC,
+		ManualProbeQueueLimit: 4,
+	}
+	gdb, err := db.Open(cfg)
+	require.NoError(t, err)
+	cipher := crypto.NewCipher(cfg.EncryptionKey)
+	agg := service.NewAggregatorService(gdb, time.UTC)
+	runner := service.NewProbeRunner(gdb, cipher, nil, nil, nil, nil, 1)
+	admH := NewAdminHandler(cfg, gdb, cipher, nil, nil, runner, agg)
+	router := NewRouter(cfg, NewPublicHandler(agg), admH, nil)
+
+	src := model.Sub2Source{Name: "s-dedup", Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+	ch := model.ChannelConfig{
+		SourceID: src.ID, Sub2GroupID: 10, Sub2AccountID: 777, Name: "ch-dedup",
+		AccountType: "apikey", Sub2Status: "active", Sub2Schedulable: true, Weight: 50, ProbeEnabled: true,
+		LastStatus: "pending", RedFlagsJSON: "[]",
+	}
+	require.NoError(t, gdb.Create(&ch).Error)
+
+	// Pre-register an active manual job for channel ch.ID:candy to verify HTTP submission dedup & cross-suite 409 deterministically!
+	admH.jobsMu.Lock()
+	admH.manualJobs["mj_active_1"] = &manualProbeJob{
+		JobID: "mj_active_1", ChannelID: ch.ID, Suite: "candy", Status: "running", StartedAt: time.Now().UTC(),
+	}
+	admH.activeByChanSuite[fmt.Sprintf("%d:candy", ch.ID)] = "mj_active_1"
+	admH.activeByAccount[fmt.Sprintf("%d:%d", src.ID, ch.Sub2AccountID)] = "mj_active_1"
+	admH.activeJobCount = 1
+	admH.jobsMu.Unlock()
+
+	// Duplicate async candy probe returns 202 with existing jobId & deduplicated=true (TEST-05 / P0-04).
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/admin/channels/%d/probe", ch.ID), bytes.NewBufferString(`{"suite":"candy","force":true,"async":true}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusAccepted, w.Code)
+	var dupResp struct {
+		JobID        string `json:"jobId"`
+		Deduplicated bool   `json:"deduplicated"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &dupResp))
+	assert.Equal(t, "mj_active_1", dupResp.JobID)
+	assert.True(t, dupResp.Deduplicated)
+
+	// Different suite (panda) on the same real account while candy is active returns 409 Conflict!
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/admin/channels/%d/probe", ch.ID), bytes.NewBufferString(`{"suite":"panda","force":true,"async":true}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusConflict, w.Code)
+
+	// Synchronous probe on the same real account while active ALSO returns 409 Conflict (R1-M01)!
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/admin/channels/%d/probe", ch.ID), bytes.NewBufferString(`{"suite":"candy","force":true,"async":false}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusConflict, w.Code)
+
+	// R2-M05: StopBackgroundAdmission blocks new async submissions with 503 without calling bgWG.Add(1).
+	var bgWG sync.WaitGroup
+	admH.SetLifecycle(context.Background(), &bgWG)
+	admH.jobsMu.Lock()
+	admH.releaseActiveManualJobLocked("mj_active_1", fmt.Sprintf("%d:candy", ch.ID), fmt.Sprintf("%d:%d", src.ID, ch.Sub2AccountID))
+	admH.jobsMu.Unlock()
+	admH.StopBackgroundAdmission()
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/admin/channels/%d/probe", ch.ID), bytes.NewBufferString(`{"suite":"candy","force":true,"async":true}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	bgWG.Wait() // Must return immediately because bgWG.Add(1) was never called after StopBackgroundAdmission.
 }

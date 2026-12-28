@@ -7,6 +7,7 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react'
+import { useEffect } from 'react'
 import {
   Area,
   AreaChart,
@@ -30,22 +31,22 @@ const DIMENSION_ITEMS = [
   {
     key: 'meta' as const,
     label: '模型指纹与思考链完整度',
-    weight: '30%',
+    weight: '糖果 35% · SVG 30%',
     desc: '响应模型版本一致性校验 + reasoning_tokens 满血基线核验',
     icon: Brain,
   },
   {
     key: 'logic' as const,
     label: '糖果答题（动态约束推理）',
-    weight: '40%',
+    weight: '糖果总分 65%',
     desc: '多套模板 + 每次随机参数生成新题，Go 后端确定性算答案防缓存',
     icon: Candy,
   },
   {
     key: 'panda' as const,
     label: 'SVG 创作（随机动态 SVG + 视觉裁判）',
-    weight: '30%',
-    desc: '随机场景与配饰防关键词劫持，resvg 渲染 PNG 交独立视觉模型验收',
+    weight: 'SVG 总分 70%',
+    desc: '随机场景与配饰防关键词劫持，resvg 渲染 PNG 交独立视觉模型验收（结构 25% + 视觉 75%）',
     icon: Palette,
   },
 ]
@@ -55,10 +56,24 @@ export function ModelDetailDrawer({
   model,
   onClose,
 }: ModelDetailDrawerProps) {
+  useEffect(() => {
+    if (!model) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [model, onClose])
+
   if (!model) return null
 
   return (
-    <div className='fixed inset-0 z-50 flex justify-end'>
+    <div
+      role='dialog'
+      aria-modal='true'
+      aria-label={`${model.model} 防降智核验明细`}
+      className='fixed inset-0 z-50 flex justify-end'
+    >
       <div
         className='fixed inset-0 bg-slate-950/45 backdrop-blur-[2px] transition-opacity'
         onClick={onClose}
@@ -260,7 +275,7 @@ export function ModelDetailDrawer({
                         <Icon className='text-muted-copy h-3.5 w-3.5' />
                         <span>{item.label}</span>
                         <span className='bg-muted-surface text-muted-copy rounded px-1.5 py-0.5 text-[10px]'>
-                          权重 {item.weight}
+                          {item.weight}
                         </span>
                       </div>
                       <ScorePill score={val} />

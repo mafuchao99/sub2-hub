@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"sort"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
 	"gorm.io/gorm"
 
 	"sub2-hub/internal/config"
@@ -52,8 +54,16 @@ type AdminHandler struct {
 	runner     *service.ProbeRunner
 	aggregator *service.AggregatorService
 
-	jobsMu     sync.Mutex
-	manualJobs map[string]*manualProbeJob
+	appCtx    context.Context
+	bgWG      *sync.WaitGroup
+	bgMu      sync.Mutex
+	bgClosing bool
+
+	jobsMu            sync.Mutex
+	manualJobs        map[string]*manualProbeJob
+	activeByChanSuite map[string]string // "channelID:suite" -> jobID
+	activeByAccount   map[string]string // "sourceID:sub2AccountID" -> jobID
+	activeJobCount    int
 }
 
 func NewAdminHandler(
@@ -66,15 +76,49 @@ func NewAdminHandler(
 	aggregator *service.AggregatorService,
 ) *AdminHandler {
 	return &AdminHandler{
-		cfg:        cfg,
-		db:         db,
-		cipher:     cipher,
-		reader:     reader,
-		syncSvc:    syncSvc,
-		runner:     runner,
-		aggregator: aggregator,
-		manualJobs: make(map[string]*manualProbeJob),
+		cfg:               cfg,
+		db:                db,
+		cipher:            cipher,
+		reader:            reader,
+		syncSvc:           syncSvc,
+		runner:            runner,
+		aggregator:        aggregator,
+		appCtx:            context.Background(),
+		manualJobs:        make(map[string]*manualProbeJob),
+		activeByChanSuite: make(map[string]string),
+		activeByAccount:   make(map[string]string),
 	}
+}
+
+// SetLifecycle binds async manual probe goroutines to the server's shutdown context & WaitGroup (P1-20).
+func (h *AdminHandler) SetLifecycle(ctx context.Context, wg *sync.WaitGroup) {
+	h.bgMu.Lock()
+	if ctx != nil {
+		h.appCtx = ctx
+	}
+	h.bgWG = wg
+	h.bgClosing = false
+	h.bgMu.Unlock()
+}
+
+// StopBackgroundAdmission atomically prevents any new async manual probe from calling bgWG.Add(1)
+// so main.go can safely run bgWG.Wait() concurrently with srv.Shutdown without a WaitGroup race (R2-M05).
+func (h *AdminHandler) StopBackgroundAdmission() {
+	h.bgMu.Lock()
+	h.bgClosing = true
+	h.bgMu.Unlock()
+}
+
+// PingOwnDB verifies connectivity to sub2-hub's own database for /readyz (P1-22).
+func (h *AdminHandler) PingOwnDB(ctx context.Context) error {
+	if h.db == nil {
+		return errors.New("database handle is nil")
+	}
+	sqlDB, err := h.db.DB()
+	if err != nil {
+		return err
+	}
+	return sqlDB.PingContext(ctx)
 }
 
 func (h *AdminHandler) GetOverview(c *gin.Context) {
@@ -118,6 +162,7 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 		return
 	}
 	channelsByGroup := make(map[string][]gin.H)
+	eligibleCountByGroup := make(map[string]int)
 	policyMap := make(map[string]model.Sub2GroupPolicy, len(policies))
 	for _, p := range policies {
 		policyMap[fmt.Sprintf("%d:%d", p.SourceID, p.Sub2GroupID)] = p
@@ -136,6 +181,10 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 		if chSub2Status == "" {
 			chSub2Status = "active"
 		}
+		skipReason := service.ChannelSkipReason(p, ch)
+		if skipReason == "" {
+			eligibleCountByGroup[gk]++
+		}
 		channelsByGroup[gk] = append(channelsByGroup[gk], gin.H{
 			"id":                 ch.ID,
 			"sub2AccountId":      ch.Sub2AccountID,
@@ -150,7 +199,7 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 			"weight":             ch.Weight,
 			"probeEnabled":       ch.ProbeEnabled,
 			"excludedFromPublic": ch.ExcludedFromPublic,
-			"skipReason":         service.ChannelSkipReason(p, ch),
+			"skipReason":         skipReason,
 			"lastStatus":         ch.LastStatus,
 			"lastScore":          ch.LastScore,
 			"breakdown": gin.H{
@@ -173,7 +222,8 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 		if strings.EqualFold(p.Sub2Status, "removed") {
 			continue
 		}
-		chs := channelsByGroup[fmt.Sprintf("%d:%d", p.SourceID, p.Sub2GroupID)]
+		gk := fmt.Sprintf("%d:%d", p.SourceID, p.Sub2GroupID)
+		chs := channelsByGroup[gk]
 		if chs == nil {
 			chs = []gin.H{}
 		}
@@ -181,6 +231,7 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 		if pSub2Status == "" {
 			pSub2Status = "active"
 		}
+		effPace, estCycleMin, paceClamped := service.CandyScheduleStats(p, eligibleCountByGroup[gk])
 		groupDTOs = append(groupDTOs, gin.H{
 			"id":           p.ID,
 			"sourceId":     p.SourceID,
@@ -192,20 +243,23 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 			"sub2Status":   pSub2Status,
 			"enabled":      p.Enabled,
 			"probeConfig": gin.H{
-				"targetModel":          p.TargetModel,
-				"apiMode":              p.APIMode,
-				"reasoningEffort":      p.ReasoningEffort,
-				"minReasoningTokens":   p.MinReasoningTokens,
-				"scheduleMode":         p.ScheduleMode,
-				"intervalMinutes":      p.IntervalMinutes,
-				"windowStart":          p.WindowStart,
-				"windowEnd":            p.WindowEnd,
-				"fixedTimes":           service.ParseStringSliceJSON(p.FixedTimesJSON),
-				"candyPacingMode":      service.NormalizeCandyPacingMode(p.CandyPacingMode),
-				"enablePandaProbe":     p.EnablePandaProbe,
-				"pandaIntervalMinutes": p.PandaIntervalMinutes,
-				"pandaSampleMode":      service.NormalizePandaSampleMode(p.PandaSampleMode),
-				"pandaCustomTheme":     p.PandaCustomTheme,
+				"targetModel":           p.TargetModel,
+				"apiMode":               p.APIMode,
+				"reasoningEffort":       p.ReasoningEffort,
+				"minReasoningTokens":    p.MinReasoningTokens,
+				"scheduleMode":          p.ScheduleMode,
+				"intervalMinutes":       p.IntervalMinutes,
+				"windowStart":           p.WindowStart,
+				"windowEnd":             p.WindowEnd,
+				"fixedTimes":            service.ParseStringSliceJSON(p.FixedTimesJSON),
+				"candyPacingMode":       service.NormalizeCandyPacingMode(p.CandyPacingMode),
+				"effectivePaceSeconds":  int(effPace.Seconds()),
+				"estimatedCycleMinutes": estCycleMin,
+				"paceClamped":           paceClamped,
+				"enablePandaProbe":      p.EnablePandaProbe,
+				"pandaIntervalMinutes":  p.PandaIntervalMinutes,
+				"pandaSampleMode":       service.NormalizePandaSampleMode(p.PandaSampleMode),
+				"pandaCustomTheme":      p.PandaCustomTheme,
 				"filterRules": gin.H{
 					"onlyApiKey":       p.OnlyAPIKey,
 					"onlySchedulable":  p.OnlySchedulable,
@@ -226,9 +280,15 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 	}
 
 	var vlines []model.VirtualLine
-	_ = h.db.WithContext(ctx).Order("display_order ASC, id ASC").Find(&vlines).Error
+	if err := h.db.WithContext(ctx).Order("display_order ASC, id ASC").Find(&vlines).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load virtual lines"})
+		return
+	}
 	var bindings []model.VirtualLineBinding
-	_ = h.db.WithContext(ctx).Find(&bindings).Error
+	if err := h.db.WithContext(ctx).Order("id ASC").Find(&bindings).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load virtual line bindings"})
+		return
+	}
 	bindingsByLine := make(map[uint][]gin.H)
 	for _, b := range bindings {
 		resolvedPolicyID := b.PolicyID
@@ -263,7 +323,12 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 		})
 	}
 
-	publicSummaries, _ := h.aggregator.BuildPublicLines(ctx, true)
+	publicSummaries, pubErr := h.aggregator.BuildPublicLines(ctx, true)
+	if pubErr != nil {
+		log.Printf("[admin overview] build public summaries error: %v", pubErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to build public summaries"})
+		return
+	}
 
 	// Query candy and panda runs separately so high-frequency candy runs never push low-frequency panda SVG runs out of view.
 	var candyRuns []model.ProbeRun
@@ -341,6 +406,7 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 			"inputTokens":     r.InputTokens,
 			"outputTokens":    r.OutputTokens,
 			"ttftMs":          r.TtftMs,
+			"firstTokenMs":    r.FirstTokenMs,
 			"totalMs":         r.TotalMs,
 			"httpStatus":      r.HTTPStatus,
 			"redFlags":        service.ParseStringSliceJSON(r.RedFlagsJSON),
@@ -354,8 +420,18 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 		runDTOs = append(runDTOs, dto)
 	}
 
-	judgeDTO := h.getVisionJudgeDTO(ctx)
-	svgPromptsDTO := h.getSVGPromptsDTO(ctx)
+	judgeDTO, judgeErr := h.getVisionJudgeDTO(ctx)
+	if judgeErr != nil {
+		log.Printf("[admin overview] load vision judge config failed: %v", judgeErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load vision judge configuration"})
+		return
+	}
+	svgPromptsDTO, promptsErr := h.getSVGPromptsDTO(ctx)
+	if promptsErr != nil {
+		log.Printf("[admin overview] load svg prompts failed: %v", promptsErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load svg prompts configuration"})
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"sources":         sourceDTOs,
@@ -375,20 +451,62 @@ func (h *AdminHandler) UpsertSource(c *gin.Context) {
 		BaseURL       string `json:"baseUrl"`
 		ReadonlyPGDSN string `json:"readonlyPgDsn"`
 		Enabled       *bool  `json:"enabled"`
+		CreateOnly    bool   `json:"createOnly"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	reqName := strings.TrimSpace(req.Name)
+	if reqName == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "source name is required"})
+		return
+	}
+	newDSN := strings.TrimSpace(req.ReadonlyPGDSN)
+	// R2-M04: Enforce createOnly contract strictly on the backend (reject existing ID or empty DSN).
+	if req.CreateOnly {
+		if req.ID > 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "createOnly cannot be combined with an existing source id"})
+			return
+		}
+		if newDSN == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "readonlyPgDsn is required when creating a new source"})
+			return
+		}
+	}
 
 	var src model.Sub2Source
 	if req.ID > 0 {
 		if err := h.db.WithContext(c.Request.Context()).First(&src, req.ID).Error; err != nil {
-			c.JSON(http.StatusNotFound, gin.H{"error": "source not found"})
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				c.JSON(http.StatusNotFound, gin.H{"error": "source not found"})
+				return
+			}
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to query source"})
 			return
 		}
 	} else {
-		_ = h.db.WithContext(c.Request.Context()).Where("name = ?", req.Name).First(&src).Error
+		findErr := h.db.WithContext(c.Request.Context()).Where("name = ?", reqName).First(&src).Error
+		if findErr != nil && !errors.Is(findErr, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to query source by name"})
+			return
+		}
+		// R1-H06 / R2-M04: Explicit createOnly mode rejects duplicate names with 409 instead of silently overwriting.
+		if req.CreateOnly && findErr == nil && src.ID > 0 {
+			c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("source %q already exists", reqName)})
+			return
+		}
+	}
+
+	// R1-H06: Share per-source lock with SyncService when modifying an existing source to prevent DSN/sync races.
+	if src.ID > 0 && h.syncSvc != nil {
+		unlock := h.syncSvc.LockSource(src.ID)
+		defer unlock()
+		// Re-read after acquiring lock to ensure we compare against latest stored DSN.
+		if err := h.db.WithContext(c.Request.Context()).First(&src, src.ID).Error; err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"error": "source not found"})
+			return
+		}
 	}
 
 	var oldDSN string
@@ -396,28 +514,39 @@ func (h *AdminHandler) UpsertSource(c *gin.Context) {
 		oldDSN, _ = h.cipher.Decrypt(src.ReadonlyPGDSNEnc)
 	}
 
-	src.Name = strings.TrimSpace(req.Name)
+	src.Name = reqName
 	src.BaseURL = strings.TrimSpace(req.BaseURL)
 	if req.Enabled != nil {
 		src.Enabled = *req.Enabled
 	} else if src.ID == 0 {
 		src.Enabled = true
 	}
-	if strings.TrimSpace(req.ReadonlyPGDSN) != "" {
-		enc, err := h.cipher.Encrypt(strings.TrimSpace(req.ReadonlyPGDSN))
+	if newDSN != "" {
+		enc, err := h.cipher.Encrypt(newDSN)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "encrypt dsn failed"})
 			return
 		}
 		src.ReadonlyPGDSNEnc = enc
-		if oldDSN != "" && oldDSN != strings.TrimSpace(req.ReadonlyPGDSN) {
-			h.reader.EvictDSN(oldDSN)
-		}
 	}
 
-	if err := h.db.WithContext(c.Request.Context()).Save(&src).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	var saveErr error
+	if req.CreateOnly {
+		saveErr = h.db.WithContext(c.Request.Context()).Create(&src).Error
+	} else {
+		saveErr = h.db.WithContext(c.Request.Context()).Save(&src).Error
+	}
+	if saveErr != nil {
+		if req.CreateOnly && isUniqueConstraintErr(saveErr) {
+			c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("source %q already exists", reqName)})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": saveErr.Error()})
 		return
+	}
+	// P1-14: Evict old readonly pool ONLY after the updated source record is durably saved.
+	if newDSN != "" && oldDSN != "" && oldDSN != newDSN {
+		h.reader.EvictDSN(oldDSN)
 	}
 	h.aggregator.InvalidateCache()
 	c.JSON(http.StatusOK, gin.H{"id": src.ID, "name": src.Name})
@@ -626,8 +755,39 @@ func (h *AdminHandler) UpdateGroupPolicy(c *gin.Context) {
 	}
 
 	// Targeted Updates ONLY on user-editable fields so scheduler timestamps are never overwritten!
+	// P0-05: When target_model changes, atomically reset stale rolling channel metrics in the same transaction
+	// so old model scores never contaminate public display before the new model has been probed.
 	if len(updates) > 0 {
-		if err := h.db.WithContext(c.Request.Context()).Model(&policy).Updates(updates).Error; err != nil {
+		newModel, modelChanged := updates["target_model"].(string)
+		modelChanged = modelChanged && newModel != policy.TargetModel
+
+		if err := h.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Model(&policy).Updates(updates).Error; err != nil {
+				return err
+			}
+			if modelChanged {
+				if err := tx.Model(&model.ChannelConfig{}).
+					Where("source_id = ? AND sub2_group_id = ? AND last_status != ?", policy.SourceID, policy.Sub2GroupID, "skipped").
+					Updates(map[string]any{
+						"last_status":          "pending",
+						"last_score":           0,
+						"last_meta_score":      0,
+						"last_logic_score":     0,
+						"last_panda_score":     0,
+						"avg_reasoning_tokens": 0,
+						"avg_ttft_ms":          0,
+						"model_match_rate":     0,
+						"red_flags_json":       "[]",
+						"last_probed_model":    newModel,
+						"last_probed_at":       nil,
+						"last_candy_probed_at": nil,
+						"last_panda_probed_at": nil,
+					}).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
@@ -694,7 +854,11 @@ func (h *AdminHandler) TriggerChannelProbe(c *gin.Context) {
 		Force bool   `json:"force"`
 		Async bool   `json:"async"`
 	}
-	_ = c.ShouldBindJSON(&req)
+	// P0-03: Reject malformed non-empty JSON bodies with 400 while preserving empty-body default ("candy").
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid probe request payload: " + err.Error()})
+		return
+	}
 	suite := strings.TrimSpace(req.Suite)
 	if suite == "" {
 		suite = "candy"
@@ -705,13 +869,54 @@ func (h *AdminHandler) TriggerChannelProbe(c *gin.Context) {
 	}
 
 	if req.Async {
+		if h.appCtx.Err() != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "server is shutting down"})
+			return
+		}
 		var ch model.ChannelConfig
 		if err := h.db.WithContext(c.Request.Context()).First(&ch, id).Error; err != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "channel not found"})
 			return
 		}
-		jobID := newManualJobID()
+
+		chanSuiteKey := fmt.Sprintf("%d:%s", id, suite)
+		accountKey := fmt.Sprintf("%d:%d", ch.SourceID, ch.Sub2AccountID)
+		queueLimit := h.cfg.ManualProbeQueueLimit
+		if queueLimit < 1 {
+			queueLimit = 16
+		}
 		now := time.Now().UTC()
+
+		// P0-04: Atomic submission-stage deduplication & bounded queue admission.
+		h.jobsMu.Lock()
+		h.pruneManualJobsLocked(now)
+		if existingID, ok := h.activeByChanSuite[chanSuiteKey]; ok {
+			if existing, exists := h.manualJobs[existingID]; exists && existing.Status == "running" {
+				snap := *existing
+				h.jobsMu.Unlock()
+				c.JSON(http.StatusAccepted, gin.H{
+					"jobId":        snap.JobID,
+					"status":       snap.Status,
+					"channelId":    snap.ChannelID,
+					"suite":        snap.Suite,
+					"startedAt":    snap.StartedAt,
+					"deduplicated": true,
+				})
+				return
+			}
+		}
+		if _, busy := h.activeByAccount[accountKey]; busy {
+			h.jobsMu.Unlock()
+			c.JSON(http.StatusConflict, gin.H{"error": service.ErrProbeInFlight.Error()})
+			return
+		}
+		if h.activeJobCount >= queueLimit {
+			h.jobsMu.Unlock()
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": fmt.Sprintf("manual probe queue full (limit=%d); please wait for active probes to finish", queueLimit)})
+			return
+		}
+
+		jobID := newManualJobID()
 		job := &manualProbeJob{
 			JobID:     jobID,
 			ChannelID: id,
@@ -719,19 +924,59 @@ func (h *AdminHandler) TriggerChannelProbe(c *gin.Context) {
 			Status:    "running",
 			StartedAt: now,
 		}
-		h.jobsMu.Lock()
-		h.pruneManualJobsLocked(now)
 		h.manualJobs[jobID] = job
+		h.activeByChanSuite[chanSuiteKey] = jobID
+		h.activeByAccount[accountKey] = jobID
+		h.activeJobCount++
 		h.jobsMu.Unlock()
 
-		// Detach from HTTP request cancellation so reverse proxies (Nginx/Cloudflare 60s-100s timeout)
-		// never abort an in-flight long streaming SVG probe or drop its DB record.
-		bgCtx := context.WithoutCancel(c.Request.Context())
+		// P1-20 / R2-M05: Atomically verify shutdown gate and call bgWG.Add(1) under bgMu so
+		// StopBackgroundAdmission() + bgWG.Wait() in main.go can NEVER race with bgWG.Add(1).
+		h.bgMu.Lock()
+		if h.bgClosing || h.appCtx.Err() != nil {
+			h.bgMu.Unlock()
+			h.jobsMu.Lock()
+			delete(h.manualJobs, jobID)
+			h.releaseActiveManualJobLocked(jobID, chanSuiteKey, accountKey)
+			h.jobsMu.Unlock()
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "server is shutting down"})
+			return
+		}
+		bgCtx := h.appCtx
+		bgWG := h.bgWG
+		if bgWG != nil {
+			bgWG.Add(1)
+		}
+		h.bgMu.Unlock()
+
 		go func() {
-			run, runErr := h.runner.RunChannelProbe(bgCtx, id, suite, req.Force)
+			if bgWG != nil {
+				defer bgWG.Done()
+			}
+			defer func() {
+				if rec := recover(); rec != nil {
+					log.Printf("[admin manual probe] recovered panic job=%s channel=%d suite=%s: %v", jobID, id, suite, rec)
+					doneAt := time.Now().UTC()
+					h.jobsMu.Lock()
+					if j, ok := h.manualJobs[jobID]; ok {
+						j.Status = "error"
+						j.HTTPStatus = http.StatusInternalServerError
+						j.ErrorMessage = "internal panic during manual probe"
+						j.FinishedAt = &doneAt
+					}
+					h.releaseActiveManualJobLocked(jobID, chanSuiteKey, accountKey)
+					h.jobsMu.Unlock()
+				}
+			}()
+
+			run, runErr := h.runner.RunChannelProbeWithMeta(bgCtx, id, suite, req.Force, nil, service.ProbeExecMeta{
+				TriggerType: "manual",
+			})
 			doneAt := time.Now().UTC()
 			h.jobsMu.Lock()
 			defer h.jobsMu.Unlock()
+			defer h.releaseActiveManualJobLocked(jobID, chanSuiteKey, accountKey)
+
 			j, ok := h.manualJobs[jobID]
 			if !ok {
 				return
@@ -770,7 +1015,47 @@ func (h *AdminHandler) TriggerChannelProbe(c *gin.Context) {
 		return
 	}
 
-	run, err := h.runner.RunChannelProbe(c.Request.Context(), id, suite, req.Force)
+	// R1-M01: Enforce the same bounded manual queue & account concurrency admission for synchronous probes.
+	if h.appCtx.Err() != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "server is shutting down"})
+		return
+	}
+	var ch model.ChannelConfig
+	if err := h.db.WithContext(c.Request.Context()).First(&ch, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "channel not found"})
+		return
+	}
+	chanSuiteKey := fmt.Sprintf("%d:%s", id, suite)
+	accountKey := fmt.Sprintf("%d:%d", ch.SourceID, ch.Sub2AccountID)
+	queueLimit := h.cfg.ManualProbeQueueLimit
+	if queueLimit < 1 {
+		queueLimit = 16
+	}
+	syncJobID := newManualJobID()
+	h.jobsMu.Lock()
+	if _, busy := h.activeByAccount[accountKey]; busy {
+		h.jobsMu.Unlock()
+		c.JSON(http.StatusConflict, gin.H{"error": service.ErrProbeInFlight.Error()})
+		return
+	}
+	if h.activeJobCount >= queueLimit {
+		h.jobsMu.Unlock()
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": fmt.Sprintf("manual probe queue full (limit=%d); please wait for active probes to finish", queueLimit)})
+		return
+	}
+	h.activeByChanSuite[chanSuiteKey] = syncJobID
+	h.activeByAccount[accountKey] = syncJobID
+	h.activeJobCount++
+	h.jobsMu.Unlock()
+	defer func() {
+		h.jobsMu.Lock()
+		h.releaseActiveManualJobLocked(syncJobID, chanSuiteKey, accountKey)
+		h.jobsMu.Unlock()
+	}()
+
+	run, err := h.runner.RunChannelProbeWithMeta(c.Request.Context(), id, suite, req.Force, nil, service.ProbeExecMeta{
+		TriggerType: "manual",
+	})
 	if err != nil {
 		if errors.Is(err, service.ErrProbeInFlight) {
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
@@ -833,10 +1118,33 @@ func (h *AdminHandler) GetProbeJob(c *gin.Context) {
 	})
 }
 
+func (h *AdminHandler) releaseActiveManualJobLocked(jobID, chanSuiteKey, accountKey string) {
+	if h.activeByChanSuite[chanSuiteKey] == jobID {
+		delete(h.activeByChanSuite, chanSuiteKey)
+	}
+	if h.activeByAccount[accountKey] == jobID {
+		delete(h.activeByAccount, accountKey)
+	}
+	if h.activeJobCount > 0 {
+		h.activeJobCount--
+	}
+}
+
 func (h *AdminHandler) pruneManualJobsLocked(now time.Time) {
 	for id, j := range h.manualJobs {
 		if j.FinishedAt != nil && now.Sub(*j.FinishedAt) > 15*time.Minute {
 			delete(h.manualJobs, id)
+		}
+	}
+	// Hard cap completed job history in memory at 256 entries.
+	if len(h.manualJobs) > 256 {
+		for id, j := range h.manualJobs {
+			if j.FinishedAt != nil {
+				delete(h.manualJobs, id)
+				if len(h.manualJobs) <= 256 {
+					break
+				}
+			}
 		}
 	}
 }
@@ -1014,15 +1322,25 @@ func (h *AdminHandler) PatchVirtualLine(c *gin.Context) {
 }
 
 func (h *AdminHandler) GetVisionJudge(c *gin.Context) {
-	c.JSON(http.StatusOK, h.getVisionJudgeDTO(c.Request.Context()))
+	dto, err := h.getVisionJudgeDTO(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load vision judge configuration"})
+		return
+	}
+	c.JSON(http.StatusOK, dto)
 }
 
-func (h *AdminHandler) getSVGPromptsDTO(ctx context.Context) gin.H {
+func (h *AdminHandler) getSVGPromptsDTO(ctx context.Context) (gin.H, error) {
 	var items []model.SVGPrompt
-	_ = h.db.WithContext(ctx).Order("sort_order ASC, id ASC").Find(&items).Error
+	if err := h.db.WithContext(ctx).Order("sort_order ASC, id ASC").Find(&items).Error; err != nil {
+		return nil, err
+	}
 
 	var cfg model.SVGPromptConfig
 	if err := h.db.WithContext(ctx).Order("id ASC").First(&cfg).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
+		}
 		cfg = model.SVGPromptConfig{
 			SelectionMode:         "random_all",
 			SelectedPromptIDsJSON: "[]",
@@ -1059,7 +1377,7 @@ func (h *AdminHandler) getSVGPromptsDTO(ctx context.Context) gin.H {
 			"sequentialCursor":  cfg.SequentialCursor,
 		},
 		"items": itemDTOs,
-	}
+	}, nil
 }
 
 func (h *AdminHandler) ensureSVGPromptConfig(ctx context.Context) (*model.SVGPromptConfig, error) {
@@ -1110,8 +1428,17 @@ func derivePromptTitle(title, content string) string {
 	return clean
 }
 
+func (h *AdminHandler) respondSVGPrompts(c *gin.Context) {
+	dto, err := h.getSVGPromptsDTO(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load svg prompts"})
+		return
+	}
+	c.JSON(http.StatusOK, dto)
+}
+
 func (h *AdminHandler) GetSVGPrompts(c *gin.Context) {
-	c.JSON(http.StatusOK, h.getSVGPromptsDTO(c.Request.Context()))
+	h.respondSVGPrompts(c)
 }
 
 func (h *AdminHandler) CreateSVGPrompt(c *gin.Context) {
@@ -1160,7 +1487,7 @@ func (h *AdminHandler) CreateSVGPrompt(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, h.getSVGPromptsDTO(ctx))
+	h.respondSVGPrompts(c)
 }
 
 func (h *AdminHandler) UpdateSVGPrompt(c *gin.Context) {
@@ -1216,7 +1543,7 @@ func (h *AdminHandler) UpdateSVGPrompt(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, h.getSVGPromptsDTO(ctx))
+	h.respondSVGPrompts(c)
 }
 
 func (h *AdminHandler) DeleteSVGPrompt(c *gin.Context) {
@@ -1263,7 +1590,7 @@ func (h *AdminHandler) DeleteSVGPrompt(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, h.getSVGPromptsDTO(ctx))
+	h.respondSVGPrompts(c)
 }
 
 func (h *AdminHandler) UpdateSVGPromptConfig(c *gin.Context) {
@@ -1320,7 +1647,7 @@ func (h *AdminHandler) UpdateSVGPromptConfig(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, h.getSVGPromptsDTO(ctx))
+	h.respondSVGPrompts(c)
 }
 
 func (h *AdminHandler) ReorderSVGPrompts(c *gin.Context) {
@@ -1350,7 +1677,7 @@ func (h *AdminHandler) ReorderSVGPrompts(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, h.getSVGPromptsDTO(ctx))
+	h.respondSVGPrompts(c)
 }
 
 func (h *AdminHandler) ResetDefaultSVGPrompts(c *gin.Context) {
@@ -1393,7 +1720,7 @@ func (h *AdminHandler) ResetDefaultSVGPrompts(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, h.getSVGPromptsDTO(ctx))
+	h.respondSVGPrompts(c)
 }
 
 func (h *AdminHandler) UpdateVisionJudge(c *gin.Context) {
@@ -1455,7 +1782,12 @@ func (h *AdminHandler) UpdateVisionJudge(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, h.getVisionJudgeDTO(c.Request.Context()))
+	dto, err := h.getVisionJudgeDTO(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "saved vision judge but failed to reload"})
+		return
+	}
+	c.JSON(http.StatusOK, dto)
 }
 
 func (h *AdminHandler) GetRunArtwork(c *gin.Context) {
@@ -1561,10 +1893,13 @@ func (h *AdminHandler) IssueEmbedToken(c *gin.Context) {
 	})
 }
 
-func (h *AdminHandler) getVisionJudgeDTO(ctx context.Context) gin.H {
+func (h *AdminHandler) getVisionJudgeDTO(ctx context.Context) (gin.H, error) {
 	var cfg model.VisionJudgeConfig
 	err := h.db.WithContext(ctx).Order("id ASC").First(&cfg).Error
 	if err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
+		}
 		return gin.H{
 			"enabled":      false,
 			"baseUrl":      "https://api.openai.com",
@@ -1573,7 +1908,7 @@ func (h *AdminHandler) getVisionJudgeDTO(ctx context.Context) gin.H {
 			"model":        "gpt-4.1-mini",
 			"minScore":     70,
 			"timeoutSec":   30,
-		}
+		}, nil
 	}
 	masked := ""
 	if k, decErr := h.cipher.Decrypt(cfg.APIKeyEnc); decErr == nil && k != "" {
@@ -1587,7 +1922,7 @@ func (h *AdminHandler) getVisionJudgeDTO(ctx context.Context) gin.H {
 		"model":        cfg.Model,
 		"minScore":     cfg.MinScore,
 		"timeoutSec":   cfg.TimeoutSec,
-	}
+	}, nil
 }
 
 func parseUintParam(c *gin.Context, name string) (uint, error) {
@@ -1598,30 +1933,45 @@ func parseUintParam(c *gin.Context, name string) (uint, error) {
 	return uint(v), nil
 }
 
+// maskPGDSN parses Postgres URL or KV DSNs using pgx's native libpq parser and fails closed on
+// unparseable input so password characters (including @, ?, quotes, spaces) can NEVER leak (P0-02).
 func maskPGDSN(dsn string) string {
-	// Mask password in postgres://user:pass@host/db
-	if idx := strings.Index(dsn, "://"); idx >= 0 {
-		rest := dsn[idx+3:]
-		if at := strings.Index(rest, "@"); at >= 0 {
-			userInfo := rest[:at]
-			hostPart := rest[at+1:]
-			if q := strings.Index(hostPart, "?"); q >= 0 {
-				hostPart = hostPart[:q]
-			}
-			if colon := strings.Index(userInfo, ":"); colon >= 0 {
-				return dsn[:idx+3] + userInfo[:colon] + ":••••@" + hostPart
-			}
-		}
+	trimmed := strings.TrimSpace(dsn)
+	if trimmed == "" {
+		return ""
 	}
-	// Mask keyword/value format: host=... password=...
-	if strings.Contains(strings.ToLower(dsn), "password=") {
-		parts := strings.Fields(dsn)
-		for i, p := range parts {
-			if strings.HasPrefix(strings.ToLower(p), "password=") {
-				parts[i] = "password=••••"
-			}
-		}
-		return strings.Join(parts, " ")
+	// Fail closed on URL DSNs with multiple '@' (e.g. unescaped '@' inside password) so no password fragment can ever become Host.
+	if strings.Contains(trimmed, "://") && strings.Count(trimmed, "@") > 1 {
+		return "postgres://***masked***"
 	}
-	return crypto.MaskSecret(dsn)
+	cfg, err := pgx.ParseConfig(trimmed)
+	if err != nil || strings.TrimSpace(cfg.Host) == "" {
+		return "postgres://***masked***"
+	}
+	userPart := ""
+	if cfg.User != "" {
+		userPart = cfg.User + ":••••@"
+	}
+	hostPart := cfg.Host
+	if cfg.Port > 0 {
+		hostPart = fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
+	}
+	dbPart := ""
+	if cfg.Database != "" {
+		dbPart = "/" + cfg.Database
+	}
+	return fmt.Sprintf("postgres://%s%s%s", userPart, hostPart, dbPart)
+}
+
+func isUniqueConstraintErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint failed") ||
+		strings.Contains(msg, "duplicate key value") ||
+		strings.Contains(msg, "sqlstate 23505")
 }

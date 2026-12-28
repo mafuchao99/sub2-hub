@@ -88,6 +88,15 @@ export function ProbeConfigModal({
     }
   }, [group])
 
+  useEffect(() => {
+    if (!group) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) onClose()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [group, saving, onClose])
+
   if (!group || !draft) return null
 
   const handleAddTime = () => {
@@ -169,7 +178,12 @@ export function ProbeConfigModal({
   }
 
   return (
-    <div className='fixed inset-0 z-50 flex items-center justify-center p-4'>
+    <div
+      role='dialog'
+      aria-modal='true'
+      aria-label={`分组探测策略 ${group.displayAlias}`}
+      className='fixed inset-0 z-50 flex items-center justify-center p-4'
+    >
       <div
         className='fixed inset-0 bg-slate-950/50 backdrop-blur-[2px]'
         onClick={() => {
@@ -518,31 +532,46 @@ export function ProbeConfigModal({
                   ).length
                   if ((draft.candyPacingMode ?? 'stagger') === 'stagger') {
                     if (enabledCount > 1) {
-                      const paceMin = Math.max(
-                        1,
-                        Math.round((draft.intervalMinutes / enabledCount) * 10) /
-                          10
+                      // R1-M10 / R2-M02: Mirror exact backend nanosecond ceiling math in CandyScheduleStats (no premature Math.floor).
+                      const intervalSec = Math.max(5, draft.intervalMinutes) * 60
+                      const rawPaceSec = intervalSec / enabledCount
+                      const clamped = rawPaceSec < 60
+                      const paceSec = Math.max(60, rawPaceSec)
+                      const tickSec = Math.ceil(paceSec / 30) * 30
+                      const estCycleMin = Math.max(
+                        Math.max(5, draft.intervalMinutes),
+                        Math.ceil((tickSec * enabledCount) / 60)
                       )
+                      const paceLabel =
+                        paceSec >= 60
+                          ? `${Math.round((paceSec / 60) * 10) / 10} 分钟`
+                          : `${paceSec} 秒`
                       return (
                         <p className='text-muted-copy text-[11px]'>
-                          当前已启用 {enabledCount} 个上游：将自动每隔约{' '}
+                          当前已启用 {enabledCount} 个上游：预计每隔约{' '}
                           <strong className='text-foreground font-semibold'>
-                            {paceMin} 分钟
+                            {paceLabel}
                           </strong>
-                          轮流探测 1 个上游，每个上游依然保证每{' '}
-                          {draft.intervalMinutes} 分钟完整覆盖 1 次。
+                          轮流探测 1 个上游，预计完整轮询一遍耗时约{' '}
+                          <strong className='text-foreground font-semibold'>
+                            {estCycleMin} 分钟
+                          </strong>
+                          {clamped
+                            ? '（受单组 1 分钟最小节流下限保护，实际覆盖周期长于设定间隔）'
+                            : '（受 30 秒扫描粒度影响可能有轻微浮动）'}
+                          。
                         </p>
                       )
                     }
                     return (
                       <p className='text-muted-copy text-[11px]'>
-                        开启 2 个及以上上游时，系统自动按「周期 ÷ 启用数」均匀错峰轮流探测；对外公开页同 3 分钟内的并发批次也会自动汇总为单个点。
+                        开启 2 个及以上上游时，系统自动按「周期 ÷ 启用数（下限 1 分钟）」均匀错峰轮流探测；跨分组也会自动应用稳定相位错峰与发车节流。
                       </p>
                     )
                   }
                   return (
                     <p className='text-muted-copy text-[11px]'>
-                      到点同时探测组内全部已启用上游；对外公开页会自动将同一轮次合并为单个综合圆点与趋势点。
+                      到点按批探测组内全部已启用上游（受全局发车间隔与同域名并发保护）；对外公开页自动按同一调度轮次汇总为单个圆点与趋势点。
                     </p>
                   )
                 })()}

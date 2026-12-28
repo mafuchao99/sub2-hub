@@ -39,36 +39,119 @@ export function EmbedLineQualityPage({
   lines,
   embedded = false,
 }: EmbedLineQualityPageProps) {
-  const [selectedSlug, setSelectedSlug] = useState<string>(
-    lines[0]?.slug ?? ''
+  // P1-23: Prefer the first public line that actually has probed model data so an empty first line
+  // never traps users out of switching to populated lines.
+  const defaultSlug = useMemo(
+    () => (lines.find((l) => l.models.length > 0) ?? lines[0])?.slug ?? '',
+    [lines]
   )
+  const [selectedSlug, setSelectedSlug] = useState<string>(defaultSlug)
+  const [selectedModelIdx, setSelectedModelIdx] = useState<number>(0)
   const [activeSuite, setActiveSuite] = useState<TimelineSuiteTab>('candy')
   const [selectedSampleId, setSelectedSampleId] = useState<string>('')
   const [hoveredDot, setHoveredDot] = useState<{
     record: SuiteCheckRecord
-    index: number
+    anchorPct: number
   } | null>(null)
   const [previewArtwork, setPreviewArtwork] =
     useState<PandaArtworkSample | null>(null)
   const [detailOpen, setDetailOpen] = useState(false)
 
+  useEffect(() => {
+    if (lines.length === 0) return
+    const current = lines.find((l) => l.slug === selectedSlug)
+    if (!current) {
+      setSelectedSlug(defaultSlug)
+    }
+  }, [lines, selectedSlug, defaultSlug])
+
   const activeLine = useMemo(
-    () => lines.find((l) => l.slug === selectedSlug) ?? lines[0] ?? null,
+    () =>
+      lines.find((l) => l.slug === selectedSlug) ??
+      lines.find((l) => l.models.length > 0) ??
+      lines[0] ??
+      null,
     [lines, selectedSlug]
   )
 
-  const activeModel = activeLine?.models[0] ?? null
+  useEffect(() => {
+    setSelectedModelIdx(0)
+    setHoveredDot(null)
+  }, [activeLine?.slug])
+
+  // P1-24: Support multi-model lines deterministically while keeping single-model layout unchanged.
+  const activeModel =
+    activeLine?.models[selectedModelIdx] ?? activeLine?.models[0] ?? null
 
   useEffect(() => {
     if (activeModel?.pandaSamples[0]) {
       setSelectedSampleId(activeModel.pandaSamples[0].id)
+    } else {
+      setSelectedSampleId('')
     }
-  }, [activeLine?.slug, activeModel?.model, activeModel?.pandaSamples.length])
+  }, [activeLine?.slug, selectedModelIdx, activeModel?.model, activeModel?.pandaSamples.length])
 
-  if (!activeLine || !activeModel) {
+  useEffect(() => {
+    if (!hoveredDot) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setHoveredDot(null)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [hoveredDot])
+
+  if (!activeLine) {
     return (
       <div className='mx-auto max-w-5xl px-4 py-12 text-center text-sm text-slate-500'>
         暂无已公开的企业线路观测对象，请在管理后台配置数据源、同步分组并开启对外展示。
+      </div>
+    )
+  }
+
+  const lineSwitcher =
+    lines.length > 1 ? (
+      <div className='bg-muted-surface inline-flex self-start rounded-xl border p-1 sm:self-auto'>
+        {lines.map((line) => (
+          <button
+            key={line.slug}
+            type='button'
+            onClick={() => setSelectedSlug(line.slug)}
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium',
+              line.slug === activeLine.slug
+                ? 'bg-card-surface text-foreground shadow-xs ring-1 ring-slate-900/5 dark:ring-white/10'
+                : 'text-muted-copy hover:bg-white/75 hover:text-foreground hover:shadow-2xs dark:hover:bg-slate-800/80'
+            )}
+          >
+            <Layers className='h-3.5 w-3.5 text-emerald-500' />
+            {line.name}
+          </button>
+        ))}
+      </div>
+    ) : null
+
+  if (!activeModel) {
+    return (
+      <div
+        className={cn(
+          'mx-auto w-full max-w-5xl space-y-6',
+          embedded ? 'px-4 py-5 sm:px-6' : 'px-4 py-7 sm:px-6'
+        )}
+      >
+        <header className='flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between'>
+          <div className='space-y-1.5'>
+            <div className='text-muted-copy text-xs font-medium tracking-wide'>
+              当前观测对象
+            </div>
+            <h1 className='text-2xl font-bold tracking-tight sm:text-[28px]'>
+              {activeLine.name}
+            </h1>
+          </div>
+          {lineSwitcher}
+        </header>
+        <div className='bg-card-surface text-muted-copy rounded-2xl border p-10 text-center text-xs'>
+          当前线路暂无已完成的模型探测记录，请等待首次探测完成或切换查看其他企业线路。
+        </div>
       </div>
     )
   }
@@ -119,28 +202,31 @@ export function EmbedLineQualityPage({
               reasoning: {activeModel.reasoningEffort} · 多节点冗余守护
             </span>
           </div>
+          {activeLine.models.length > 1 && (
+            <div className='flex flex-wrap items-center gap-1.5 pt-1'>
+              {activeLine.models.map((m, idx) => (
+                <button
+                  key={`${m.model}-${idx}`}
+                  type='button'
+                  onClick={() => setSelectedModelIdx(idx)}
+                  className={cn(
+                    'rounded-lg border px-2.5 py-1 font-mono text-[11px] font-medium transition-colors',
+                    idx === selectedModelIdx
+                      ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-card-surface text-muted-copy hover:bg-muted-surface hover:text-foreground'
+                  )}
+                >
+                  {m.model}
+                  {activeLine.models.filter((x) => x.model === m.model).length > 1
+                    ? ` #${idx + 1}`
+                    : ''}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
-        {lines.length > 1 && (
-          <div className='bg-muted-surface inline-flex self-start rounded-xl border p-1 sm:self-auto'>
-            {lines.map((line) => (
-              <button
-                key={line.slug}
-                type='button'
-                onClick={() => setSelectedSlug(line.slug)}
-                className={cn(
-                  'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium',
-                  line.slug === activeLine.slug
-                    ? 'bg-card-surface text-foreground shadow-xs ring-1 ring-slate-900/5 dark:ring-white/10'
-                    : 'text-muted-copy hover:bg-white/75 hover:text-foreground hover:shadow-2xs dark:hover:bg-slate-800/80'
-                )}
-              >
-                <Layers className='h-3.5 w-3.5 text-emerald-500' />
-                {line.name}
-              </button>
-            ))}
-          </div>
-        )}
+        {lineSwitcher}
       </header>
 
       {/* Hero 双列观测区：左「满血综合指数曲线」，右「糖果答题 + SVG 创作」 */}
@@ -428,7 +514,7 @@ export function EmbedLineQualityPage({
           <div className='relative'>
             {activeTimeline.length > 0 ? (
               <div className='grid grid-cols-15 gap-1.5 sm:grid-cols-30'>
-                {activeTimeline.map((item, idx) => {
+                {activeTimeline.map((item) => {
                   const blockColor =
                     item.status === 'pass'
                       ? 'bg-emerald-500/85 hover:bg-emerald-400'
@@ -436,24 +522,39 @@ export function EmbedLineQualityPage({
                         ? 'bg-amber-400/95 hover:bg-amber-300'
                         : 'bg-rose-500/90 hover:bg-rose-400'
 
+                  const showTooltipForTarget = (el: HTMLElement) => {
+                    const parent = el.parentElement
+                    let anchorPct = 50
+                    if (parent) {
+                      const pRect = parent.getBoundingClientRect()
+                      const eRect = el.getBoundingClientRect()
+                      if (pRect.width > 0) {
+                        anchorPct =
+                          ((eRect.left - pRect.left + eRect.width / 2) /
+                            pRect.width) *
+                          100
+                      }
+                    }
+                    setHoveredDot({ record: item, anchorPct })
+                  }
+
                   return (
                     <button
                       key={item.id}
                       type='button'
-                      onMouseEnter={() =>
-                        setHoveredDot({ record: item, index: idx })
-                      }
+                      onMouseEnter={(e) => showTooltipForTarget(e.currentTarget)}
                       onMouseLeave={() => setHoveredDot(null)}
-                      onClick={() => {
+                      onFocus={(e) => showTooltipForTarget(e.currentTarget)}
+                      onBlur={() => setHoveredDot(null)}
+                      onClick={(e) => {
+                        showTooltipForTarget(e.currentTarget)
                         if (activeSuite === 'panda' && item.sampleId) {
                           setSelectedSampleId(item.sampleId)
-                        } else if (activeSuite === 'candy') {
-                          setDetailOpen(true)
                         }
                       }}
-                      aria-label={`${item.fullTime} ${item.status === 'pass' ? '通过' : '未通过'}`}
+                      aria-label={`${item.fullTime} ${item.status === 'pass' ? '通过' : item.status === 'fail' ? '未通过' : '异常'} ${item.score}分`}
                       className={cn(
-                        'h-4 w-full rounded-[4px] transition-transform duration-150 focus:outline-none',
+                        'h-4 w-full rounded-[4px] transition-transform duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500',
                         blockColor,
                         hoveredDot?.record.id === item.id &&
                           'scale-115 ring-2 ring-slate-900/20 dark:ring-white/40'
@@ -472,7 +573,7 @@ export function EmbedLineQualityPage({
               <div
                 className='bg-card-surface pointer-events-none absolute -top-2 z-30 w-60 -translate-y-full rounded-xl border p-3 text-xs shadow-xl'
                 style={{
-                  left: `clamp(0px, calc(${(((hoveredDot.index % 30) + 0.5) / 30) * 100}% - 120px), calc(100% - 240px))`,
+                  left: `clamp(0px, calc(${hoveredDot.anchorPct}% - 120px), calc(100% - 240px))`,
                 }}
               >
                 <div className='flex items-center justify-between gap-2 font-medium'>
@@ -617,13 +718,15 @@ export function EmbedLineQualityPage({
                     )}
                   >
                     <Eye className='h-3.5 w-3.5' />
-                    {selectedSample.judgeUsed
-                      ? selectedSample.passed
-                        ? `视觉裁判通过 (${selectedSample.score}分)`
-                        : `视觉裁判未通过 (${selectedSample.score}分)`
-                      : selectedSample.passed
-                        ? `${selectedSample.svgElementsCount} 个矢量组件通过（未启视觉裁判）`
-                        : '结构核验未通过'}
+                    {selectedSample.statusReason
+                      ? selectedSample.statusReason
+                      : selectedSample.judgeUsed
+                        ? selectedSample.passed
+                          ? `视觉裁判通过 (${selectedSample.score}分)`
+                          : `视觉裁判未通过 (${selectedSample.score}分)`
+                        : selectedSample.passed
+                          ? `${selectedSample.svgElementsCount} 个矢量组件通过（未启视觉裁判）`
+                          : '结构或综合核验未通过'}
                   </span>
                 </div>
                 <button

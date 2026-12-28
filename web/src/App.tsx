@@ -2,15 +2,25 @@ import {
   AlertCircle,
   KeyRound,
   LayoutDashboard,
+  LogOut,
   Maximize2,
   Minimize2,
   Moon,
   ShieldCheck,
   Sun,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { computePublicVirtualLines } from '@/lib/aggregator'
 import {
+  ApiError,
   getStoredAdminToken,
   hubApi,
   setStoredAdminToken,
@@ -25,9 +35,9 @@ import {
   MOCK_SUB2_ERROR_LOGS,
   generateSimulatedChannelProbe,
 } from '@/mock/data'
-import { AdminConsolePage } from '@/pages/admin/AdminConsolePage'
 import { EmbedLineQualityPage } from '@/pages/embed/EmbedLineQualityPage'
 import type {
+  ActiveManualProbeJob,
   GroupProbeConfig,
   ProbeRunRecord,
   PublicVirtualLineSummary,
@@ -38,6 +48,13 @@ import type {
   VirtualLineConfig,
   VisionJudgeConfigDTO,
 } from '@/types/monitor'
+
+// P1-28: Code-split AdminConsolePage so lightweight public iframe embed loads faster.
+const AdminConsolePage = lazy(() =>
+  import('@/pages/admin/AdminConsolePage').then((m) => ({
+    default: m.AdminConsolePage,
+  }))
+)
 
 const DEFAULT_SVG_PROMPTS_OVERVIEW: SVGPromptsOverviewDTO = {
   config: {
@@ -93,6 +110,8 @@ function mapBackendProbeRun(raw: Record<string, unknown>): ProbeRunRecord {
     inputTokens: Number(raw.inputTokens ?? 0),
     outputTokens: Number(raw.outputTokens ?? 0),
     ttftMs: Number(raw.ttftMs ?? 0),
+    firstTokenMs:
+      typeof raw.firstTokenMs === 'number' ? raw.firstTokenMs : undefined,
     totalMs: Number(raw.totalMs ?? 0),
     httpStatus: Number(raw.httpStatus ?? 0),
     redFlags: Array.isArray(raw.redFlags) ? (raw.redFlags as string[]) : [],
@@ -180,6 +199,7 @@ export function App() {
   )
   const [tokenInput, setTokenInput] = useState<string>('')
   const [adminAuthError, setAdminAuthError] = useState<string>('')
+  const [adminLoadError, setAdminLoadError] = useState<string>('')
   const [livePublicLines, setLivePublicLines] = useState<
     PublicVirtualLineSummary[] | null
   >(null)
@@ -208,15 +228,23 @@ export function App() {
     type: 'ok' | 'err'
     text: string
   } | null>(null)
-  const [probingTarget, setProbingTarget] = useState<{
-    channelId: number
-    suite: 'candy' | 'panda'
-  } | null>(null)
+  // P1-25: Track active manual probes per channel so concurrent manual probes never clobber each other.
+  const [probingJobs, setProbingJobs] = useState<
+    Record<number, ActiveManualProbeJob>
+  >({})
   const adminTokenRef = useRef(adminToken)
   adminTokenRef.current = adminToken
   const publicReqSeqRef = useRef(0)
   const publicAbortRef = useRef<AbortController | null>(null)
+  // R3-M02: Track whether current public load or preview state relied on an admin session so logout cancels/wipes it
+  // without disturbing independent URL embed_token views.
+  const publicAdminPreviewRef = useRef(false)
   const adminReqSeqRef = useRef(0)
+  // R2-M01: Monotonic session epoch bumped on logout/login so in-flight PATCH/save requests completing
+  // after logout NEVER invoke loadLiveAdmin with a stale token or mutate wiped admin state.
+  const adminSessionEpochRef = useRef(0)
+  const adminAbortRef = useRef<AbortController | null>(null)
+  const probePollControllersRef = useRef<Map<number, AbortController>>(new Map())
   const lastAdminLoadedTokenRef = useRef<string>('')
   const weightTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(
     new Map()
@@ -226,6 +254,8 @@ export function App() {
   const weightCommittedRef = useRef<Map<number, { weight: number; seq: number }>>(
     new Map()
   )
+  // R1-M07: Track last server-confirmed weight per channel for immediate optimistic rollback on PATCH failure.
+  const weightConfirmedRef = useRef<Map<number, number>>(new Map())
   const weightNeedsRefreshRef = useRef(false)
 
   useEffect(() => {
@@ -234,7 +264,12 @@ export function App() {
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
-      if (event.data?.type === 'sub2hub:theme') {
+      // P2-05: Only accept theme sync messages from the parent frame (or same origin) with valid payload.
+      if (window.parent !== window && event.source !== window.parent) return
+      if (
+        event.data?.type === 'sub2hub:theme' &&
+        (event.data.theme === 'dark' || event.data.theme === 'light')
+      ) {
         setIsDark(event.data.theme === 'dark')
       }
     }
@@ -248,12 +283,18 @@ export function App() {
       publicAbortRef.current?.abort()
       const controller = new AbortController()
       publicAbortRef.current = controller
+      const adminEpoch = adminSessionEpochRef.current
+      const usingAdminPreview = Boolean(
+        !embedToken && !initialEmbedded && (overrideAdminToken ?? adminTokenRef.current)
+      )
+      publicAdminPreviewRef.current = usingAdminPreview
 
       setPublicLoading(true)
       setPublicError('')
       try {
         const res = await hubApi.getPublicLines(embedToken, controller.signal)
         if (seq !== publicReqSeqRef.current) return
+        publicAdminPreviewRef.current = false
         setIsLiveBackend(true)
         setLivePublicLines((res.lines ?? []) as PublicVirtualLineSummary[])
       } catch (err) {
@@ -266,29 +307,48 @@ export function App() {
           errMsg.trim().toLowerCase() === 'missing embed_token'
 
         // Issue a short-lived preview token at most ONCE per explicit load when no URL embed_token was provided.
+        // R3-M02: Guard preview token issuance & writeback with adminSessionEpochRef so logout aborts cleanly.
         if (
           !embedToken &&
           isMissingEmbedToken &&
           effectiveAdminToken &&
-          !initialEmbedded
+          !initialEmbedded &&
+          adminEpoch === adminSessionEpochRef.current &&
+          Boolean(adminTokenRef.current)
         ) {
+          publicAdminPreviewRef.current = true
           try {
             const issued = await hubApi.issueEmbedToken(
               effectiveAdminToken,
               600,
               controller.signal
             )
+            if (
+              controller.signal.aborted ||
+              seq !== publicReqSeqRef.current ||
+              adminEpoch !== adminSessionEpochRef.current
+            )
+              return
             const res = await hubApi.getPublicLines(
               issued.embedToken,
               controller.signal
             )
-            if (seq !== publicReqSeqRef.current) return
+            if (
+              controller.signal.aborted ||
+              seq !== publicReqSeqRef.current ||
+              adminEpoch !== adminSessionEpochRef.current
+            )
+              return
             setIsLiveBackend(true)
             setLivePublicLines((res.lines ?? []) as PublicVirtualLineSummary[])
             setPublicError('')
             return
           } catch (previewErr) {
-            if (controller.signal.aborted || seq !== publicReqSeqRef.current)
+            if (
+              controller.signal.aborted ||
+              seq !== publicReqSeqRef.current ||
+              adminEpoch !== adminSessionEpochRef.current
+            )
               return
             if (!allowDemoFallback) {
               setIsLiveBackend(true)
@@ -320,12 +380,22 @@ export function App() {
 
   const loadLiveAdmin = useCallback(async (token: string): Promise<boolean> => {
     if (!token) return false
+    const epoch = adminSessionEpochRef.current
     const seq = ++adminReqSeqRef.current
+    adminAbortRef.current?.abort()
+    const controller = new AbortController()
+    adminAbortRef.current = controller
     try {
-      const data = await hubApi.getAdminOverview(token)
-      if (seq !== adminReqSeqRef.current) return false
+      const data = await hubApi.getAdminOverview(token, controller.signal)
+      if (
+        controller.signal.aborted ||
+        seq !== adminReqSeqRef.current ||
+        epoch !== adminSessionEpochRef.current
+      )
+        return false
       lastAdminLoadedTokenRef.current = token
       setAdminAuthError('')
+      setAdminLoadError('')
       setIsLiveBackend(true)
       if (Array.isArray(data.sources)) {
         setSources(data.sources as Sub2SourceConfig[])
@@ -338,6 +408,7 @@ export function App() {
             newapiChannelIds: g.newapiChannelIds ?? [],
             channels: (g.channels ?? []).map((ch) => {
               // Preserve local optimistic weight if a drag/PATCH is active or if this GET started before the PATCH committed.
+              weightConfirmedRef.current.set(ch.id, ch.weight)
               const pendingW = weightPendingRef.current.get(ch.id)
               const inFlightW = weightInFlightRef.current.get(ch.id)
               const committed = weightCommittedRef.current.get(ch.id)
@@ -384,23 +455,42 @@ export function App() {
       }
       return true
     } catch (err) {
-      if (seq !== adminReqSeqRef.current) return false
-      setAdminAuthError(
-        err instanceof Error ? err.message : '管理员口令校验失败'
+      if (
+        controller.signal.aborted ||
+        seq !== adminReqSeqRef.current ||
+        epoch !== adminSessionEpochRef.current
       )
+        return false
+      // P1-26: Distinguish 401/403 auth errors from transient 5xx/network load failures.
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        setAdminAuthError(err.message || '管理员口令无效或已过期')
+      } else {
+        setAdminLoadError(
+          err instanceof Error ? err.message : '加载管理后台数据失败，请重试'
+        )
+      }
       return false
     }
   }, [])
 
   useEffect(() => {
-    void loadLivePublic()
+    // P1-26: Avoid redundant /api/public/lines fetch on initial mount when opening /admin directly.
+    if (viewMode === 'embed') {
+      void loadLivePublic()
+    }
     return () => {
       publicAbortRef.current?.abort()
+      adminAbortRef.current?.abort()
+      for (const ctrl of probePollControllersRef.current.values()) {
+        ctrl.abort()
+      }
+      probePollControllersRef.current.clear()
       for (const timer of weightTimersRef.current.values()) {
         clearTimeout(timer)
       }
       weightTimersRef.current.clear()
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadLivePublic])
 
   useEffect(() => {
@@ -422,9 +512,10 @@ export function App() {
     [isLiveBackend, adminToken]
   )
 
+  // P1-28: Skip mock aggregation completely in live backend mode to eliminate wasted work on every render.
   const mockPublicSummaries = useMemo(
-    () => computePublicVirtualLines(virtualLines, groups),
-    [virtualLines, groups]
+    () => (isLiveBackend ? [] : computePublicVirtualLines(virtualLines, groups)),
+    [isLiveBackend, virtualLines, groups]
   )
 
   const publicSummaries = isLiveBackend
@@ -442,7 +533,52 @@ export function App() {
     if (ok) {
       setStoredAdminToken(trimmed)
       setAdminToken(trimmed)
-      void loadLivePublic(trimmed)
+      setTokenInput('')
+    }
+  }
+
+  // R1-M05 / R2-M01 / R3-M02: Complete logout cleanup — bump session epoch, abort all in-flight admin/poll
+  // and admin-initiated preview requests, clear timers, and wipe all admin memory state.
+  const handleAdminLogout = () => {
+    adminSessionEpochRef.current++
+    adminReqSeqRef.current++
+    adminAbortRef.current?.abort()
+    if (!embedToken && publicAdminPreviewRef.current) {
+      publicReqSeqRef.current++
+      publicAbortRef.current?.abort()
+      publicAdminPreviewRef.current = false
+      setPublicLoading(false)
+      setLivePublicLines(null)
+    }
+    for (const ctrl of probePollControllersRef.current.values()) {
+      ctrl.abort()
+    }
+    probePollControllersRef.current.clear()
+    for (const timer of weightTimersRef.current.values()) {
+      clearTimeout(timer)
+    }
+    weightTimersRef.current.clear()
+    weightPendingRef.current.clear()
+    weightInFlightRef.current.clear()
+    weightCommittedRef.current.clear()
+    weightConfirmedRef.current.clear()
+    weightNeedsRefreshRef.current = false
+    setProbingJobs({})
+    setStoredAdminToken('')
+    setAdminToken('')
+    adminTokenRef.current = ''
+    lastAdminLoadedTokenRef.current = ''
+    setAdminAuthError('')
+    setAdminLoadError('')
+    setActionBanner(null)
+    if (isLiveBackend) {
+      setSources([])
+      setGroups([])
+      setVirtualLines([])
+      setProbeRuns([])
+      setAdminPublicSummaries(null)
+      setVisionJudge(INITIAL_VISION_JUDGE)
+      setSvgPrompts(DEFAULT_SVG_PROMPTS_OVERVIEW)
     }
   }
 
@@ -451,11 +587,20 @@ export function App() {
     if (!target) return
     const nextVal = !target.visibleToPublic
     if (isLiveBackend && adminToken) {
-      await hubApi.patchVirtualLine(adminToken, lineId, {
-        visibleToPublic: nextVal,
-      })
-      await loadLiveAdmin(adminToken)
-      await loadLivePublic()
+      const epoch = adminSessionEpochRef.current
+      try {
+        await hubApi.patchVirtualLine(adminToken, lineId, {
+          visibleToPublic: nextVal,
+        })
+        if (epoch !== adminSessionEpochRef.current) return
+        await loadLiveAdmin(adminToken)
+      } catch (err) {
+        if (epoch !== adminSessionEpochRef.current) return
+        setActionBanner({
+          type: 'err',
+          text: `切换线路公开状态失败：${err instanceof Error ? err.message : String(err)}`,
+        })
+      }
       return
     }
     setVirtualLines((prev) =>
@@ -477,11 +622,20 @@ export function App() {
     const nextVal = !ch.probeEnabled
 
     if (isLiveBackend && adminToken) {
-      await hubApi.updateChannel(adminToken, channelId, {
-        probeEnabled: nextVal,
-      })
-      await loadLiveAdmin(adminToken)
-      await loadLivePublic(adminToken)
+      const epoch = adminSessionEpochRef.current
+      try {
+        await hubApi.updateChannel(adminToken, channelId, {
+          probeEnabled: nextVal,
+        })
+        if (epoch !== adminSessionEpochRef.current) return
+        await loadLiveAdmin(adminToken)
+      } catch (err) {
+        if (epoch !== adminSessionEpochRef.current) return
+        setActionBanner({
+          type: 'err',
+          text: `切换渠道探测开关失败：${err instanceof Error ? err.message : String(err)}`,
+        })
+      }
       return
     }
 
@@ -513,11 +667,20 @@ export function App() {
     const nextVal = !ch.excludedFromPublic
 
     if (isLiveBackend && adminToken) {
-      await hubApi.updateChannel(adminToken, channelId, {
-        excludedFromPublic: nextVal,
-      })
-      await loadLiveAdmin(adminToken)
-      await loadLivePublic(adminToken)
+      const epoch = adminSessionEpochRef.current
+      try {
+        await hubApi.updateChannel(adminToken, channelId, {
+          excludedFromPublic: nextVal,
+        })
+        if (epoch !== adminSessionEpochRef.current) return
+        await loadLiveAdmin(adminToken)
+      } catch (err) {
+        if (epoch !== adminSessionEpochRef.current) return
+        setActionBanner({
+          type: 'err',
+          text: `切换汇总排除状态失败：${err instanceof Error ? err.message : String(err)}`,
+        })
+      }
       return
     }
 
@@ -540,8 +703,11 @@ export function App() {
   const flushChannelWeight = useCallback(
     async (channelId: number) => {
       if (weightInFlightRef.current.has(channelId)) return
+      const epoch = adminSessionEpochRef.current
+      let hadError = false
       try {
         while (weightPendingRef.current.has(channelId)) {
+          if (epoch !== adminSessionEpochRef.current) return
           const staleTimer = weightTimersRef.current.get(channelId)
           if (staleTimer) {
             clearTimeout(staleTimer)
@@ -553,6 +719,8 @@ export function App() {
           const token = adminTokenRef.current
           if (!token) break
           await hubApi.updateChannel(token, channelId, { weight: nextWeight })
+          if (epoch !== adminSessionEpochRef.current) return
+          weightConfirmedRef.current.set(channelId, nextWeight)
           weightCommittedRef.current.set(channelId, {
             weight: nextWeight,
             seq: ++adminReqSeqRef.current,
@@ -560,16 +728,32 @@ export function App() {
           weightNeedsRefreshRef.current = true
         }
       } catch (err) {
+        if (epoch !== adminSessionEpochRef.current) return
+        hadError = true
+        weightCommittedRef.current.delete(channelId)
+        // R1-M07: Immediately roll back to the last server-confirmed weight if no newer edit is pending.
+        const confirmedW = weightConfirmedRef.current.get(channelId)
+        if (confirmedW !== undefined && !weightPendingRef.current.has(channelId)) {
+          setGroups((prev) =>
+            prev.map((g) => ({
+              ...g,
+              channels: g.channels.map((ch) =>
+                ch.id === channelId ? { ...ch, weight: confirmedW } : ch
+              ),
+            }))
+          )
+        }
         setActionBanner({
           type: 'err',
-          text: `更新渠道权重失败：${err instanceof Error ? err.message : String(err)}`,
+          text: `更新渠道权重失败${confirmedW !== undefined ? '（已回滚至最近确认值）' : ''}：${err instanceof Error ? err.message : String(err)}`,
         })
       } finally {
         weightInFlightRef.current.delete(channelId)
+        if (epoch !== adminSessionEpochRef.current) return
         if (weightPendingRef.current.has(channelId)) {
           void flushChannelWeight(channelId)
         } else if (
-          weightNeedsRefreshRef.current &&
+          (hadError || weightNeedsRefreshRef.current) &&
           adminTokenRef.current &&
           weightInFlightRef.current.size === 0 &&
           weightPendingRef.current.size === 0 &&
@@ -578,11 +762,10 @@ export function App() {
           weightNeedsRefreshRef.current = false
           const token = adminTokenRef.current
           void loadLiveAdmin(token)
-          void loadLivePublic(token)
         }
       }
     },
-    [loadLiveAdmin, loadLivePublic]
+    [loadLiveAdmin]
   )
 
   const handleUpdateChannelWeight = async (
@@ -624,6 +807,7 @@ export function App() {
   ) => {
     const group = groups.find((g) => g.id === policyId)
     if (isLiveBackend && adminToken && group) {
+      const epoch = adminSessionEpochRef.current
       await hubApi.updateGroupPolicy(adminToken, group.id, {
         ...(enabled !== undefined ? { enabled } : {}),
         targetModel: config.targetModel,
@@ -642,8 +826,11 @@ export function App() {
         pandaCustomTheme: config.pandaCustomTheme,
         filterRules: config.filterRules,
       })
+      if (epoch !== adminSessionEpochRef.current) return
       await loadLiveAdmin(adminToken)
+      if (epoch !== adminSessionEpochRef.current) return
       await loadLivePublic(adminToken)
+      if (epoch !== adminSessionEpochRef.current) return
       setActionBanner({
         type: 'ok',
         text: `${group.displayAlias} 分组策略已保存`,
@@ -668,17 +855,22 @@ export function App() {
     if (!group) return
     const nextEnabled = !(group.enabled ?? true)
     if (isLiveBackend && adminToken) {
+      const epoch = adminSessionEpochRef.current
       try {
         await hubApi.updateGroupPolicy(adminToken, group.id, {
           enabled: nextEnabled,
         })
+        if (epoch !== adminSessionEpochRef.current) return
         await loadLiveAdmin(adminToken)
+        if (epoch !== adminSessionEpochRef.current) return
         await loadLivePublic(adminToken)
+        if (epoch !== adminSessionEpochRef.current) return
         setActionBanner({
           type: 'ok',
           text: `${group.displayAlias} 已${nextEnabled ? '恢复自动定时探测' : '暂停自动定时探测（后续调度与排队任务停止，已在途请求不受影响；仍可手动测糖果/测 SVG）'}`,
         })
       } catch (err) {
+        if (epoch !== adminSessionEpochRef.current) return
         setActionBanner({
           type: 'err',
           text: `切换分组自动探测状态失败：${err instanceof Error ? err.message : String(err)}`,
@@ -704,7 +896,15 @@ export function App() {
     const channel = group?.channels.find((ch) => ch.id === channelId)
     if (!group || !channel) return
 
-    setProbingTarget({ channelId, suite })
+    probePollControllersRef.current.get(channelId)?.abort()
+    const pollController = new AbortController()
+    probePollControllersRef.current.set(channelId, pollController)
+    const epoch = adminSessionEpochRef.current
+
+    setProbingJobs((prev) => ({
+      ...prev,
+      [channelId]: { channelId, suite, elapsedSec: 0 },
+    }))
     setActionBanner(null)
     const suiteLabel = suite === 'panda' ? 'SVG 创作' : '糖果答题'
     try {
@@ -716,37 +916,81 @@ export function App() {
           true,
           true
         )
+        if (epoch !== adminSessionEpochRef.current || pollController.signal.aborted)
+          return
 
         if (res.jobId && res.status === 'running') {
-          setActionBanner({
-            type: 'ok',
-            text: `已在后台启动 ${channel.name}（${suiteLabel}）探测，正在等待上游完成...`,
-          })
+          const isOwner = () =>
+            epoch === adminSessionEpochRef.current &&
+            probePollControllersRef.current.get(channelId) === pollController &&
+            !pollController.signal.aborted
+          if (isOwner()) {
+            setProbingJobs((prev) => ({
+              ...prev,
+              [channelId]: { channelId, suite, jobId: res.jobId, elapsedSec: 0 },
+            }))
+            setActionBanner({
+              type: 'ok',
+              text: `已在后台启动 ${channel.name}（${suiteLabel}）探测，正在等待上游完成...`,
+            })
+          }
           const startedAt = Date.now()
           const maxWaitMs = 420_000
           let finalJob: Awaited<ReturnType<typeof hubApi.getProbeJob>> | null =
             null
-          while (Date.now() - startedAt < maxWaitMs) {
-            await new Promise((r) => setTimeout(r, 2000))
-            const job = await hubApi.getProbeJob(adminToken, res.jobId)
-            if (job.status === 'running') {
-              const sec = Math.max(1, Math.round(job.elapsedMs / 1000))
-              setActionBanner({
-                type: 'ok',
-                text: `正在后台执行 ${channel.name}（${suiteLabel}）探测，已耗时 ${sec}s...`,
-              })
-              continue
+          let pollAttempt = 0
+          let consecutiveErrs = 0
+          while (Date.now() - startedAt < maxWaitMs && isOwner()) {
+            // Progressive poll backoff (2s -> 3s -> 5s) cuts idle polling load while keeping short probes snappy.
+            const intervalMs =
+              pollAttempt < 5 ? 2000 : pollAttempt < 15 ? 3000 : 5000
+            pollAttempt++
+            await new Promise((r) => setTimeout(r, intervalMs))
+            if (!isOwner()) return
+            try {
+              const job = await hubApi.getProbeJob(
+                adminToken,
+                res.jobId,
+                pollController.signal
+              )
+              consecutiveErrs = 0
+              if (job.status === 'running') {
+                const sec = Math.max(1, Math.round(job.elapsedMs / 1000))
+                if (isOwner()) {
+                  setProbingJobs((prev) => ({
+                    ...prev,
+                    [channelId]: {
+                      channelId,
+                      suite,
+                      jobId: res.jobId,
+                      elapsedSec: sec,
+                    },
+                  }))
+                }
+                continue
+              }
+              finalJob = job
+              break
+            } catch {
+              if (!isOwner()) return
+              consecutiveErrs++
+              if (consecutiveErrs >= 3) {
+                setActionBanner({
+                  type: 'err',
+                  text: `${channel.name}（${suiteLabel}）状态轮询暂时中断（任务 ${res.jobId} 可能仍在后台运行，请勿重复点击，稍后刷新「探测流水」确认）`,
+                })
+                return
+              }
             }
-            finalJob = job
-            break
           }
+          if (!isOwner()) return
           await loadLiveAdmin(adminToken)
-          await loadLivePublic(adminToken)
+          if (!isOwner()) return
 
           if (!finalJob) {
             setActionBanner({
               type: 'err',
-              text: `${channel.name}（${suiteLabel}）探测仍在后台运行，请稍后刷新「探测流水」查看完整记录`,
+              text: `${channel.name}（${suiteLabel}）探测（${res.jobId}）仍在后台运行，请稍后刷新「探测流水」查看完整记录`,
             })
             return
           }
@@ -765,7 +1009,8 @@ export function App() {
         }
 
         await loadLiveAdmin(adminToken)
-        await loadLivePublic(adminToken)
+        if (epoch !== adminSessionEpochRef.current || pollController.signal.aborted)
+          return
         setActionBanner({
           type: res.verdict === 'pass' ? 'ok' : 'err',
           text: `${channel.name}（${suiteLabel}）完成：判定 ${res.verdict} · 得分 ${res.totalScore ?? 0} · 思考 ${res.reasoningTokens ?? 0} tok${res.errorMessage ? ` · ${res.errorMessage}` : ''}`,
@@ -776,6 +1021,13 @@ export function App() {
       const newRun = generateSimulatedChannelProbe(group, channel, suite)
       setProbeRuns((prev) => [newRun, ...prev])
     } catch (err) {
+      if (
+        epoch !== adminSessionEpochRef.current ||
+        pollController.signal.aborted ||
+        probePollControllersRef.current.get(channelId) !== pollController
+      ) {
+        return
+      }
       if (isLiveBackend && adminToken) {
         void loadLiveAdmin(adminToken)
       }
@@ -784,7 +1036,16 @@ export function App() {
         text: `触发探测失败：${err instanceof Error ? err.message : String(err)}`,
       })
     } finally {
-      setProbingTarget(null)
+      // R1-M06: Only the active controller may clear this channel's probing UI state!
+      if (probePollControllersRef.current.get(channelId) === pollController) {
+        probePollControllersRef.current.delete(channelId)
+        setProbingJobs((prev) => {
+          if (!prev[channelId]) return prev
+          const next = { ...prev }
+          delete next[channelId]
+          return next
+        })
+      }
     }
   }
 
@@ -860,6 +1121,17 @@ export function App() {
                   纯净嵌入模式
                 </button>
               )}
+              {viewMode === 'admin' && isLiveBackend && adminToken && (
+                <button
+                  type='button'
+                  onClick={handleAdminLogout}
+                  title='退出管理后台并清除本地登录凭证'
+                  className='hover:bg-muted-surface inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium'
+                >
+                  <LogOut className='h-3.5 w-3.5' />
+                  退出登录
+                </button>
+              )}
               <button
                 type='button'
                 onClick={() => setIsDark((d) => !d)}
@@ -899,6 +1171,21 @@ export function App() {
               退出纯净嵌入预览
             </button>
           )}
+        </div>
+      )}
+
+      {adminLoadError && viewMode === 'admin' && adminToken && !adminAuthError && (
+        <div className='mx-auto max-w-[1400px] px-4 pt-3 lg:px-6'>
+          <div className='flex items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-300'>
+            <span>加载管理后台数据异常：{adminLoadError}</span>
+            <button
+              type='button'
+              onClick={() => void loadLiveAdmin(adminToken)}
+              className='shrink-0 rounded-md border border-amber-500/40 px-2.5 py-1 text-[11px] font-medium hover:bg-amber-500/15'
+            >
+              重新加载
+            </button>
+          </div>
         </div>
       )}
 
@@ -996,8 +1283,10 @@ export function App() {
               placeholder='输入 ADMIN_TOKEN'
               className='bg-surface w-full rounded-lg border px-3 py-2 font-mono text-xs outline-none focus:border-emerald-500'
             />
-            {adminAuthError && (
-              <div className='text-xs text-rose-500'>{adminAuthError}</div>
+            {(adminAuthError || adminLoadError) && (
+              <div className='text-xs text-rose-500'>
+                {adminAuthError || `服务暂时异常：${adminLoadError}`}
+              </div>
             )}
             <button
               type='button'
@@ -1009,6 +1298,13 @@ export function App() {
           </div>
         </div>
       ) : (
+        <Suspense
+          fallback={
+            <div className='text-muted-copy mx-auto max-w-[1400px] px-4 py-16 text-center text-xs'>
+              正在加载管理后台...
+            </div>
+          }
+        >
         <AdminConsolePage
           groups={groups}
           virtualLines={virtualLines}
@@ -1018,11 +1314,13 @@ export function App() {
           visionJudge={visionJudge}
           svgPrompts={svgPrompts}
           errorLogs={MOCK_SUB2_ERROR_LOGS}
-          probingTarget={probingTarget}
+          probingJobs={probingJobs}
           isLiveBackend={isLiveBackend}
           onCreateSvgPrompt={async (payload) => {
             if (isLiveBackend && adminToken) {
+              const epoch = adminSessionEpochRef.current
               const next = await hubApi.createSvgPrompt(adminToken, payload)
+              if (epoch !== adminSessionEpochRef.current) return
               setSvgPrompts(next)
               return
             }
@@ -1048,7 +1346,9 @@ export function App() {
           }}
           onUpdateSvgPrompt={async (id, payload) => {
             if (isLiveBackend && adminToken) {
+              const epoch = adminSessionEpochRef.current
               const next = await hubApi.updateSvgPrompt(adminToken, id, payload)
+              if (epoch !== adminSessionEpochRef.current) return
               setSvgPrompts(next)
               return
             }
@@ -1061,7 +1361,9 @@ export function App() {
           }}
           onDeleteSvgPrompt={async (id) => {
             if (isLiveBackend && adminToken) {
+              const epoch = adminSessionEpochRef.current
               const next = await hubApi.deleteSvgPrompt(adminToken, id)
+              if (epoch !== adminSessionEpochRef.current) return
               setSvgPrompts(next)
               return
             }
@@ -1086,10 +1388,12 @@ export function App() {
             resetCursor?: boolean
           }) => {
             if (isLiveBackend && adminToken) {
+              const epoch = adminSessionEpochRef.current
               const next = await hubApi.updateSvgPromptConfig(
                 adminToken,
                 payload
               )
+              if (epoch !== adminSessionEpochRef.current) return
               setSvgPrompts(next)
               return
             }
@@ -1111,7 +1415,9 @@ export function App() {
           }}
           onReorderSvgPrompts={async (ids) => {
             if (isLiveBackend && adminToken) {
+              const epoch = adminSessionEpochRef.current
               const next = await hubApi.reorderSvgPrompts(adminToken, ids)
+              if (epoch !== adminSessionEpochRef.current) return
               setSvgPrompts(next)
               return
             }
@@ -1128,27 +1434,39 @@ export function App() {
           }}
           onResetDefaultSvgPrompts={async () => {
             if (isLiveBackend && adminToken) {
+              const epoch = adminSessionEpochRef.current
               const next = await hubApi.resetDefaultSvgPrompts(adminToken)
+              if (epoch !== adminSessionEpochRef.current) return
               setSvgPrompts(next)
             }
           }}
           onFetchRunArtwork={handleFetchRunArtwork}
           onSaveSource={async (payload) => {
-            await hubApi.upsertSource(adminToken, payload)
+            const epoch = adminSessionEpochRef.current
+            const saved = await hubApi.upsertSource(adminToken, payload)
+            if (epoch !== adminSessionEpochRef.current) return saved
             await loadLiveAdmin(adminToken)
+            return saved
           }}
           onSyncSource={async (sourceId) => {
+            const epoch = adminSessionEpochRef.current
             await hubApi.syncSource(adminToken, sourceId)
+            if (epoch !== adminSessionEpochRef.current) return
             await loadLiveAdmin(adminToken)
           }}
           onSaveVisionJudge={async (payload) => {
+            const epoch = adminSessionEpochRef.current
             await hubApi.updateVisionJudge(adminToken, payload)
+            if (epoch !== adminSessionEpochRef.current) return
             await loadLiveAdmin(adminToken)
           }}
           onCreateVirtualLine={async (payload) => {
             if (isLiveBackend && adminToken) {
+              const epoch = adminSessionEpochRef.current
               await hubApi.upsertVirtualLine(adminToken, payload)
+              if (epoch !== adminSessionEpochRef.current) return
               await loadLiveAdmin(adminToken)
+              if (epoch !== adminSessionEpochRef.current) return
               await loadLivePublic(adminToken)
             }
           }}
@@ -1166,6 +1484,7 @@ export function App() {
             setViewMode('embed')
           }}
         />
+        </Suspense>
       )}
     </div>
   )

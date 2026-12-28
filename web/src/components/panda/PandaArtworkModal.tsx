@@ -7,7 +7,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { cn } from '@/lib/utils'
 import type { PandaArtworkSample } from '@/types/monitor'
 import { PandaArtworkCanvas } from './PandaArtworkCanvas'
@@ -20,10 +20,24 @@ interface PandaArtworkModalProps {
 export function PandaArtworkModal({ sample, onClose }: PandaArtworkModalProps) {
   const [showCode, setShowCode] = useState(false)
 
+  useEffect(() => {
+    if (!sample) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [sample, onClose])
+
   if (!sample) return null
 
   return (
-    <div className='fixed inset-0 z-50 flex items-center justify-center p-4'>
+    <div
+      role='dialog'
+      aria-modal='true'
+      aria-label={`动态 SVG 作品预览 ${sample.title}`}
+      className='fixed inset-0 z-50 flex items-center justify-center p-4'
+    >
       <div
         className='fixed inset-0 bg-slate-950/60 backdrop-blur-[3px]'
         onClick={onClose}

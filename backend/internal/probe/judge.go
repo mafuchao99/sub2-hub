@@ -9,8 +9,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,6 +24,9 @@ type VisionJudgeSettings struct {
 	Model      string
 	MinScore   int
 	TimeoutSec int
+	// PreSendCheck is invoked AFTER acquiring judge semaphore, start-gap pacer, and 429 cooldown
+	// so disabling/reconfiguring the judge or pausing the channel during wait prevents stale outbound calls (R1-B01).
+	PreSendCheck func(context.Context) (*VisionJudgeSettings, error)
 }
 
 type VisionJudgeVerdict struct {
@@ -40,18 +44,50 @@ type VisionJudge interface {
 	Evaluate(ctx context.Context, settings VisionJudgeSettings, spec PandaPromptSpec, pngBytes []byte) (*VisionJudgeVerdict, error)
 }
 
+type HTTPVisionJudgeOptions struct {
+	AllowInsecureHTTP    bool
+	AllowInternalGateway bool
+	MaxConcurrency       int
+	StartGap             time.Duration
+}
+
 type HTTPVisionJudge struct {
-	client            *http.Client
-	allowInsecureHTTP bool
+	client               *http.Client
+	allowInsecureHTTP    bool
+	allowInternalGateway bool
+	sem                  chan struct{}
+	startGap             time.Duration
+	launchGate           chan struct{}
+
+	paceMu        sync.Mutex
+	nextStartAt   time.Time
+	cooldownUntil time.Time
 }
 
 func NewHTTPVisionJudge(allowInsecureHTTP bool) *HTTPVisionJudge {
+	return NewHTTPVisionJudgeWithOptions(HTTPVisionJudgeOptions{
+		AllowInsecureHTTP: allowInsecureHTTP,
+		MaxConcurrency:    2,
+		StartGap:          0,
+	})
+}
+
+func NewHTTPVisionJudgeWithOptions(opts HTTPVisionJudgeOptions) *HTTPVisionJudge {
+	maxConc := opts.MaxConcurrency
+	if maxConc < 1 {
+		maxConc = 2
+	}
 	return &HTTPVisionJudge{
-		allowInsecureHTTP: allowInsecureHTTP,
+		allowInsecureHTTP:    opts.AllowInsecureHTTP,
+		allowInternalGateway: opts.AllowInternalGateway,
+		sem:                  make(chan struct{}, maxConc),
+		startGap:             opts.StartGap,
+		launchGate:           make(chan struct{}, 1),
 		client: &http.Client{
 			Transport: &http.Transport{
 				MaxIdleConns:        16,
 				MaxIdleConnsPerHost: 4,
+				MaxConnsPerHost:     maxConc * 2,
 				IdleConnTimeout:     60 * time.Second,
 			},
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
@@ -59,6 +95,101 @@ func NewHTTPVisionJudge(allowInsecureHTTP bool) *HTTPVisionJudge {
 			},
 		},
 	}
+}
+
+func (j *HTTPVisionJudge) waitUntilAllowed(ctx context.Context) error {
+	for {
+		now := time.Now()
+		j.paceMu.Lock()
+		waitUntil := j.cooldownUntil
+		if j.nextStartAt.After(waitUntil) {
+			waitUntil = j.nextStartAt
+		}
+		j.paceMu.Unlock()
+		if !waitUntil.After(now) {
+			return nil
+		}
+		timer := time.NewTimer(waitUntil.Sub(now))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// reserveJudgeLaunchSlot serializes cooldown/start-gap wait, PreSendCheck authorization,
+// atomic cooldown re-verification, and launch-time commit in a loop so a concurrent 429 landing
+// during PreSendCheck triggers BOTH a fresh cooldown wait AND a fresh PreSendCheck before commit (R2-H03, R3-H02).
+func (j *HTTPVisionJudge) reserveJudgeLaunchSlot(ctx context.Context, settings *VisionJudgeSettings) error {
+	// Save the caller's PreSendCheck independently so copying *fresh into *settings never wipes it out (R3-H02).
+	preSend := settings.PreSendCheck
+
+	select {
+	case j.launchGate <- struct{}{}:
+		defer func() { <-j.launchGate }()
+	case <-ctx.Done():
+		return fmt.Errorf("vision judge rate-limit gate canceled: %w", ctx.Err())
+	}
+
+	for {
+		if err := j.waitUntilAllowed(ctx); err != nil {
+			return fmt.Errorf("vision judge rate-limit wait canceled: %w", err)
+		}
+
+		// R1-B01 / R3-H02: Re-verify live eligibility & judge config AFTER EVERY wait (including any dynamic 429 cooldown).
+		if preSend != nil {
+			fresh, authErr := preSend(ctx)
+			if authErr != nil {
+				return fmt.Errorf("%w: %v", ErrPreOutboundRejected, authErr)
+			}
+			if fresh != nil {
+				*settings = *fresh
+				settings.PreSendCheck = preSend
+				if !settings.Enabled || strings.TrimSpace(settings.APIKey) == "" || strings.TrimSpace(settings.Model) == "" {
+					return fmt.Errorf("%w: vision judge disabled or key cleared during queue wait", ErrPreOutboundRejected)
+				}
+				if err := ValidateOutboundURL(settings.BaseURL, j.allowInsecureHTTP, j.allowInternalGateway); err != nil {
+					return fmt.Errorf("%w: refreshed vision judge url rejected: %v", ErrPreOutboundRejected, err)
+				}
+			}
+		}
+
+		// Atomically verify no new 429 cooldown or start-gap arrived during PreSendCheck and commit nextStartAt
+		// inside the SAME paceMu critical section (R3-H02).
+		j.paceMu.Lock()
+		now := time.Now()
+		waitUntil := j.cooldownUntil
+		if j.nextStartAt.After(waitUntil) {
+			waitUntil = j.nextStartAt
+		}
+		if waitUntil.After(now) {
+			j.paceMu.Unlock()
+			continue
+		}
+		if j.startGap > 0 {
+			j.nextStartAt = now.Add(j.startGap)
+		}
+		j.paceMu.Unlock()
+		return nil
+	}
+}
+
+func (j *HTTPVisionJudge) record429Cooldown(retryAfterHeader string) {
+	cooldown := 5 * time.Second
+	if secs, err := strconv.Atoi(strings.TrimSpace(retryAfterHeader)); err == nil && secs > 0 {
+		if secs > 60 {
+			secs = 60
+		}
+		cooldown = time.Duration(secs) * time.Second
+	}
+	until := time.Now().Add(cooldown)
+	j.paceMu.Lock()
+	if until.After(j.cooldownUntil) {
+		j.cooldownUntil = until
+	}
+	j.paceMu.Unlock()
 }
 
 func (j *HTTPVisionJudge) Evaluate(
@@ -73,13 +204,8 @@ func (j *HTTPVisionJudge) Evaluate(
 	if strings.TrimSpace(settings.APIKey) == "" || strings.TrimSpace(settings.Model) == "" {
 		return nil, errors.New("vision judge api_key or model is empty")
 	}
-	parsedURL, err := url.Parse(strings.TrimSpace(settings.BaseURL))
-	if err != nil || parsedURL.Host == "" {
-		return nil, errors.New("invalid vision judge base_url")
-	}
-	scheme := strings.ToLower(parsedURL.Scheme)
-	if scheme != "https" && !(scheme == "http" && j.allowInsecureHTTP) {
-		return nil, fmt.Errorf("vision judge scheme %q rejected (HTTPS required)", scheme)
+	if err := ValidateOutboundURL(settings.BaseURL, j.allowInsecureHTTP, j.allowInternalGateway); err != nil {
+		return nil, fmt.Errorf("vision judge url rejected: %w", err)
 	}
 
 	timeout := time.Duration(settings.TimeoutSec) * time.Second
@@ -91,6 +217,12 @@ func (j *HTTPVisionJudge) Evaluate(
 		minScore = 70
 	}
 
+	// Bound total judge wait + execution cleanly to timeout.
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// R3-H02: Encode PNG Base64 and build judge prompt BEFORE acquiring sem/launchGate to minimize
+	// latency between final authorization and j.client.Do(req).
 	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
 	hasExtraDetails := strings.TrimSpace(spec.Accessory) != "" || strings.TrimSpace(spec.PropItem) != ""
 	var judgePrompt string
@@ -121,6 +253,20 @@ func (j *HTTPVisionJudge) Evaluate(
 		)
 	}
 
+	// P1-07 / R1-B01 / R2-H03 / R3-H02: Dedicated concurrency semaphore + serialized start-gap/cooldown & PreSendCheck.
+	select {
+	case j.sem <- struct{}{}:
+		defer func() { <-j.sem }()
+	case <-callCtx.Done():
+		return nil, fmt.Errorf("vision judge queue wait canceled: %w", callCtx.Err())
+	}
+	if err := j.reserveJudgeLaunchSlot(callCtx, &settings); err != nil {
+		return nil, err
+	}
+	if settings.MinScore > 0 {
+		minScore = settings.MinScore
+	}
+
 	payload := map[string]any{
 		"model":       settings.Model,
 		"temperature": 0,
@@ -141,8 +287,6 @@ func (j *HTTPVisionJudge) Evaluate(
 	}
 
 	endpoint := buildOpenAIEndpoint(settings.BaseURL, "chat_completions")
-	callCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 
 	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -163,6 +307,10 @@ func (j *HTTPVisionJudge) Evaluate(
 	}
 	if len(rawBody) > maxJudgeResponseBytes {
 		return nil, errors.New("vision judge response exceeded 1 MiB limit")
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		j.record429Cooldown(resp.Header.Get("Retry-After"))
+		return nil, fmt.Errorf("vision judge returned HTTP 429 (rate limited)")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("vision judge returned HTTP %d", resp.StatusCode)
@@ -187,7 +335,8 @@ func (j *HTTPVisionJudge) Evaluate(
 	if verdict.VisualScore < 0 || verdict.VisualScore > 100 {
 		return nil, fmt.Errorf("vision judge visual_score out of range [0,100]: %d", verdict.VisualScore)
 	}
-	// Truncate reason cleanly so it stays short and readable.
+	// R2-B01: Scrub active judge API key BEFORE rune truncation so secrets near the boundary can never survive half-truncated.
+	verdict.Reason = ScrubSecrets(verdict.Reason, settings.APIKey)
 	if len([]rune(verdict.Reason)) > 120 {
 		verdict.Reason = string([]rune(verdict.Reason)[:120])
 	}

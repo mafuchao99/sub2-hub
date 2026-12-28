@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -46,6 +47,7 @@ type PublicPandaSampleDTO struct {
 	JudgeUsed        bool                   `json:"judgeUsed"`
 	JudgeModel       string                 `json:"judgeModel,omitempty"`
 	JudgeReason      string                 `json:"judgeReason,omitempty"`
+	StatusReason     string                 `json:"statusReason,omitempty"`
 	Checks           []probe.PandaCheckItem `json:"checks"`
 }
 
@@ -119,13 +121,30 @@ type PublicVirtualLineDTO struct {
 	Models                 []PublicModelSummaryDTO `json:"models"`
 }
 
+// ErrPublicCacheContended is returned when concurrent visibility/exclusion invalidations outlast
+// all rebuild retries so BuildPublicLines fails closed instead of returning a known-stale snapshot (R2-H05).
+var ErrPublicCacheContended = errors.New("public line summary temporarily unavailable due to concurrent visibility changes")
+
+type publicRebuildCall struct {
+	visVersion uint64
+	metVersion uint64
+	done       chan struct{}
+	res        []PublicVirtualLineDTO
+	err        error
+}
+
 type AggregatorService struct {
 	db       *gorm.DB
 	location *time.Location
 
-	cacheMu          sync.RWMutex
-	publicCache      []PublicVirtualLineDTO
-	publicCacheUntil time.Time
+	cacheMu           sync.Mutex
+	visibilityVersion uint64 // bumped on visibility, exclusion, policy, source, or sync changes (strict isolation)
+	metricsVersion    uint64 // bumped on routine probe metric completions
+	publicCache       []PublicVirtualLineDTO
+	publicCacheUntil  time.Time
+	inflight          *publicRebuildCall
+	onBuildStart      func() // optional test hook invoked before DB queries in uncached rebuild
+	onAfterLinesQuery func() // optional test hook invoked after VirtualLine SQL query (TEST-14)
 }
 
 func NewAggregatorService(db *gorm.DB, location *time.Location) *AggregatorService {
@@ -138,24 +157,120 @@ func NewAggregatorService(db *gorm.DB, location *time.Location) *AggregatorServi
 	}
 }
 
+// InvalidateCache invalidates public cache with strict visibility isolation (line hide, channel exclude,
+// model switch, source edit/delete, sync). Any in-flight build started earlier is forbidden from serving
+// its snapshot to callers once this returns (R1-H04, R2-H05).
 func (a *AggregatorService) InvalidateCache() {
 	a.cacheMu.Lock()
+	a.visibilityVersion++
+	a.metricsVersion++
 	a.publicCache = nil
 	a.publicCacheUntil = time.Time{}
+	a.inflight = nil
+	a.cacheMu.Unlock()
+}
+
+// InvalidateMetricsCache invalidates cached public metrics after a routine probe run without tripping
+// the strict visibility isolation barrier (R2-H05).
+func (a *AggregatorService) InvalidateMetricsCache() {
+	a.cacheMu.Lock()
+	a.metricsVersion++
+	a.publicCache = nil
+	a.publicCacheUntil = time.Time{}
+	a.inflight = nil
 	a.cacheMu.Unlock()
 }
 
 func (a *AggregatorService) BuildPublicLines(ctx context.Context, includeHidden bool) ([]PublicVirtualLineDTO, error) {
-	if !includeHidden {
-		a.cacheMu.RLock()
-		if a.publicCache != nil && time.Now().Before(a.publicCacheUntil) {
-			cached := a.publicCache
-			a.cacheMu.RUnlock()
-			return cached, nil
-		}
-		a.cacheMu.RUnlock()
+	if includeHidden {
+		return a.buildPublicLinesUncached(ctx, true)
 	}
 
+	// P1-10 / R1-H04 / R2-H05: Two-tier version-isolated singleflight rebuild.
+	// - visibilityVersion mismatch is NEVER returned (fail-closed with ErrPublicCacheContended after 3 attempts).
+	// - metricsVersion-only mismatch retries once, then safely serves the visibility-verified snapshot without caching it.
+	for attempt := 0; attempt < 3; attempt++ {
+		a.cacheMu.Lock()
+		if a.publicCache != nil && time.Now().Before(a.publicCacheUntil) {
+			cached := a.publicCache
+			a.cacheMu.Unlock()
+			return cached, nil
+		}
+		curVisVer := a.visibilityVersion
+		curMetVer := a.metricsVersion
+		if call := a.inflight; call != nil && call.visVersion == curVisVer && call.metVersion == curMetVer {
+			a.cacheMu.Unlock()
+			select {
+			case <-call.done:
+				if call.err != nil {
+					return nil, call.err
+				}
+				a.cacheMu.Lock()
+				visFresh := a.visibilityVersion == call.visVersion
+				metFresh := a.metricsVersion == call.metVersion
+				a.cacheMu.Unlock()
+				if visFresh && (metFresh || attempt >= 1) {
+					return call.res, nil
+				}
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		call := &publicRebuildCall{visVersion: curVisVer, metVersion: curMetVer, done: make(chan struct{})}
+		a.inflight = call
+		hook := a.onBuildStart
+		a.cacheMu.Unlock()
+
+		var (
+			res []PublicVirtualLineDTO
+			err error
+		)
+		func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					err = fmt.Errorf("public lines rebuild panic: %v", rec)
+				}
+				a.cacheMu.Lock()
+				if err == nil && a.visibilityVersion == curVisVer && a.metricsVersion == curMetVer {
+					a.publicCache = res
+					a.publicCacheUntil = time.Now().Add(10 * time.Second)
+				}
+				call.res = res
+				call.err = err
+				if a.inflight == call {
+					a.inflight = nil
+				}
+				close(call.done)
+				a.cacheMu.Unlock()
+			}()
+			if hook != nil {
+				hook()
+			}
+			buildCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			res, err = a.buildPublicLinesUncached(buildCtx, false)
+		}()
+
+		if ctx.Err() != nil && err != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			return nil, err
+		}
+		a.cacheMu.Lock()
+		visFresh := a.visibilityVersion == curVisVer
+		metFresh := a.metricsVersion == curMetVer
+		a.cacheMu.Unlock()
+		if visFresh && (metFresh || attempt >= 1) {
+			return res, nil
+		}
+	}
+	return nil, ErrPublicCacheContended
+}
+
+func (a *AggregatorService) buildPublicLinesUncached(ctx context.Context, includeHidden bool) ([]PublicVirtualLineDTO, error) {
 	var lines []model.VirtualLine
 	q := a.db.WithContext(ctx).Order("display_order ASC, id ASC")
 	if !includeHidden {
@@ -163,6 +278,12 @@ func (a *AggregatorService) BuildPublicLines(ctx context.Context, includeHidden 
 	}
 	if err := q.Find(&lines).Error; err != nil {
 		return nil, err
+	}
+	a.cacheMu.Lock()
+	afterHook := a.onAfterLinesQuery
+	a.cacheMu.Unlock()
+	if !includeHidden && afterHook != nil {
+		afterHook()
 	}
 	if len(lines) == 0 {
 		return []PublicVirtualLineDTO{}, nil
@@ -177,8 +298,16 @@ func (a *AggregatorService) BuildPublicLines(ctx context.Context, includeHidden 
 		enabledSources[s.ID] = true
 	}
 
+	// Deterministic ordering for bindings ensures stable multi-model line display (P1-24).
+	lineIDs := make([]uint, 0, len(lines))
+	for _, l := range lines {
+		lineIDs = append(lineIDs, l.ID)
+	}
 	var bindings []model.VirtualLineBinding
-	if err := a.db.WithContext(ctx).Find(&bindings).Error; err != nil {
+	if err := a.db.WithContext(ctx).
+		Where("virtual_line_id IN ? AND include_in_public = ?", lineIDs, true).
+		Order("id ASC").
+		Find(&bindings).Error; err != nil {
 		return nil, err
 	}
 	var policies []model.Sub2GroupPolicy
@@ -186,7 +315,7 @@ func (a *AggregatorService) BuildPublicLines(ctx context.Context, includeHidden 
 		return nil, err
 	}
 	var channels []model.ChannelConfig
-	if err := a.db.WithContext(ctx).Find(&channels).Error; err != nil {
+	if err := a.db.WithContext(ctx).Order("id ASC").Find(&channels).Error; err != nil {
 		return nil, err
 	}
 
@@ -243,14 +372,16 @@ func (a *AggregatorService) BuildPublicLines(ctx context.Context, includeHidden 
 				continue
 			}
 			groupChannels := channelsByGroupKey[fmt.Sprintf("%d:%d", policy.SourceID, policy.Sub2GroupID)]
-			// Include ONLY active probed channels with real probe results that were NOT excluded from public aggregation.
+			// Include ONLY active probed channels with verified probe results matching the live TargetModel
+			// that were NOT excluded from public aggregation (P0-05, R2-H02).
 			active := make([]model.ChannelConfig, 0, len(groupChannels))
 			for _, ch := range groupChannels {
 				if ChannelSkipReason(policy, ch) == "" &&
 					!ch.ExcludedFromPublic &&
 					ch.LastProbedAt != nil &&
 					ch.LastStatus != "skipped" &&
-					ch.LastStatus != "pending" {
+					ch.LastStatus != "pending" &&
+					(policy.TargetModel == "" || ch.LastProbedModel == policy.TargetModel) {
 					active = append(active, ch)
 				}
 			}
@@ -334,13 +465,6 @@ func (a *AggregatorService) BuildPublicLines(ctx context.Context, includeHidden 
 		})
 	}
 
-	if !includeHidden {
-		a.cacheMu.Lock()
-		a.publicCache = out
-		a.publicCacheUntil = time.Now().Add(10 * time.Second)
-		a.cacheMu.Unlock()
-	}
-
 	return out, nil
 }
 
@@ -384,9 +508,10 @@ func (a *AggregatorService) buildGroupModelSummary(
 	modelMatch := weighted(func(c model.ChannelConfig) float64 { return c.ModelMatchRate })
 
 	// Filter strictly by requested_model = policy.TargetModel so changing target model never mixes old results!
-	// Query a generous raw window so short-window batch rollup still yields up to 30 distinct timeline buckets.
+	// P1-11: Project only columns needed for timeline/trend computation (skip heavy snapshot_json/error_message on 240 rows).
 	var candyRuns []model.ProbeRun
 	if err := a.db.WithContext(ctx).
+		Select("id", "run_uid", "channel_id", "suite", "cycle_id", "trigger_type", "verdict", "total_score", "reasoning_tokens", "red_flags_json", "created_at").
 		Where("channel_id IN ? AND suite = ? AND requested_model = ?", poolIDs, "candy", policy.TargetModel).
 		Order("created_at DESC").
 		Limit(240).
@@ -395,6 +520,7 @@ func (a *AggregatorService) buildGroupModelSummary(
 	}
 	var pandaRuns []model.ProbeRun
 	if err := a.db.WithContext(ctx).
+		Select("id", "run_uid", "channel_id", "suite", "cycle_id", "trigger_type", "verdict", "total_score", "panda_score", "reasoning_tokens", "red_flags_json", "snapshot_json", "created_at").
 		Where("channel_id IN ? AND suite = ? AND requested_model = ?", poolIDs, "panda", policy.TargetModel).
 		Order("created_at DESC").
 		Limit(120).
@@ -468,6 +594,11 @@ func (a *AggregatorService) buildGroupModelSummary(
 		if idx == 0 {
 			label = "最新样本"
 		}
+		safeJudgeReason := sanitizePublicText(art.JudgeReason)
+		safeSVG := art.SanitizedSVG
+		if probe.ContainsKnownSecret(safeSVG) {
+			safeSVG = probe.ScrubSecrets(safeSVG)
+		}
 		pandaSamples = append(pandaSamples, PublicPandaSampleDTO{
 			ID:               art.RunUID,
 			Label:            label,
@@ -477,16 +608,17 @@ func (a *AggregatorService) buildGroupModelSummary(
 			Model:            art.Model,
 			Passed:           art.Passed,
 			Score:            art.Score,
-			Title:            art.SceneTitle,
-			Subtitle:         art.SceneSubtitle,
-			RequiredProps:    art.RequiredProps,
+			Title:            sanitizePublicText(art.SceneTitle),
+			Subtitle:         sanitizePublicText(art.SceneSubtitle),
+			RequiredProps:    sanitizePublicText(art.RequiredProps),
 			ReasoningTokens:  art.ReasoningTokens,
 			OutputTokens:     art.OutputTokens,
 			SVGElementsCount: art.SVGElementsCount,
-			SanitizedSVG:     art.SanitizedSVG,
+			SanitizedSVG:     safeSVG,
 			JudgeUsed:        art.JudgeUsed,
 			JudgeModel:       art.JudgeModel,
-			JudgeReason:      art.JudgeReason,
+			JudgeReason:      safeJudgeReason,
+			StatusReason:     deriveArtworkStatusReason(art, checks),
 			Checks:           sanitizePublicChecks(checks),
 		})
 	}
@@ -534,7 +666,18 @@ func (a *AggregatorService) buildGroupModelSummary(
 
 	var latestCandy *PublicCandySampleDTO
 	if len(candyRuns) > 0 {
-		latestCandy = extractPublicCandySample(candyRuns[len(candyRuns)-1], a.location)
+		latestRun := candyRuns[len(candyRuns)-1]
+		// P1-11: Load heavy snapshot_json only for the single latest candy run.
+		if latestRun.SnapshotJSON == "" && latestRun.ID > 0 {
+			var snapRow struct{ SnapshotJSON string }
+			if err := a.db.WithContext(ctx).Model(&model.ProbeRun{}).
+				Select("snapshot_json").
+				Where("id = ?", latestRun.ID).
+				First(&snapRow).Error; err == nil {
+				latestRun.SnapshotJSON = snapRow.SnapshotJSON
+			}
+		}
+		latestCandy = extractPublicCandySample(latestRun, a.location)
 	}
 
 	candyRate := 0.0
@@ -604,30 +747,83 @@ func extractPublicCandySample(run model.ProbeRun, loc *time.Location) *PublicCan
 	} else if run.Verdict != "pass" {
 		safeNote = "本次抽检存在逻辑偏差或思考深度不足，系统持续追踪观测中。"
 	}
+	// R1-B02: Whitelist public ActualJSON strictly to ExpectedJSON keys so unexpected upstream keys can never leak secrets.
+	var safeActual map[string]int
+	if len(snap.Candy.ActualJSON) > 0 {
+		safeActual = make(map[string]int, len(snap.Candy.ExpectedJSON))
+		for k := range snap.Candy.ExpectedJSON {
+			if v, ok := snap.Candy.ActualJSON[k]; ok {
+				safeActual[k] = v
+			}
+		}
+	}
 	return &PublicCandySampleDTO{
 		Seed:            snap.Candy.Seed,
 		TimeLabel:       tLocal.Format("15:04"),
 		FullTime:        tLocal.Format("2006/01/02 15:04:05"),
 		Prompt:          snap.Candy.Prompt,
 		ExpectedJSON:    snap.Candy.ExpectedJSON,
-		ActualJSON:      snap.Candy.ActualJSON,
+		ActualJSON:      safeActual,
 		ReasoningTokens: run.ReasoningTokens,
 		Passed:          run.Verdict == "pass",
 		Note:            safeNote,
 	}
 }
 
+func sanitizePublicText(raw string) string {
+	s := probe.ScrubSecrets(strings.TrimSpace(raw))
+	if strings.Contains(s, "http://") || strings.Contains(s, "https://") {
+		return "已完成脱敏安全核验"
+	}
+	return s
+}
+
+// deriveArtworkStatusReason inspects actual verification check outcomes so a visually-passed
+// artwork that failed meta/reasoning is accurately explained rather than blamed on the vision judge (R1-M08).
+func deriveArtworkStatusReason(art model.PandaArtwork, checks []probe.PandaCheckItem) string {
+	if art.Passed {
+		if art.JudgeUsed {
+			return fmt.Sprintf("视觉裁判通过 (%.1f分)", art.Score)
+		}
+		return fmt.Sprintf("%d 个矢量组件通过（未启视觉裁判）", art.SVGElementsCount)
+	}
+	judgeFailed := false
+	metaFailed := false
+	infraFailed := false
+	for _, c := range checks {
+		if c.Passed {
+			continue
+		}
+		switch {
+		case strings.Contains(c.Label, "独立视觉裁判核验"):
+			judgeFailed = true
+		case strings.Contains(c.Label, "视觉裁判") || strings.Contains(c.Label, "渲染"):
+			infraFailed = true
+		case strings.Contains(c.Label, "思考链") || strings.Contains(c.Label, "指纹"):
+			metaFailed = true
+		}
+	}
+	switch {
+	case judgeFailed:
+		return fmt.Sprintf("视觉裁判未通过 (%.1f分)", art.Score)
+	case infraFailed:
+		return "视觉裁判暂不可用或已跳过"
+	case metaFailed:
+		return fmt.Sprintf("思考链或模型指纹未达标 (%.1f分)", art.Score)
+	case art.JudgeUsed:
+		return fmt.Sprintf("综合评分未达满血标准 (%.1f分)", art.Score)
+	default:
+		return "结构或综合核验未通过"
+	}
+}
+
 func sanitizePublicChecks(checks []probe.PandaCheckItem) []probe.PandaCheckItem {
 	out := make([]probe.PandaCheckItem, 0, len(checks))
 	for _, ch := range checks {
-		detail := ch.Detail
-		if strings.Contains(detail, "http://") || strings.Contains(detail, "https://") || strings.Contains(detail, "sk-") {
-			detail = "已完成脱敏安全核验"
-		}
 		out = append(out, probe.PandaCheckItem{
 			Label:  ch.Label,
 			Passed: ch.Passed,
-			Detail: detail,
+			Detail: sanitizePublicText(ch.Detail),
 		})
 	}
 	return out
@@ -686,9 +882,72 @@ func resolveLineStatus(healthyRatio, score, weightThreshold, scoreThreshold floa
 
 const publicRollupWindow = 3 * time.Minute
 
-// rollupSuiteTimeline merges runs fired within the same short batch window (3 minutes)
-// into a single public timeline dot so simultaneous multi-channel bursts or fixed-time rounds
-// never flood the public timeline with duplicate timestamps, while staggered runs stay distinct.
+type runCluster struct {
+	start       time.Time
+	cycleID     string
+	triggerType string
+	items       []model.ProbeRun
+}
+
+// clusterProbeRuns groups runs by exact CycleID (even when interleaved by manual spot-checks, R1-H03),
+// keeps manual runs isolated, and falls back to the 3-minute window for legacy CycleID=="" rows.
+func clusterProbeRuns(runs []model.ProbeRun) []runCluster {
+	clusters := make([]runCluster, 0, len(runs))
+	byCycleIdx := make(map[string]int)
+
+	for _, r := range runs {
+		if r.TriggerType == "manual" {
+			clusters = append(clusters, runCluster{
+				start:       r.CreatedAt,
+				cycleID:     r.CycleID,
+				triggerType: r.TriggerType,
+				items:       []model.ProbeRun{r},
+			})
+			continue
+		}
+		if r.CycleID != "" {
+			if idx, ok := byCycleIdx[r.CycleID]; ok {
+				clusters[idx].items = append(clusters[idx].items, r)
+				continue
+			}
+			byCycleIdx[r.CycleID] = len(clusters)
+			clusters = append(clusters, runCluster{
+				start:       r.CreatedAt,
+				cycleID:     r.CycleID,
+				triggerType: r.TriggerType,
+				items:       []model.ProbeRun{r},
+			})
+			continue
+		}
+		// Legacy historical run without CycleID: merge into last non-manual legacy cluster within 3m.
+		mergedLegacy := false
+		for i := len(clusters) - 1; i >= 0; i-- {
+			cl := &clusters[i]
+			if cl.triggerType == "manual" || cl.cycleID != "" {
+				continue
+			}
+			if r.CreatedAt.Sub(cl.start) <= publicRollupWindow {
+				cl.items = append(cl.items, r)
+				mergedLegacy = true
+			}
+			break
+		}
+		if !mergedLegacy {
+			clusters = append(clusters, runCluster{
+				start:       r.CreatedAt,
+				triggerType: r.TriggerType,
+				items:       []model.ProbeRun{r},
+			})
+		}
+	}
+	sort.SliceStable(clusters, func(i, j int) bool {
+		return clusters[i].start.Before(clusters[j].start)
+	})
+	return clusters
+}
+
+// rollupSuiteTimeline merges runs belonging to the same scheduled CycleID (or legacy 3-minute window)
+// into a single public timeline dot while keeping staggered runs and manual runs distinct.
 func rollupSuiteTimeline(
 	runs []model.ProbeRun,
 	loc *time.Location,
@@ -700,19 +959,7 @@ func rollupSuiteTimeline(
 		return []PublicSuiteCheckDTO{}, 0
 	}
 
-	type cluster struct {
-		start time.Time
-		items []model.ProbeRun
-	}
-	clusters := make([]cluster, 0, len(runs))
-	for _, r := range runs {
-		if len(clusters) == 0 || r.CreatedAt.Sub(clusters[len(clusters)-1].start) > publicRollupWindow {
-			clusters = append(clusters, cluster{start: r.CreatedAt, items: []model.ProbeRun{r}})
-		} else {
-			last := &clusters[len(clusters)-1]
-			last.items = append(last.items, r)
-		}
-	}
+	clusters := clusterProbeRuns(runs)
 
 	if maxPoints > 0 && len(clusters) > maxPoints {
 		clusters = clusters[len(clusters)-maxPoints:]
@@ -799,13 +1046,16 @@ func rollupSuiteTimeline(
 			}
 		}
 
-		summary := fmt.Sprintf("同批次 %d 个上游汇总：%d/%d 通过 · 均分 %.1f · 平均思考 %d tok",
-			len(cl.items), passedCnt, len(cl.items), avgScore, avgReason)
+		// P0-06: Strictly desensitized public rollup copy — NEVER expose exact upstream channel counts.
+		var summary string
 		if validCnt == 0 {
-			summary = fmt.Sprintf("同批次 %d 个上游均遭遇网络或上游异常（不归类为降智）", infraCnt)
+			summary = "同批次并发抽检遭遇临时网络波动（不计入降智）"
 		} else if infraCnt > 0 {
-			summary = fmt.Sprintf("同批次 %d 个上游汇总：%d 通过 / %d 有效（%d 异常）· 均分 %.1f",
-				len(cl.items), passedCnt, validCnt, infraCnt, avgScore)
+			summary = fmt.Sprintf("同批次多节点并发汇总 · 有效通过率 %.0f%% · 均分 %.1f（含部分网络波动）",
+				float64(passedCnt)/float64(validCnt)*100, avgScore)
+		} else {
+			summary = fmt.Sprintf("同批次多节点并发汇总 · 通过率 %.0f%% · 均分 %.1f · 平均思考 %d tok",
+				float64(passedCnt)/float64(validCnt)*100, avgScore, avgReason)
 		}
 
 		tLocal := cl.start.In(loc)
@@ -824,40 +1074,34 @@ func rollupSuiteTimeline(
 }
 
 func rollupTrendPoints(merged []model.ProbeRun, loc *time.Location, maxPoints int) []PublicQualityTrendPoint {
-	type bucket struct {
-		start        time.Time
-		scoreSum     float64
-		reasoningSum int
-		count        int
-	}
-	buckets := make([]bucket, 0, len(merged))
+	valid := make([]model.ProbeRun, 0, len(merged))
 	for _, r := range merged {
 		if r.Verdict == "infra_error" {
 			continue
 		}
-		if len(buckets) == 0 || r.CreatedAt.Sub(buckets[len(buckets)-1].start) > publicRollupWindow {
-			buckets = append(buckets, bucket{
-				start:        r.CreatedAt,
-				scoreSum:     r.TotalScore,
-				reasoningSum: r.ReasoningTokens,
-				count:        1,
-			})
-		} else {
-			last := &buckets[len(buckets)-1]
-			last.scoreSum += r.TotalScore
-			last.reasoningSum += r.ReasoningTokens
-			last.count++
+		valid = append(valid, r)
+	}
+	if len(valid) == 0 {
+		return []PublicQualityTrendPoint{}
+	}
+	// R1-H03: Reuse the exact same CycleID-aware clustering for trend points as for timelines.
+	clusters := clusterProbeRuns(valid)
+	if maxPoints > 0 && len(clusters) > maxPoints {
+		clusters = clusters[len(clusters)-maxPoints:]
+	}
+	trend := make([]PublicQualityTrendPoint, 0, len(clusters))
+	for _, cl := range clusters {
+		scoreSum := 0.0
+		reasoningSum := 0
+		for _, r := range cl.items {
+			scoreSum += r.TotalScore
+			reasoningSum += r.ReasoningTokens
 		}
-	}
-	if maxPoints > 0 && len(buckets) > maxPoints {
-		buckets = buckets[len(buckets)-maxPoints:]
-	}
-	trend := make([]PublicQualityTrendPoint, 0, len(buckets))
-	for _, b := range buckets {
+		n := float64(len(cl.items))
 		trend = append(trend, PublicQualityTrendPoint{
-			Time:            b.start.In(loc).Format("15:04"),
-			Score:           roundFloat1(b.scoreSum / float64(b.count)),
-			ReasoningTokens: int(float64(b.reasoningSum) / float64(b.count)),
+			Time:            cl.start.In(loc).Format("15:04"),
+			Score:           roundFloat1(scoreSum / n),
+			ReasoningTokens: int(float64(reasoningSum) / n),
 		})
 	}
 	return trend
@@ -871,21 +1115,17 @@ func formatScheduleDesc(p model.Sub2GroupPolicy, poolSize int) string {
 	if NormalizeCandyPacingMode(p.CandyPacingMode) == "stagger" &&
 		(p.ScheduleMode == "interval" || p.ScheduleMode == "window") &&
 		poolSize > 1 {
-		pace := CandyEffectivePace(p, poolSize)
-		paceMin := int((pace + 30*time.Second) / time.Minute)
-		if paceMin < 1 {
-			paceMin = 1
-		}
-		staggerNote = fmt.Sprintf("（组内 %d 上游错峰 · 约每 %d 分钟 1 次）", poolSize, paceMin)
+		// P0-06: Do not disclose exact upstream channel counts on public pages.
+		staggerNote = "（组内多节点均匀错峰）"
 	}
 	switch p.ScheduleMode {
 	case "interval":
 		if p.IntervalMinutes >= 60 && p.IntervalMinutes%60 == 0 {
-			return fmt.Sprintf("每 %d 小时/上游%s", p.IntervalMinutes/60, staggerNote)
+			return fmt.Sprintf("每 %d 小时/轮%s", p.IntervalMinutes/60, staggerNote)
 		}
-		return fmt.Sprintf("每 %d 分钟/上游%s", p.IntervalMinutes, staggerNote)
+		return fmt.Sprintf("每 %d 分钟/轮%s", p.IntervalMinutes, staggerNote)
 	case "window":
-		return fmt.Sprintf("%s–%s · 每 %d 分钟/上游%s", p.WindowStart, p.WindowEnd, p.IntervalMinutes, staggerNote)
+		return fmt.Sprintf("%s–%s · 每 %d 分钟/轮%s", p.WindowStart, p.WindowEnd, p.IntervalMinutes, staggerNote)
 	default:
 		return fmt.Sprintf("每日定时 %s 自动执行", strings.Join(ParseStringSliceJSON(p.FixedTimesJSON), " / "))
 	}

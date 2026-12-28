@@ -528,11 +528,11 @@ export function VirtualLinesPanel({
                                   <SlidersHorizontal className='text-muted-copy h-3.5 w-3.5 shrink-0' />
                                   <input
                                     type='range'
-                                    min={5}
+                                    min={1}
                                     max={100}
-                                    step={5}
+                                    step={1}
                                     disabled={channel.excludedFromPublic}
-                                    value={channel.weight}
+                                    value={Math.min(100, Math.max(1, channel.weight))}
                                     onChange={(e) =>
                                       onUpdateChannelWeight(
                                         group.id,
@@ -540,11 +540,27 @@ export function VirtualLinesPanel({
                                         Number(e.target.value)
                                       )
                                     }
-                                    className='w-28 accent-emerald-600 disabled:opacity-40'
+                                    className='w-24 accent-emerald-600 disabled:opacity-40'
                                   />
-                                  <span className='w-8 font-mono font-medium tabular-nums'>
-                                    {channel.weight}
-                                  </span>
+                                  <input
+                                    type='number'
+                                    min={1}
+                                    max={1000}
+                                    disabled={channel.excludedFromPublic}
+                                    value={channel.weight}
+                                    onChange={(e) => {
+                                      const v = Number(e.target.value)
+                                      if (!Number.isNaN(v) && v >= 1 && v <= 1000) {
+                                        onUpdateChannelWeight(
+                                          group.id,
+                                          channel.id,
+                                          Math.round(v)
+                                        )
+                                      }
+                                    }}
+                                    aria-label={`${channel.name} 权重`}
+                                    className='bg-surface w-14 rounded-md border px-1.5 py-0.5 text-center font-mono text-xs font-medium tabular-nums outline-none focus:border-emerald-500 disabled:opacity-40'
+                                  />
                                   <span className='bg-muted-surface text-muted-copy rounded px-1.5 py-0.5 font-mono text-[10px] tabular-nums'>
                                     {channel.excludedFromPublic
                                       ? '不计入'

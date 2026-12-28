@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -19,6 +20,10 @@ func NewPublicHandler(aggregator *service.AggregatorService) *PublicHandler {
 func (h *PublicHandler) ListPublicLines(c *gin.Context) {
 	lines, err := h.aggregator.BuildPublicLines(c.Request.Context(), false)
 	if err != nil {
+		if errors.Is(err, service.ErrPublicCacheContended) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "public line summary is refreshing, please retry shortly"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to build public line summaries"})
 		return
 	}

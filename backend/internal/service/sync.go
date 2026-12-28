@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -26,22 +27,49 @@ type SyncService struct {
 	db     *gorm.DB
 	cipher *crypto.Cipher
 	reader sub2.Reader
+
+	mu          sync.Mutex
+	sourceLocks map[uint]*sync.Mutex
 }
 
 func NewSyncService(db *gorm.DB, cipher *crypto.Cipher, reader sub2.Reader) *SyncService {
 	return &SyncService{
-		db:     db,
-		cipher: cipher,
-		reader: reader,
+		db:          db,
+		cipher:      cipher,
+		reader:      reader,
+		sourceLocks: make(map[uint]*sync.Mutex),
 	}
 }
 
+func (s *SyncService) getSourceLock(sourceID uint) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.sourceLocks[sourceID]
+	if !ok {
+		m = &sync.Mutex{}
+		s.sourceLocks[sourceID] = m
+	}
+	return m
+}
+
+// LockSource acquires the per-source lock shared between SyncSource and UpsertSource DSN rotations (R1-H06).
+func (s *SyncService) LockSource(sourceID uint) func() {
+	m := s.getSourceLock(sourceID)
+	m.Lock()
+	return m.Unlock
+}
+
 func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResult, error) {
+	// P1-14 / R1-H06: Serialize concurrent startup/periodic/manual syncs and DSN updates per source.
+	unlock := s.LockSource(sourceID)
+	defer unlock()
+
 	var src model.Sub2Source
 	if err := s.db.WithContext(ctx).First(&src, sourceID).Error; err != nil {
 		return nil, fmt.Errorf("load source: %w", err)
 	}
-	dsn, err := s.cipher.Decrypt(src.ReadonlyPGDSNEnc)
+	origDSNEnc := src.ReadonlyPGDSNEnc
+	dsn, err := s.cipher.Decrypt(origDSNEnc)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt readonly dsn: %w", err)
 	}
@@ -51,13 +79,31 @@ func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResul
 
 	groups, accounts, err := s.reader.ListOpenAIGroupsAndAccounts(ctx, dsn)
 	if err != nil {
-		_ = s.db.WithContext(ctx).Model(&src).Update("last_sync_error", err.Error()).Error
+		_ = s.db.WithContext(ctx).Model(&src).Update("last_sync_error", scrubErrorText(err.Error(), dsn)).Error
 		return nil, err
 	}
 
 	now := time.Now().UTC()
 
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Re-verify source DSN has not changed before committing synced metadata (R1-H06).
+		var liveSrc model.Sub2Source
+		if err := tx.First(&liveSrc, src.ID).Error; err != nil {
+			return err
+		}
+		if liveSrc.ReadonlyPGDSNEnc != origDSNEnc {
+			return errors.New("source DSN changed during sync; aborting stale metadata commit")
+		}
+		// P1-13: Pre-load existing policies & channels once to eliminate N+1 queries and skip no-op writes.
+		var allPolicies []model.Sub2GroupPolicy
+		if err := tx.Where("source_id = ?", src.ID).Find(&allPolicies).Error; err != nil {
+			return err
+		}
+		existingPolicyByGroup := make(map[int64]model.Sub2GroupPolicy, len(allPolicies))
+		for _, p := range allPolicies {
+			existingPolicyByGroup[p.Sub2GroupID] = p
+		}
+
 		policyByGroupID := make(map[int64]model.Sub2GroupPolicy, len(groups))
 		seenGroups := make(map[int64]struct{}, len(groups))
 
@@ -65,9 +111,8 @@ func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResul
 			seenGroups[g.ID] = struct{}{}
 			gStatus := normalizeSub2Status(g.Status)
 
-			var existing model.Sub2GroupPolicy
-			findErr := tx.Where("source_id = ? AND sub2_group_id = ?", src.ID, g.ID).First(&existing).Error
-			if errors.Is(findErr, gorm.ErrRecordNotFound) {
+			existing, found := existingPolicyByGroup[g.ID]
+			if !found {
 				targetModel := "gpt-6.3-astra"
 				if strings.TrimSpace(g.DefaultMappedModel) != "" {
 					targetModel = strings.TrimSpace(g.DefaultMappedModel)
@@ -105,54 +150,62 @@ func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResul
 					return err
 				}
 				policyByGroupID[g.ID] = policy
-			} else if findErr != nil {
-				return findErr
 			} else {
-				updates := map[string]any{
-					"group_name":           g.Name,
-					"platform":             g.Platform,
-					"sub2_status":          gStatus,
-					"default_mapped_model": g.DefaultMappedModel,
+				if existing.GroupName != g.Name ||
+					existing.Platform != g.Platform ||
+					existing.Sub2Status != gStatus ||
+					existing.DefaultMappedModel != g.DefaultMappedModel {
+					updates := map[string]any{
+						"group_name":           g.Name,
+						"platform":             g.Platform,
+						"sub2_status":          gStatus,
+						"default_mapped_model": g.DefaultMappedModel,
+					}
+					if err := tx.Model(&existing).Updates(updates).Error; err != nil {
+						return err
+					}
+					existing.GroupName = g.Name
+					existing.Platform = g.Platform
+					existing.Sub2Status = gStatus
+					existing.DefaultMappedModel = g.DefaultMappedModel
 				}
-				if err := tx.Model(&existing).Updates(updates).Error; err != nil {
-					return err
-				}
-				existing.GroupName = g.Name
-				existing.Platform = g.Platform
-				existing.Sub2Status = gStatus
-				existing.DefaultMappedModel = g.DefaultMappedModel
 				policyByGroupID[g.ID] = existing
 			}
 		}
 
 		// Mark groups deleted from sub2api as removed and disable auto-probing (preserve historical runs).
-		var allPolicies []model.Sub2GroupPolicy
-		if err := tx.Where("source_id = ?", src.ID).Find(&allPolicies).Error; err != nil {
-			return err
-		}
 		for _, p := range allPolicies {
 			if _, ok := seenGroups[p.Sub2GroupID]; !ok {
-				_ = tx.Model(&p).Updates(map[string]any{
-					"sub2_status": "removed",
-					"enabled":     false,
-				}).Error
+				if p.Sub2Status != "removed" || p.Enabled {
+					if err := tx.Model(&p).Updates(map[string]any{
+						"sub2_status": "removed",
+						"enabled":     false,
+					}).Error; err != nil {
+						return err
+					}
+				}
 			}
+		}
+
+		var allExisting []model.ChannelConfig
+		if err := tx.Where("source_id = ?", src.ID).Find(&allExisting).Error; err != nil {
+			return err
+		}
+		existingChannelByKey := make(map[string]model.ChannelConfig, len(allExisting))
+		for _, ch := range allExisting {
+			existingChannelByKey[fmt.Sprintf("%d:%d", ch.Sub2GroupID, ch.Sub2AccountID)] = ch
 		}
 
 		// Upsert accounts per group; keep track of seen (groupID, accountID) pairs.
 		seen := make(map[string]struct{}, len(accounts))
 		for _, a := range accounts {
-			seen[fmt.Sprintf("%d:%d", a.GroupID, a.AccountID)] = struct{}{}
+			k := fmt.Sprintf("%d:%d", a.GroupID, a.AccountID)
+			seen[k] = struct{}{}
 			policy := policyByGroupID[a.GroupID]
 			aStatus := normalizeSub2Status(a.Status)
 
-			var existing model.ChannelConfig
-			findErr := tx.Where(
-				"source_id = ? AND sub2_group_id = ? AND sub2_account_id = ?",
-				src.ID, a.GroupID, a.AccountID,
-			).First(&existing).Error
-
-			if errors.Is(findErr, gorm.ErrRecordNotFound) {
+			existing, found := existingChannelByKey[k]
+			if !found {
 				autoEnable := policy.NewChannelPolicy == "auto" &&
 					sub2.IsDirectAPIKeyType(a.AccountType) &&
 					a.Schedulable &&
@@ -178,9 +231,13 @@ func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResul
 				if err := tx.Create(&ch).Error; err != nil {
 					return err
 				}
-			} else if findErr != nil {
-				return findErr
-			} else {
+			} else if existing.Name != a.Name ||
+				existing.AccountType != a.AccountType ||
+				existing.BaseURLDisplay != a.BaseURLDisplay ||
+				existing.ProxyLabel != a.ProxyLabel ||
+				existing.ModelMappingHint != a.ModelMappingHint ||
+				existing.Sub2Status != aStatus ||
+				existing.Sub2Schedulable != a.Schedulable {
 				if err := tx.Model(&existing).Updates(map[string]any{
 					"name":               a.Name,
 					"account_type":       a.AccountType,
@@ -196,16 +253,16 @@ func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResul
 		}
 
 		// Mark channels no longer in sub2api group as unschedulable/disabled (do not delete historical probe runs).
-		var allExisting []model.ChannelConfig
-		if err := tx.Where("source_id = ?", src.ID).Find(&allExisting).Error; err != nil {
-			return err
-		}
 		for _, ch := range allExisting {
 			if _, ok := seen[fmt.Sprintf("%d:%d", ch.Sub2GroupID, ch.Sub2AccountID)]; !ok {
-				_ = tx.Model(&ch).Updates(map[string]any{
-					"sub2_status":      "removed",
-					"sub2_schedulable": false,
-				}).Error
+				if ch.Sub2Status != "removed" || ch.Sub2Schedulable {
+					if err := tx.Model(&ch).Updates(map[string]any{
+						"sub2_status":      "removed",
+						"sub2_schedulable": false,
+					}).Error; err != nil {
+						return err
+					}
+				}
 			}
 		}
 

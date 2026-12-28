@@ -257,30 +257,16 @@ func GradeCandyResponse(
 		RedFlags:     []string{},
 	}
 
-	// 1. Metadata & reasoning red lines (missing response.model is flagged, never treated as matched!)
-	metaScore := 100.0
-	if strings.TrimSpace(resp.ResponseModel) == "" {
-		metaScore -= 20
-		res.RedFlags = append(res.RedFlags, "model_missing")
-	} else if !IsModelFamilyMatch(expectedUpstreamModel, resp.ResponseModel) {
-		metaScore -= 60
-		res.RedFlags = append(res.RedFlags, "model_mismatch")
-	}
-
-	requireReasoning := reasoningEffort != "" && reasoningEffort != "none"
-	if requireReasoning {
-		if resp.ReasoningTokens == 0 {
-			metaScore -= 50
-			res.RedFlags = append(res.RedFlags, "reasoning_tokens_zero")
-		} else if minReasoningTokens > 0 && resp.ReasoningTokens < minReasoningTokens {
-			metaScore -= 25
-			res.RedFlags = append(res.RedFlags, "reasoning_tokens_low")
-		}
-	}
-	if metaScore < 0 {
-		metaScore = 0
-	}
+	// 1. Metadata & reasoning red lines (shared helper P2-03)
+	metaScore, metaFlags := EvaluateMetaScore(
+		expectedUpstreamModel,
+		resp.ResponseModel,
+		reasoningEffort,
+		resp.ReasoningTokens,
+		minReasoningTokens,
+	)
 	res.MetaScore = metaScore
+	res.RedFlags = append(res.RedFlags, metaFlags...)
 
 	// 2. Strict integer JSON answer verification (reject floats like 23.9 & unexpected extra keys)
 	parsed, err := extractStrictIntMapJSON(resp.OutputText)

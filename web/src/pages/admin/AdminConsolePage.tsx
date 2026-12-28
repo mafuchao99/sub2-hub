@@ -16,6 +16,7 @@ import { useEffect, useState } from 'react'
 import { ScorePill, StatusBadge } from '@/components/ui/status-badge'
 import { cn, formatDateTime, formatRelativeTime } from '@/lib/utils'
 import type {
+  ActiveManualProbeJob,
   GroupProbeConfig,
   MockSub2ErrorLog,
   ProbeRunRecord,
@@ -51,7 +52,7 @@ interface AdminConsolePageProps {
   visionJudge: VisionJudgeConfigDTO
   svgPrompts: SVGPromptsOverviewDTO
   errorLogs: MockSub2ErrorLog[]
-  probingTarget: { channelId: number; suite: 'candy' | 'panda' } | null
+  probingJobs: Record<number, ActiveManualProbeJob>
   isLiveBackend: boolean
   onCreateSvgPrompt: (payload: {
     title?: string
@@ -84,7 +85,8 @@ interface AdminConsolePageProps {
     name: string
     baseUrl: string
     readonlyPgDsn: string
-  }) => Promise<void>
+    createOnly?: boolean
+  }) => Promise<{ id: number; name: string } | void>
   onSyncSource?: (sourceId: number) => Promise<void>
   onSaveVisionJudge?: (payload: {
     enabled: boolean
@@ -147,7 +149,7 @@ export function AdminConsolePage({
   visionJudge,
   svgPrompts,
   errorLogs,
-  probingTarget,
+  probingJobs,
   isLiveBackend,
   onCreateSvgPrompt,
   onUpdateSvgPrompt,
@@ -178,6 +180,10 @@ export function AdminConsolePage({
   )
   const [syncing, setSyncing] = useState(false)
   const [syncToast, setSyncToast] = useState<string | null>(null)
+  // P1-29: Explicitly track which source is being edited (or 'new' for adding another source).
+  const [selectedSourceId, setSelectedSourceId] = useState<number | 'new'>(
+    sources[0]?.id ?? 'new'
+  )
   const [dsnInput, setDsnInput] = useState('')
   const [sourceNameInput, setSourceNameInput] = useState(
     sources[0]?.name ?? 'prod-sub2api'
@@ -196,11 +202,18 @@ export function AdminConsolePage({
   const [savingConfig, setSavingConfig] = useState(false)
 
   useEffect(() => {
-    if (sources[0]) {
-      setSourceNameInput(sources[0].name)
-      setSourceBaseInput(sources[0].baseUrl)
+    if (selectedSourceId === 'new') return
+    const target = sources.find((s) => s.id === selectedSourceId) ?? sources[0]
+    if (target) {
+      if (target.id !== selectedSourceId) {
+        setSelectedSourceId(target.id)
+      }
+      setSourceNameInput(target.name)
+      setSourceBaseInput(target.baseUrl)
+    } else if (sources.length === 0) {
+      setSelectedSourceId('new')
     }
-  }, [sources[0]?.id, sources[0]?.name, sources[0]?.baseUrl])
+  }, [sources, selectedSourceId])
 
   useEffect(() => {
     setJudgeEnabled(visionJudge.enabled)
@@ -252,14 +265,32 @@ export function AdminConsolePage({
 
   const handleSaveSourceForm = async () => {
     if (!onSaveSource) return
+    const isCreating = selectedSourceId === 'new'
+    const trimmedName = sourceNameInput.trim()
+    const trimmedDsn = dsnInput.trim()
+    // R1-H06: Require explicit non-empty name & DSN when creating a new source so it can never overwrite an existing source.
+    if (isCreating) {
+      if (!trimmedName) {
+        showToast('新增数据源必须填写数据源名称')
+        return
+      }
+      if (!trimmedDsn) {
+        showToast('新增数据源必须填写 sub2api-postgres 只读 DSN')
+        return
+      }
+    }
     setSavingConfig(true)
     try {
-      await onSaveSource({
-        id: sources[0]?.id,
-        name: sourceNameInput.trim() || 'prod-sub2api',
+      const saved = await onSaveSource({
+        id: isCreating ? undefined : selectedSourceId,
+        name: trimmedName || 'prod-sub2api',
         baseUrl: sourceBaseInput.trim() || 'http://sub2-bridge:8080',
-        readonlyPgDsn: dsnInput.trim(),
+        readonlyPgDsn: trimmedDsn,
+        createOnly: isCreating,
       })
+      if (isCreating && saved && typeof saved.id === 'number') {
+        setSelectedSourceId(saved.id)
+      }
       setDsnInput('')
       showToast('Sub2 只读数据源已加密保存（AES-256-GCM）')
     } catch (err) {
@@ -409,7 +440,7 @@ export function AdminConsolePage({
             groups={groups}
             sources={sources}
             probeRuns={probeRuns}
-            probingTarget={probingTarget}
+            probingJobs={probingJobs}
             isLiveBackend={isLiveBackend}
             syncing={syncing}
             onSyncFromSub2={handleSyncFromSub2}
@@ -527,7 +558,7 @@ export function AdminConsolePage({
                     <th className='px-4 py-2.5 font-medium'>判定</th>
                     <th className='px-4 py-2.5 font-medium'>总分</th>
                     <th className='px-4 py-2.5 font-medium'>思考 Tokens</th>
-                    <th className='px-4 py-2.5 font-medium'>TTFT</th>
+                    <th className='px-4 py-2.5 font-medium'>首包 / 首字</th>
                     <th className='px-4 py-2.5 text-right font-medium'>快照</th>
                   </tr>
                 </thead>
@@ -547,8 +578,15 @@ export function AdminConsolePage({
                       return (
                         <tr
                           key={run.id}
+                          tabIndex={0}
                           onClick={() => setSelectedRun(run)}
-                          className='group cursor-pointer transition-colors hover:bg-sky-50/60 dark:hover:bg-sky-500/[0.06]'
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault()
+                              setSelectedRun(run)
+                            }
+                          }}
+                          className='group cursor-pointer transition-colors hover:bg-sky-50/60 focus-visible:bg-sky-50/80 focus-visible:outline-none dark:hover:bg-sky-500/[0.06]'
                         >
                           <td className='text-muted-copy px-4 py-3 whitespace-nowrap tabular-nums'>
                             {formatDateTime(run.createdAt)}
@@ -622,11 +660,22 @@ export function AdminConsolePage({
                             </span>
                           </td>
                           <td className='px-4 py-3 whitespace-nowrap tabular-nums'>
-                            {run.ttftMs > 0
-                              ? `${run.ttftMs} ms`
-                              : run.totalMs > 0
-                                ? `-- / ${(run.totalMs / 1000).toFixed(1)}s`
-                                : '0 ms'}
+                            {run.firstTokenMs && run.firstTokenMs > 0 ? (
+                              <span title={`首包响应头 ${run.ttftMs} ms / 首个内容 Token ${run.firstTokenMs} ms`}>
+                                {run.ttftMs} /{' '}
+                                <span className='text-foreground font-medium'>
+                                  {run.firstTokenMs} ms
+                                </span>
+                              </span>
+                            ) : run.ttftMs > 0 ? (
+                              <span title='仅记录首包响应头耗时（历史记录未区分首字）'>
+                                {run.ttftMs} ms
+                              </span>
+                            ) : run.totalMs > 0 ? (
+                              `-- / ${(run.totalMs / 1000).toFixed(1)}s`
+                            ) : (
+                              '0 ms'
+                            )}
                           </td>
                           <td className='px-4 py-3 text-right whitespace-nowrap'>
                             <span className='inline-flex items-center gap-0.5 font-medium text-sky-600 transition-transform group-hover:translate-x-0.5 group-hover:text-sky-700 dark:text-sky-400 dark:group-hover:text-sky-300'>
@@ -713,8 +762,49 @@ export function AdminConsolePage({
 
             {/* 配置/更新 Sub2 只读 Postgres 连接 */}
             <div className='bg-card-surface space-y-3 rounded-2xl border p-5 text-xs shadow-2xs'>
-              <div className='text-sm font-semibold'>
-                配置 sub2api-postgres 只读连接（零写入 · 自动开启 READ ONLY 事务）
+              <div className='flex flex-wrap items-center justify-between gap-2'>
+                <div className='text-sm font-semibold'>
+                  配置 sub2api-postgres 只读连接（零写入 · 自动开启 READ ONLY 事务）
+                </div>
+                <div className='flex flex-wrap items-center gap-1.5'>
+                  {sources.map((src) => (
+                    <button
+                      key={src.id}
+                      type='button'
+                      onClick={() => {
+                        setSelectedSourceId(src.id)
+                        setSourceNameInput(src.name)
+                        setSourceBaseInput(src.baseUrl)
+                        setDsnInput('')
+                      }}
+                      className={cn(
+                        'rounded-lg border px-2.5 py-1 text-[11px] font-medium',
+                        selectedSourceId === src.id
+                          ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          : 'text-muted-copy hover:bg-muted-surface'
+                      )}
+                    >
+                      编辑：{src.name}
+                    </button>
+                  ))}
+                  <button
+                    type='button'
+                    onClick={() => {
+                      setSelectedSourceId('new')
+                      setSourceNameInput('')
+                      setSourceBaseInput('http://sub2-bridge:8080')
+                      setDsnInput('')
+                    }}
+                    className={cn(
+                      'rounded-lg border px-2.5 py-1 text-[11px] font-medium',
+                      selectedSourceId === 'new'
+                        ? 'border-sky-500/50 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                        : 'text-muted-copy hover:bg-muted-surface'
+                    )}
+                  >
+                    + 新增数据源
+                  </button>
+                </div>
               </div>
               <div className='grid gap-3 sm:grid-cols-2'>
                 <div>

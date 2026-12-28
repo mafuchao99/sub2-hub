@@ -2,6 +2,7 @@ package api
 
 import (
 	"crypto/subtle"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -11,6 +12,23 @@ import (
 	"sub2-hub/internal/config"
 	"sub2-hub/internal/crypto"
 )
+
+// SafeAccessLogger logs HTTP requests using ONLY the URL path (never RawQuery or auth headers)
+// so short-lived embed_token query params and credentials never leak into access logs (P0-02).
+func SafeAccessLogger() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		start := time.Now()
+		reqPath := c.Request.URL.Path
+		method := c.Request.Method
+		c.Next()
+		status := c.Writer.Status()
+		latency := time.Since(start).Round(time.Millisecond)
+		if reqPath == "/healthz" || reqPath == "/readyz" {
+			return
+		}
+		log.Printf("[http] %d | %8s | %s | %s %s", status, latency, c.ClientIP(), method, reqPath)
+	}
+}
 
 func SecurityHeadersMiddleware(cfg *config.Config) gin.HandlerFunc {
 	frameAncestors := strings.TrimSpace(cfg.AllowedFrameAncestors)

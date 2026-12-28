@@ -1,10 +1,12 @@
 package api
 
 import (
+	"context"
 	"io/fs"
 	"net/http"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -18,12 +20,25 @@ func NewRouter(
 	staticFS fs.FS,
 ) *gin.Engine {
 	r := gin.New()
-	r.Use(gin.Logger(), gin.Recovery())
+	r.Use(SafeAccessLogger(), gin.Recovery())
 	r.Use(SecurityHeadersMiddleware(cfg))
 	r.Use(CORSMiddleware(cfg.CORSAllowedOrigins))
 
 	r.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+	// P1-22: Readiness check verifies sub2-hub's own database with a bounded 2s timeout
+	// (never touches sub2api-postgres or external upstreams).
+	r.GET("/readyz", func(c *gin.Context) {
+		if adminHandler != nil {
+			checkCtx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+			defer cancel()
+			if err := adminHandler.PingOwnDB(checkCtx); err != nil {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not_ready", "error": "database unavailable"})
+				return
+			}
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ready"})
 	})
 
 	// Public desensitized API for new-api embed iframe

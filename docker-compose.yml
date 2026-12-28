@@ -9,8 +9,8 @@ services:
     env_file:
       - .env
     ports:
-      # 生产建议仅绑定 127.0.0.1:8090 并由宿主机 Nginx 反代 HTTPS
-      - "127.0.0.1:8090:8090"
+      # 生产建议仅绑定 127.0.0.1 并由宿主机 Nginx 反代 HTTPS（与 .env 中 PORT 联动，默认 8090）
+      - "127.0.0.1:${PORT:-8090}:${PORT:-8090}"
     volumes:
       - sub2_hub_data:/app/data
     networks:

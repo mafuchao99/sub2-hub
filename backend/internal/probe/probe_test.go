@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -548,4 +550,546 @@ func TestOpenAIClientErrorDetailsAndElapsedTiming(t *testing.T) {
 		assert.Contains(t, err.Error(), "text_chars=27")
 		assert.Contains(t, err.Error(), "last_event=response.output_text.delta")
 	})
+
+	// TEST-11 / P1-08: Premature EOF without response.completed / [DONE] / finish_reason must return error
+	// while preserving partial text & metadata so runner classifies it as infra_error instead of false degraded.
+	t.Run("premature sse eof returns error with partial capture", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.3-astra\"}}\n\n")
+			_, _ = fmt.Fprint(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"<svg viewBox=\\\"0 0 800 500\\\">\"}\n\n")
+			// Connection closes normally (EOF) without response.completed or usage!
+		}))
+		defer srv.Close()
+
+		client := NewOpenAIClient(5 * time.Second)
+		resp, err := client.Do(context.Background(), OpenAIRequest{
+			BaseURL: srv.URL,
+			APIKey:  "sk-test-1234567890",
+			APIMode: "responses",
+			Model:   "gpt-6.3-astra",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "prematurely")
+		require.NotNil(t, resp)
+		assert.Equal(t, "gpt-6.3-astra", resp.ResponseModel)
+		assert.Equal(t, `<svg viewBox="0 0 800 500">`, resp.OutputText)
+		assert.GreaterOrEqual(t, resp.FirstTokenMs, 0)
+	})
+}
+
+func TestOpenAIClientHostConcurrencyCapAndSecretScrubbing(t *testing.T) {
+	var inFlight, maxSeen int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		cur := atomic.AddInt32(&inFlight, 1)
+		for {
+			prev := atomic.LoadInt32(&maxSeen)
+			if cur <= prev || atomic.CompareAndSwapInt32(&maxSeen, prev, cur) {
+				break
+			}
+		}
+		time.Sleep(40 * time.Millisecond)
+		atomic.AddInt32(&inFlight, -1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "gpt-6.3-astra", "status": "completed", "output_text": `{"ok":1}`,
+			"usage": map[string]any{"input_tokens": 10, "output_tokens": 10, "output_tokens_details": map[string]any{"reasoning_tokens": 50}},
+		})
+	}))
+	defer srv.Close()
+
+	client := NewOpenAIClientWithOptions(OpenAIClientOptions{
+		Timeout:           5 * time.Second,
+		AllowInsecureHTTP: true,
+		HostConcurrency:   1,
+	})
+	done := make(chan error, 3)
+	for i := 0; i < 3; i++ {
+		go func() {
+			_, err := client.Do(context.Background(), OpenAIRequest{
+				BaseURL: srv.URL, APIKey: "sk-test-1234567890", APIMode: "responses", Model: "gpt-6.3-astra",
+			})
+			done <- err
+		}()
+	}
+	for i := 0; i < 3; i++ {
+		require.NoError(t, <-done)
+	}
+	assert.Equal(t, int32(1), atomic.LoadInt32(&maxSeen), "HostConcurrency=1 must serialize concurrent probes to the same host")
+
+	// TEST-19: ScrubSecrets removes exact API keys, proxy passwords, and generic token patterns.
+	scrubbed := ScrubSecrets(
+		"upstream failed for https://user:proxyPass99@proxy.local with Bearer tok_abc123 and customKeyXYZ",
+		"customKeyXYZ",
+		"http://user:proxyPass99@proxy.local:8080",
+	)
+	assert.NotContains(t, scrubbed, "proxyPass99")
+	assert.NotContains(t, scrubbed, "tok_abc123")
+	assert.NotContains(t, scrubbed, "customKeyXYZ")
+}
+
+func TestVisionJudgeConcurrencyCapAnd429Cooldown(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if atomic.AddInt32(&hits, 1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "gpt-4.1-mini",
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": `{"has_subject":true,"has_scene":true,"has_accessory":true,"has_prop_item":true,"coherent_composition":true,"visual_score":90,"reason":"ok"}`},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	judge := NewHTTPVisionJudgeWithOptions(HTTPVisionJudgeOptions{
+		AllowInsecureHTTP: true,
+		MaxConcurrency:    1,
+		StartGap:          20 * time.Millisecond,
+	})
+	settings := VisionJudgeSettings{
+		Enabled: true, BaseURL: srv.URL, APIKey: "sk-judge-12345", Model: "gpt-4.1-mini", MinScore: 70, TimeoutSec: 5,
+	}
+	_, err := judge.Evaluate(context.Background(), settings, PandaPromptSpec{Prompt: "draw"}, []byte{0x89, 0x50})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "429")
+
+	// Subsequent call waits for cooldown (1s) and succeeds cleanly.
+	started := time.Now()
+	verdict, err := judge.Evaluate(context.Background(), settings, PandaPromptSpec{Prompt: "draw"}, []byte{0x89, 0x50})
+	require.NoError(t, err)
+	assert.True(t, verdict.Passed)
+	assert.GreaterOrEqual(t, time.Since(started), 800*time.Millisecond)
+}
+
+func TestOpenAIAndJudgePostWaitPreSendRejectionAndGlobalStartGap(t *testing.T) {
+	// 1. R1-B01 + R1-H01: Post-wait PreSendCheck after HostConcurrency wait aborts with 0 HTTP calls,
+	// and global StartGap spaces real HTTP request arrivals.
+	var hitTimes []time.Time
+	var hitMu int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := atomic.AddInt32(&hitMu, 1)
+		if n == 1 {
+			close(entered)
+			<-release
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "gpt-6.3-astra", "status": "completed", "output_text": `{"ok":1}`,
+			"usage": map[string]any{"input_tokens": 10, "output_tokens": 10, "output_tokens_details": map[string]any{"reasoning_tokens": 50}},
+		})
+	}))
+	defer srv.Close()
+
+	client := NewOpenAIClientWithOptions(OpenAIClientOptions{
+		Timeout:           5 * time.Second,
+		AllowInsecureHTTP: true,
+		HostConcurrency:   1,
+	})
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := client.Do(context.Background(), OpenAIRequest{
+			BaseURL: srv.URL, APIKey: "sk-test-1234567890", APIMode: "responses", Model: "gpt-6.3-astra",
+		})
+		done1 <- err
+	}()
+	<-entered
+
+	var paused atomic.Bool
+	done2 := make(chan error, 1)
+	go func() {
+		_, err := client.Do(context.Background(), OpenAIRequest{
+			BaseURL: srv.URL, APIKey: "sk-test-1234567890", APIMode: "responses", Model: "gpt-6.3-astra",
+			PreSendCheck: func(_ context.Context) error {
+				if paused.Load() {
+					return fmt.Errorf("channel paused during host wait")
+				}
+				return nil
+			},
+		})
+		done2 <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+	paused.Store(true)
+	close(release)
+	require.NoError(t, <-done1)
+	err2 := <-done2
+	require.ErrorIs(t, err2, ErrPreOutboundRejected)
+	assert.Equal(t, int32(1), atomic.LoadInt32(&hitMu), "rejected post-wait request must incur 0 HTTP hits")
+
+	// 2. R1-H01 / R2-H03 / TEST-01 & TEST-02: Global StartGap enforces real HTTP launch spacing
+	// EVEN WHEN PreSendCheck is slow (slow auth must NEVER compress real inter-launch gaps),
+	// and rejected PreSendCheck must NOT burn a launch slot.
+	var (
+		gapTimesMu sync.Mutex
+		gapTimes   []time.Time
+	)
+	gapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		gapTimesMu.Lock()
+		gapTimes = append(gapTimes, time.Now())
+		gapTimesMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "gpt-6.3-astra", "status": "completed", "output_text": `{"ok":1}`,
+			"usage": map[string]any{"input_tokens": 10, "output_tokens": 10, "output_tokens_details": map[string]any{"reasoning_tokens": 50}},
+		})
+	}))
+	defer gapSrv.Close()
+	pacedClient := NewOpenAIClientWithOptions(OpenAIClientOptions{
+		Timeout:           5 * time.Second,
+		AllowInsecureHTTP: true,
+		StartGap:          80 * time.Millisecond,
+	})
+	gapDone := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		idx := i
+		go func() {
+			_, e := pacedClient.Do(context.Background(), OpenAIRequest{
+				BaseURL: gapSrv.URL, APIKey: "sk-test-1234567890", APIMode: "responses", Model: "gpt-6.3-astra",
+				PreSendCheck: func(_ context.Context) error {
+					if idx == 0 {
+						// Slow DB authorization check (longer than StartGap!) must NOT compress gap to next request.
+						time.Sleep(110 * time.Millisecond)
+						return nil
+					}
+					if idx == 3 {
+						return fmt.Errorf("rejected during launch gate")
+					}
+					time.Sleep(5 * time.Millisecond)
+					return nil
+				},
+			})
+			gapDone <- e
+		}()
+	}
+	rejectedCnt := 0
+	for i := 0; i < 4; i++ {
+		if err := <-gapDone; err != nil {
+			require.ErrorIs(t, err, ErrPreOutboundRejected)
+			rejectedCnt++
+		}
+	}
+	assert.Equal(t, 1, rejectedCnt)
+	require.Len(t, gapTimes, 3, "exactly 3 authorized requests must reach upstream")
+	for i := 1; i < len(gapTimes); i++ {
+		delta := gapTimes[i].Sub(gapTimes[i-1])
+		assert.GreaterOrEqual(t, delta, 65*time.Millisecond, "adjacent HTTP receive timestamps (%d->%d) must honor StartGap even with slow PreSendCheck (got %v)", i-1, i, delta)
+	}
+	_ = hitTimes
+
+	// 2b. R2-M03 / R2-B01 / R3-B01: Legitimate SVG IDs like "mask-background" must NOT false-positive,
+	// while exact, URL-encoded, and whitespace-split secrets MUST be BOTH detected AND scrubbed!
+	validSVG := `<svg viewBox="0 0 800 600"><defs><mask id="mask-background"><rect width="800" height="600" fill="#fff"/></mask></defs><g id="task-panel" mask="url(#mask-background)"><circle cx="200" cy="200" r="80"/></g></svg>`
+	assert.False(t, ContainsKnownSecret(validSVG, "custom_nonstandard_key+99"), "valid SVG with mask-background must never false-positive")
+	assert.Equal(t, validSVG, ScrubSecrets(validSVG, "custom_nonstandard_key+99"), "valid SVG must remain untouched by ScrubSecrets")
+	assert.True(t, ContainsKnownSecret(`<svg><text>custom_nonstandard_key+99</text></svg>`, "custom_nonstandard_key+99"), "exact non-standard secret must be caught")
+	assert.True(t, ContainsKnownSecret(`<svg><text>custom_nonstandard_key%2B99</text></svg>`, "custom_nonstandard_key+99"), "URL-encoded secret must be caught")
+	assert.True(t, ContainsKnownSecret("<svg><text>custom_nonstandard_\nkey+99</text></svg>", "custom_nonstandard_key+99"), "whitespace-split secret must be caught")
+	scrubbedSplit := ScrubSecrets("upstream err: custom_nonstandard_\n  key+99 failed", "custom_nonstandard_key+99")
+	assert.NotContains(t, stripWhitespace(scrubbedSplit), "custom_nonstandard_key+99", "ScrubSecrets must eliminate whitespace-split secrets")
+	assert.Contains(t, scrubbedSplit, "[REDACTED]")
+	assert.Contains(t, scrubbedSplit, "upstream err:")
+	assert.Contains(t, scrubbedSplit, "failed")
+
+	// 2d. R3-H02: Concurrent 429 landing during PreSendCheck (MaxConcurrency=2) must force a second
+	// cooldown wait AND a second PreSendCheck; disabling during the 429 cooldown must incur 0 extra HTTP hits!
+	var r3JudgeHits, r3PreSendCalls atomic.Int32
+	var r3JudgeDisabled atomic.Bool
+	r3Req1InHTTP := make(chan struct{})
+	r3AllowReq1429 := make(chan struct{})
+	r3Req1Returned := make(chan struct{})
+	r3JudgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := r3JudgeHits.Add(1)
+		if n == 1 {
+			close(r3Req1InHTTP)
+			<-r3AllowReq1429
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "gpt-4.1-mini",
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": `{"has_subject":true,"has_scene":true,"has_accessory":true,"has_prop_item":true,"coherent_composition":true,"visual_score":90,"reason":"ok"}`},
+			}},
+		})
+	}))
+	defer r3JudgeSrv.Close()
+
+	jConc2 := NewHTTPVisionJudgeWithOptions(HTTPVisionJudgeOptions{
+		AllowInsecureHTTP: true,
+		MaxConcurrency:    2,
+	})
+	r3Done1 := make(chan error, 1)
+	go func() {
+		_, e := jConc2.Evaluate(context.Background(), VisionJudgeSettings{
+			Enabled: true, BaseURL: r3JudgeSrv.URL, APIKey: "sk-judge-a", Model: "gpt-4.1-mini", MinScore: 70, TimeoutSec: 5,
+		}, PandaPromptSpec{Prompt: "draw"}, []byte{0x89, 0x50})
+		close(r3Req1Returned)
+		r3Done1 <- e
+	}()
+	<-r3Req1InHTTP
+
+	r3Done2 := make(chan error, 1)
+	go func() {
+		origSettings := VisionJudgeSettings{
+			Enabled: true, BaseURL: r3JudgeSrv.URL, APIKey: "sk-judge-a", Model: "gpt-4.1-mini", MinScore: 70, TimeoutSec: 5,
+		}
+		origSettings.PreSendCheck = func(_ context.Context) (*VisionJudgeSettings, error) {
+			callNum := r3PreSendCalls.Add(1)
+			if callNum == 1 {
+				// Trigger Req1 to return 429 + record 1s cooldown WHILE Req2 is inside PreSendCheck #1!
+				close(r3AllowReq1429)
+				<-r3Req1Returned
+				// Return fresh copy WITHOUT PreSendCheck (just like runner.go returns &origJudge) to verify
+				// reserveJudgeLaunchSlot preserves preSend across the 429 retry loop!
+				copyNoCb := origSettings
+				copyNoCb.PreSendCheck = nil
+				return &copyNoCb, nil
+			}
+			if r3JudgeDisabled.Load() {
+				return nil, fmt.Errorf("judge disabled during 429 cooldown")
+			}
+			return &origSettings, nil
+		}
+		_, e := jConc2.Evaluate(context.Background(), origSettings, PandaPromptSpec{Prompt: "draw"}, []byte{0x89, 0x50})
+		r3Done2 <- e
+	}()
+	// Wait until Req1's 429 has definitely been recorded and Req2 is waiting out the 1s cooldown, then disable judge!
+	<-r3Req1Returned
+	time.Sleep(50 * time.Millisecond)
+	r3JudgeDisabled.Store(true)
+
+	require.Error(t, <-r3Done1)
+	require.ErrorIs(t, <-r3Done2, ErrPreOutboundRejected, "judge disabled during dynamic 429 cooldown must be rejected before HTTP send")
+	assert.Equal(t, int32(2), r3PreSendCalls.Load(), "PreSendCheck must run again after dynamic 429 cooldown")
+	assert.Equal(t, int32(1), r3JudgeHits.Load(), "rejected Req2 must incur 0 HTTP hits")
+
+	// 2c. R2-B01: Judge Evaluate must scrub active APIKey BEFORE 120-rune truncation.
+	longReasonKey := "judge_boundary_secret_xyz987"
+	truncSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		reason := strings.Repeat("评", 110) + longReasonKey + "结尾"
+		content, _ := json.Marshal(map[string]any{
+			"has_subject": true, "has_scene": true, "has_accessory": true, "has_prop_item": true,
+			"coherent_composition": true, "visual_score": 90, "reason": reason,
+		})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "gpt-4.1-mini",
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": string(content)},
+			}},
+		})
+	}))
+	defer truncSrv.Close()
+	truncJudge := NewHTTPVisionJudge(true)
+	vTrunc, err := truncJudge.Evaluate(context.Background(), VisionJudgeSettings{
+		Enabled: true, BaseURL: truncSrv.URL, APIKey: longReasonKey, Model: "gpt-4.1-mini", MinScore: 70, TimeoutSec: 5,
+	}, PandaPromptSpec{Prompt: "draw"}, []byte{0x89, 0x50})
+	require.NoError(t, err)
+	assert.NotContains(t, vTrunc.Reason, "judge_boundary", "judge key spanning the 120-rune boundary must be scrubbed BEFORE truncation")
+
+	// 3. R1-B01 + P1-07: Judge concurrency=1 caps peak concurrency AND PreSendCheck rejects if disabled during queue wait.
+	var judgeInFlight, judgeMax, judgeHits int32
+	judgeEntered := make(chan struct{})
+	judgeRelease := make(chan struct{})
+	judgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := atomic.AddInt32(&judgeHits, 1)
+		cur := atomic.AddInt32(&judgeInFlight, 1)
+		for {
+			prev := atomic.LoadInt32(&judgeMax)
+			if cur <= prev || atomic.CompareAndSwapInt32(&judgeMax, prev, cur) {
+				break
+			}
+		}
+		if n == 1 {
+			close(judgeEntered)
+			<-judgeRelease
+		}
+		atomic.AddInt32(&judgeInFlight, -1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "gpt-4.1-mini",
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": `{"has_subject":true,"has_scene":true,"has_accessory":true,"has_prop_item":true,"coherent_composition":true,"visual_score":90,"reason":"ok"}`},
+			}},
+		})
+	}))
+	defer judgeSrv.Close()
+
+	jClient := NewHTTPVisionJudgeWithOptions(HTTPVisionJudgeOptions{
+		AllowInsecureHTTP: true,
+		MaxConcurrency:    1,
+	})
+	jDone1 := make(chan error, 1)
+	go func() {
+		_, e := jClient.Evaluate(context.Background(), VisionJudgeSettings{
+			Enabled: true, BaseURL: judgeSrv.URL, APIKey: "sk-judge-1", Model: "gpt-4.1-mini", MinScore: 70, TimeoutSec: 5,
+		}, PandaPromptSpec{Prompt: "draw"}, []byte{0x89, 0x50})
+		jDone1 <- e
+	}()
+	<-judgeEntered
+
+	var judgeDisabled atomic.Bool
+	jDone2 := make(chan error, 1)
+	go func() {
+		_, e := jClient.Evaluate(context.Background(), VisionJudgeSettings{
+			Enabled: true, BaseURL: judgeSrv.URL, APIKey: "sk-judge-1", Model: "gpt-4.1-mini", MinScore: 70, TimeoutSec: 5,
+			PreSendCheck: func(_ context.Context) (*VisionJudgeSettings, error) {
+				if judgeDisabled.Load() {
+					return nil, fmt.Errorf("judge disabled during wait")
+				}
+				return nil, nil
+			},
+		}, PandaPromptSpec{Prompt: "draw"}, []byte{0x89, 0x50})
+		jDone2 <- e
+	}()
+	time.Sleep(30 * time.Millisecond)
+	judgeDisabled.Store(true)
+	close(judgeRelease)
+	require.NoError(t, <-jDone1)
+	require.ErrorIs(t, <-jDone2, ErrPreOutboundRejected)
+	assert.Equal(t, int32(1), atomic.LoadInt32(&judgeHits), "judge disabled during semaphore wait must incur 0 extra HTTP hits")
+	assert.Equal(t, int32(1), atomic.LoadInt32(&judgeMax))
+
+	// 4. R1-M04: Chat Completions SSE premature EOF (delta without finish_reason or [DONE]) must return error.
+	chatEOFSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "data: {\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"model\":\"gpt-5.4\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n")
+	}))
+	defer chatEOFSrv.Close()
+	cResp, cErr := client.Do(context.Background(), OpenAIRequest{
+		BaseURL: chatEOFSrv.URL, APIKey: "sk-test-1234567890", APIMode: "chat_completions", Model: "gpt-5.4",
+	})
+	require.Error(t, cErr)
+	assert.Contains(t, cErr.Error(), "prematurely")
+	require.NotNil(t, cResp)
+	assert.Equal(t, "partial", cResp.OutputText)
+}
+
+func TestKnownSecretLengthUnicodeAndErrorTruncationBoundary(t *testing.T) {
+	// 1. R4-B01: Table-driven coverage across short (2-3 chars), medium (4-7 chars), long non-standard keys,
+	//    URL-encoded variants, and Unicode whitespace (\u00A0 NBSP, \u2003 EM SPACE, \u3000 IDEOGRAPHIC SPACE).
+	cases := []struct {
+		name   string
+		secret string
+		input  string
+	}{
+		{name: "2-char exact", secret: "k9", input: "auth failed for k9 on host"},
+		{name: "2-char unicode NBSP split", secret: "k9", input: "auth failed for k\u00A09 on host"},
+		{name: "3-char ideographic space split", secret: "x7z", input: "err x\u30007\u2003z end"},
+		{name: "5-char exact", secret: "ab+12", input: "upstream rejected ab+12"},
+		{name: "5-char URL encoded", secret: "ab+12", input: "upstream rejected ab%2B12"},
+		{name: "5-char unicode EM space split", secret: "ab+12", input: "upstream rejected ab\u2003+\u00A012 ok"},
+		{name: "long non-standard unicode split", secret: "custom_alpha_key+99", input: "err custom_alpha_\u3000key\u00A0+99 done"},
+		{name: "proxy URL short password unicode split", secret: "http://u:p9@proxy:8080", input: "proxy p\u00A09 failed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.True(t, ContainsKnownSecret(tc.input, tc.secret), "ContainsKnownSecret must detect %s", tc.name)
+			scrubbed := ScrubSecrets(tc.input, tc.secret)
+			assert.False(t, ContainsKnownSecret(scrubbed, tc.secret), "ScrubSecrets must remove all recoverable variants for %s (got %q)", tc.name, scrubbed)
+			assert.NotContains(t, stripWhitespace(scrubbed), stripWhitespace(tc.secret), "normalized scrubbed output must not contain secret for %s", tc.name)
+		})
+	}
+
+	// Legitimate SVG IDs like "mask-background" remain untouched with normal keys.
+	validSVG := `<svg viewBox="0 0 800 600"><defs><mask id="mask-background"><rect width="800" height="600" fill="#fff"/></mask></defs><g id="task-panel" mask="url(#mask-background)"/></svg>`
+	assert.False(t, ContainsKnownSecret(validSVG, "custom_alpha_key+99"))
+	assert.Equal(t, validSVG, ScrubSecrets(validSVG, "custom_alpha_key+99"))
+
+	// 2. R4-H01: Secrets spanning the 160-260 rune upstream error truncation boundary MUST be scrubbed
+	//    BEFORE truncation across JSON, SSE, plain-text, and HTML error payloads!
+	const boundaryKey = "boundary_custom_secret_xyz987654"
+	client := NewOpenAIClientWithOptions(OpenAIClientOptions{
+		Timeout:           5 * time.Second,
+		AllowInsecureHTTP: true,
+	})
+
+	t.Run("JSON error boundary", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			msg := strings.Repeat("x", 248) + boundaryKey + " tail"
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": msg}})
+		}))
+		defer srv.Close()
+		_, err := client.Do(context.Background(), OpenAIRequest{
+			BaseURL: srv.URL, APIKey: boundaryKey, APIMode: "responses", Model: "gpt-5.4",
+		})
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "boundary_custom")
+		assert.Contains(t, err.Error(), "[REDACTED]")
+	})
+
+	t.Run("SSE error event boundary", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			msg := strings.Repeat("y", 248) + boundaryKey + " sse_tail"
+			payload, _ := json.Marshal(map[string]any{
+				"type":  "error",
+				"error": map[string]any{"message": msg},
+			})
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
+		}))
+		defer srv.Close()
+		_, err := client.Do(context.Background(), OpenAIRequest{
+			BaseURL: srv.URL, APIKey: boundaryKey, APIMode: "responses", Model: "gpt-5.4",
+		})
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "boundary_custom")
+		assert.Contains(t, err.Error(), "[REDACTED]")
+	})
+
+	t.Run("Plain text error boundary", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = fmt.Fprint(w, strings.Repeat("z", 228)+boundaryKey+" plain_tail")
+		}))
+		defer srv.Close()
+		_, err := client.Do(context.Background(), OpenAIRequest{
+			BaseURL: srv.URL, APIKey: boundaryKey, APIMode: "responses", Model: "gpt-5.4",
+		})
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "boundary_custom")
+		assert.Contains(t, err.Error(), "[REDACTED]")
+	})
+
+	t.Run("HTML title error boundary", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_, _ = fmt.Fprintf(w, "<!doctype html><html><head><title>%s%s end</title></head><body>err</body></html>",
+				strings.Repeat("h", 148), boundaryKey)
+		}))
+		defer srv.Close()
+		_, err := client.Do(context.Background(), OpenAIRequest{
+			BaseURL: srv.URL, APIKey: boundaryKey, APIMode: "responses", Model: "gpt-5.4",
+		})
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "boundary_custom")
+		assert.Contains(t, err.Error(), "[REDACTED]")
+	})
+
+	// 3. R4-M01: Streaming findIgnoringSpace avoids huge per-variant compact/index allocations on large clean SVGs.
+	largeCleanSVG := `<svg viewBox="0 0 800 600">` + strings.Repeat(`<circle cx="100" cy="100" r="10" fill="#123456"/>`, 1400) + `</svg>`
+	allocs := testing.AllocsPerRun(5, func() {
+		if ContainsKnownSecret(largeCleanSVG, "custom_alpha_key+99", "http://u:pass1234@proxy:8080") {
+			t.Fatal("unexpected match")
+		}
+	})
+	assert.LessOrEqual(t, allocs, 30.0, "clean large SVG check must not allocate per-byte index slices")
 }

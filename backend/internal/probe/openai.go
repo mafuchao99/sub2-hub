@@ -25,6 +25,15 @@ const (
 )
 
 var (
+	// ErrPreOutboundRejected indicates a pre-send authorization callback rejected the request
+	// AFTER waiting on local semaphores/pacing and BEFORE issuing any outbound HTTP call (R1-B01).
+	ErrPreOutboundRejected = errors.New("outbound request rejected by pre-send authorization")
+	// ErrLocalConcurrencyWait indicates the request timed out or was canceled while waiting for
+	// local host/proxy concurrency or global pacing slots, BEFORE contacting the upstream (R1-H07).
+	ErrLocalConcurrencyWait = errors.New("local outbound concurrency or pacing wait canceled")
+)
+
+var (
 	reHTMLTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 	reHTMLTags  = regexp.MustCompile(`<[^>]+>`)
 )
@@ -39,6 +48,9 @@ type OpenAIClientOptions struct {
 	Timeout                   time.Duration
 	AllowInsecureHTTP         bool
 	AllowInternalGatewayProbe bool
+	HostConcurrency           int           // 0 = unlimited; caps concurrent requests per upstream host
+	ProxyConcurrency          int           // 0 = unlimited; caps concurrent requests per proxy endpoint
+	StartGap                  time.Duration // global minimum gap between consecutive outbound HTTP launches (R1-H01)
 }
 
 type OpenAIRequest struct {
@@ -51,6 +63,12 @@ type OpenAIRequest struct {
 	SystemPrompt    string
 	UserPrompt      string
 	MaxOutputTokens int
+	// KnownSecrets optionally supplies additional credentials (e.g. source DSN) to scrub from
+	// upstream error details BEFORE any truncation occurs (R4-H01). APIKey and ProxyURL are always included.
+	KnownSecrets []string
+	// PreSendCheck is invoked AFTER acquiring proxy/host semaphores and global StartGap pacer,
+	// immediately before client.Do so paused/disabled/expired jobs incur zero upstream spend (R1-B01).
+	PreSendCheck func(context.Context) error
 }
 
 type OpenAIResponse struct {
@@ -62,13 +80,28 @@ type OpenAIResponse struct {
 	OutputTokens    int
 	ReasoningTokens int
 	HeaderMs        int
+	FirstTokenMs    int
 	TotalMs         int
 }
 
+type transportEntry struct {
+	tr       *http.Transport
+	lastUsed time.Time
+}
+
+type scopedSemEntry struct {
+	sem   chan struct{}
+	inUse int
+}
+
 type OpenAIClient struct {
-	opts       OpenAIClientOptions
-	mu         sync.Mutex
-	transports map[string]*http.Transport
+	opts        OpenAIClientOptions
+	mu          sync.Mutex
+	transports  map[string]*transportEntry
+	hostSems    map[string]*scopedSemEntry
+	proxySems   map[string]*scopedSemEntry
+	launchGate  chan struct{}
+	nextStartAt time.Time
 }
 
 func NewOpenAIClient(timeout time.Duration) *OpenAIClient {
@@ -84,41 +117,115 @@ func NewOpenAIClientWithOptions(opts OpenAIClientOptions) *OpenAIClient {
 	}
 	return &OpenAIClient{
 		opts:       opts,
-		transports: make(map[string]*http.Transport),
+		transports: make(map[string]*transportEntry),
+		hostSems:   make(map[string]*scopedSemEntry),
+		proxySems:  make(map[string]*scopedSemEntry),
+		launchGate: make(chan struct{}, 1),
 	}
 }
 
 func (c *OpenAIClient) CloseIdleConnections() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, tr := range c.transports {
+	trs := make([]*http.Transport, 0, len(c.transports))
+	for _, entry := range c.transports {
+		trs = append(trs, entry.tr)
+	}
+	c.mu.Unlock()
+	for _, tr := range trs {
 		tr.CloseIdleConnections()
 	}
 }
 
 func (c *OpenAIClient) ValidateTargetURL(rawURL string) error {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return errors.New("invalid upstream base_url")
+	return ValidateOutboundURL(rawURL, c.opts.AllowInsecureHTTP, c.opts.AllowInternalGatewayProbe)
+}
+
+func (c *OpenAIClient) acquireScopedSem(ctx context.Context, m map[string]*scopedSemEntry, key string, limit int) (func(), error) {
+	if limit <= 0 || key == "" {
+		return func() {}, nil
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "https" && !(scheme == "http" && c.opts.AllowInsecureHTTP) {
-		return fmt.Errorf("upstream scheme %q rejected (HTTPS required)", scheme)
+	c.mu.Lock()
+	entry, ok := m[key]
+	if !ok {
+		entry = &scopedSemEntry{sem: make(chan struct{}, limit)}
+		m[key] = entry
 	}
-	host := strings.ToLower(u.Hostname())
-	if !c.opts.AllowInternalGatewayProbe {
-		if _, blocked := blockedGatewayHosts[host]; blocked {
-			return fmt.Errorf("refusing to probe internal billing gateway host %q", host)
+	entry.inUse++
+	c.mu.Unlock()
+
+	releaseRef := func() {
+		c.mu.Lock()
+		entry.inUse--
+		// Reclaim idle semaphore entries when map grows beyond 64 keys (R1-M03).
+		if entry.inUse <= 0 && len(m) > 64 {
+			delete(m, key)
+		}
+		c.mu.Unlock()
+	}
+
+	select {
+	case entry.sem <- struct{}{}:
+		return func() {
+			<-entry.sem
+			releaseRef()
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
+}
+
+// reserveGlobalLaunchSlot serializes final launch-gap wait, post-wait authorization, and launch
+// timestamp commit WITHOUT holding the gate during the HTTP round-trip (R1-H01, R2-H03).
+// Because nextStartAt is committed ONLY after preSend succeeds and immediately before client.Do,
+// slow pre-send DB checks can NEVER compress the real HTTP start interval, and rejected probes
+// never consume a pacing slot.
+func (c *OpenAIClient) reserveGlobalLaunchSlot(ctx context.Context, preSend func(context.Context) error) error {
+	gap := c.opts.StartGap
+	if gap <= 0 {
+		if preSend != nil {
+			if err := preSend(ctx); err != nil {
+				return fmt.Errorf("%w: %v", ErrPreOutboundRejected, err)
+			}
+		}
+		return nil
+	}
+
+	select {
+	case c.launchGate <- struct{}{}:
+		defer func() { <-c.launchGate }()
+	case <-ctx.Done():
+		return fmt.Errorf("%w: global start gap gate: %v", ErrLocalConcurrencyWait, ctx.Err())
+	}
+
+	if wait := time.Until(c.nextStartAt); wait > 0 {
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("%w: global start gap: %v", ErrLocalConcurrencyWait, ctx.Err())
+		case <-timer.C:
 		}
 	}
+
+	if preSend != nil {
+		if err := preSend(ctx); err != nil {
+			return fmt.Errorf("%w: %v", ErrPreOutboundRejected, err)
+		}
+	}
+
+	c.nextStartAt = time.Now().Add(gap)
 	return nil
 }
 
 func (c *OpenAIClient) getTransport(proxyURL string) (*http.Transport, error) {
 	key := strings.TrimSpace(proxyURL)
+	now := time.Now()
 
 	c.mu.Lock()
-	if tr, ok := c.transports[key]; ok {
+	if entry, ok := c.transports[key]; ok {
+		entry.lastUsed = now
+		tr := entry.tr
 		c.mu.Unlock()
 		return tr, nil
 	}
@@ -128,10 +235,15 @@ func (c *OpenAIClient) getTransport(proxyURL string) (*http.Transport, error) {
 		Timeout:   15 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
+	maxConnsPerHost := 0
+	if c.opts.HostConcurrency > 0 {
+		maxConnsPerHost = c.opts.HostConcurrency * 2
+	}
 	tr := &http.Transport{
 		DialContext:           dialer.DialContext,
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   4,
+		MaxConnsPerHost:       maxConnsPerHost,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: c.opts.Timeout,
@@ -171,21 +283,38 @@ func (c *OpenAIClient) getTransport(proxyURL string) (*http.Transport, error) {
 		}
 	}
 
+	var evicted *http.Transport
 	c.mu.Lock()
 	if existing, ok := c.transports[key]; ok {
+		existing.lastUsed = now
+		res := existing.tr
 		c.mu.Unlock()
 		tr.CloseIdleConnections()
-		return existing, nil
+		return res, nil
 	}
 	if len(c.transports) >= 64 {
-		for k, old := range c.transports {
-			old.CloseIdleConnections()
-			delete(c.transports, k)
-			break
+		var (
+			oldestKey  string
+			oldestTime time.Time
+			found      bool
+		)
+		for k, entry := range c.transports {
+			if !found || entry.lastUsed.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = entry.lastUsed
+				found = true
+			}
+		}
+		if found {
+			evicted = c.transports[oldestKey].tr
+			delete(c.transports, oldestKey)
 		}
 	}
-	c.transports[key] = tr
+	c.transports[key] = &transportEntry{tr: tr, lastUsed: now}
 	c.mu.Unlock()
+	if evicted != nil {
+		evicted.CloseIdleConnections()
+	}
 	return tr, nil
 }
 
@@ -209,6 +338,26 @@ func (c *OpenAIClient) Do(ctx context.Context, req OpenAIRequest) (*OpenAIRespon
 
 	callCtx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
 	defer cancel()
+
+	// P1-06 / R1-H01 / R1-H07: Enforce deterministic proxy -> host concurrency caps + global HTTP start gap.
+	// Any cancellation/timeout before outbound send is wrapped with ErrLocalConcurrencyWait so it is NEVER counted as upstream offline.
+	if proxyKey := normalizeProxyKey(req.ProxyURL); proxyKey != "" && c.opts.ProxyConcurrency > 0 {
+		releaseProxy, semErr := c.acquireScopedSem(callCtx, c.proxySems, proxyKey, c.opts.ProxyConcurrency)
+		if semErr != nil {
+			return nil, fmt.Errorf("%w: proxy slot: %v", ErrLocalConcurrencyWait, semErr)
+		}
+		defer releaseProxy()
+	}
+	if hostKey := normalizeHostKey(endpoint); hostKey != "" && c.opts.HostConcurrency > 0 {
+		releaseHost, semErr := c.acquireScopedSem(callCtx, c.hostSems, hostKey, c.opts.HostConcurrency)
+		if semErr != nil {
+			return nil, fmt.Errorf("%w: upstream host slot: %v", ErrLocalConcurrencyWait, semErr)
+		}
+		defer releaseHost()
+	}
+	if err := c.reserveGlobalLaunchSlot(callCtx, req.PreSendCheck); err != nil {
+		return nil, err
+	}
 
 	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -242,10 +391,15 @@ func (c *OpenAIClient) Do(ctx context.Context, req OpenAIRequest) (*OpenAIRespon
 		HeaderMs:   headerMs,
 	}
 
+	// R4-H01: Always scrub upstream error details with active credentials BEFORE truncating to 160-260 runes.
+	reqSecrets := make([]string, 0, 2+len(req.KnownSecrets))
+	reqSecrets = append(reqSecrets, req.APIKey, req.ProxyURL)
+	reqSecrets = append(reqSecrets, req.KnownSecrets...)
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 		out.TotalMs = int(time.Since(startedAt).Milliseconds())
-		if detail := extractUpstreamErrorDetail(errBody); detail != "" {
+		if detail := extractUpstreamErrorDetail(errBody, reqSecrets...); detail != "" {
 			return out, fmt.Errorf("upstream returned HTTP %d: %s", resp.StatusCode, detail)
 		}
 		return out, fmt.Errorf("upstream returned HTTP %d", resp.StatusCode)
@@ -268,7 +422,7 @@ func (c *OpenAIClient) Do(ctx context.Context, req OpenAIRequest) (*OpenAIRespon
 	}
 
 	if isSSE {
-		parseErr := parseSSEStream(br, req.APIMode, c.opts.Timeout, out)
+		parseErr := parseSSEStream(br, req.APIMode, c.opts.Timeout, startedAt, out, reqSecrets...)
 		out.TotalMs = int(time.Since(startedAt).Milliseconds())
 		if limited.exceeded {
 			return out, errors.New("upstream response exceeded 4 MiB limit")
@@ -281,6 +435,7 @@ func (c *OpenAIClient) Do(ctx context.Context, req OpenAIRequest) (*OpenAIRespon
 
 	rawBody, err := io.ReadAll(br)
 	out.TotalMs = int(time.Since(startedAt).Milliseconds())
+	out.FirstTokenMs = out.TotalMs
 	if limited.exceeded {
 		return out, errors.New("upstream response exceeded 4 MiB limit")
 	}
@@ -288,7 +443,7 @@ func (c *OpenAIClient) Do(ctx context.Context, req OpenAIRequest) (*OpenAIRespon
 		return out, fmt.Errorf("read upstream response: %w", err)
 	}
 
-	if err := parseNonStreamingPayload(rawBody, req.APIMode, out); err != nil {
+	if err := parseNonStreamingPayload(rawBody, req.APIMode, out, reqSecrets...); err != nil {
 		return out, err
 	}
 	return out, nil
@@ -388,11 +543,11 @@ func peekFirstNonSpaceByte(br *bufio.Reader) (byte, error) {
 	}
 }
 
-func parseNonStreamingPayload(rawBody []byte, apiMode string, out *OpenAIResponse) error {
+func parseNonStreamingPayload(rawBody []byte, apiMode string, out *OpenAIResponse, secrets ...string) error {
 	if apiMode == "responses" {
 		if err := parseResponsesAPI(rawBody, out); err != nil {
 			if fallbackErr := parseChatCompletionsAPI(rawBody, out); fallbackErr != nil {
-				if detail := extractJSONErrorOnly(rawBody); detail != "" {
+				if detail := extractJSONErrorOnly(rawBody, secrets...); detail != "" {
 					return fmt.Errorf("upstream error: %s", detail)
 				}
 				return err
@@ -402,7 +557,7 @@ func parseNonStreamingPayload(rawBody []byte, apiMode string, out *OpenAIRespons
 	}
 	if err := parseChatCompletionsAPI(rawBody, out); err != nil {
 		if fallbackErr := parseResponsesAPI(rawBody, out); fallbackErr != nil {
-			if detail := extractJSONErrorOnly(rawBody); detail != "" {
+			if detail := extractJSONErrorOnly(rawBody, secrets...); detail != "" {
 				return fmt.Errorf("upstream error: %s", detail)
 			}
 			return err
@@ -441,7 +596,27 @@ func (e *sseErrorPayload) format() string {
 	return strings.Join(parts, "/")
 }
 
-func parseSSEStream(br *bufio.Reader, apiMode string, timeout time.Duration, out *OpenAIResponse) error {
+func normalizeHostKey(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return strings.ToLower(u.Host)
+}
+
+func normalizeProxyKey(rawProxy string) string {
+	trimmed := strings.TrimSpace(rawProxy)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return trimmed
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+}
+
+func parseSSEStream(br *bufio.Reader, apiMode string, timeout time.Duration, startedAt time.Time, out *OpenAIResponse, secrets ...string) error {
 	var (
 		eventName string
 		dataLines []string
@@ -449,6 +624,7 @@ func parseSSEStream(br *bufio.Reader, apiMode string, timeout time.Duration, out
 		validEvents   int
 		lastEventType string
 		streamDone    bool
+		firstTokenSet bool
 
 		// Responses API streaming accumulator
 		respSeen         bool
@@ -471,6 +647,12 @@ func parseSSEStream(br *bufio.Reader, apiMode string, timeout time.Duration, out
 		chatOutTok       int
 		chatReasonTok    int
 	)
+	recordFirstToken := func() {
+		if !firstTokenSet {
+			firstTokenSet = true
+			out.FirstTokenMs = int(time.Since(startedAt).Milliseconds())
+		}
+	}
 
 	dispatchEvent := func() error {
 		if len(dataLines) == 0 {
@@ -565,12 +747,12 @@ func parseSSEStream(br *bufio.Reader, apiMode string, timeout time.Duration, out
 		}
 
 		if evType == "error" || hasNonNullRawJSON(ev.Error) {
-			detail := formatRawErrorJSON(ev.Error)
+			detail := formatRawErrorJSON(ev.Error, secrets...)
 			if detail == "" {
-				detail = strings.TrimSpace(ev.Message)
+				detail = truncateCleanError(ev.Message, 260, secrets...)
 			}
 			if detail == "" {
-				detail = extractUpstreamErrorDetail([]byte(rawData))
+				detail = extractUpstreamErrorDetail([]byte(rawData), secrets...)
 			}
 			return fmt.Errorf("upstream stream error: %s", detail)
 		}
@@ -578,10 +760,10 @@ func parseSSEStream(br *bufio.Reader, apiMode string, timeout time.Duration, out
 		if evType == "response.failed" {
 			detail := ""
 			if ev.Response != nil && hasNonNullRawJSON(ev.Response.Error) {
-				detail = formatRawErrorJSON(ev.Response.Error)
+				detail = formatRawErrorJSON(ev.Response.Error, secrets...)
 			}
 			if detail == "" {
-				detail = extractUpstreamErrorDetail([]byte(rawData))
+				detail = extractUpstreamErrorDetail([]byte(rawData), secrets...)
 			}
 			return fmt.Errorf("upstream response failed: %s", detail)
 		}
@@ -639,10 +821,12 @@ func parseSSEStream(br *bufio.Reader, apiMode string, timeout time.Duration, out
 			switch evType {
 			case "response.output_text.delta":
 				if ev.Delta != "" {
+					recordFirstToken()
 					respDeltaText.WriteString(ev.Delta)
 				}
 			case "response.output_text.done":
 				if ev.Text != "" {
+					recordFirstToken()
 					respDoneText.WriteString(ev.Text)
 				}
 			case "response.output_item.done":
@@ -652,6 +836,7 @@ func parseSSEStream(br *bufio.Reader, apiMode string, timeout time.Duration, out
 							continue
 						}
 						if part.Text != "" {
+							recordFirstToken()
 							respItemDoneText.WriteString(part.Text)
 						}
 					}
@@ -669,8 +854,10 @@ func parseSSEStream(br *bufio.Reader, apiMode string, timeout time.Duration, out
 			}
 			if len(ev.Choices) > 0 {
 				if ev.Choices[0].Delta.Content != "" {
+					recordFirstToken()
 					chatDeltaText.WriteString(ev.Choices[0].Delta.Content)
 				} else if ev.Choices[0].Message.Content != "" {
+					recordFirstToken()
 					chatDeltaText.WriteString(ev.Choices[0].Message.Content)
 				}
 				if ev.Choices[0].FinishReason != "" {
@@ -850,6 +1037,35 @@ func parseSSEStream(br *bufio.Reader, apiMode string, timeout time.Duration, out
 		return errors.New("upstream stream returned no valid events")
 	}
 
+	// P1-08 / R1-M04: Guard against premature mid-stream EOF (TCP close before terminal completion)
+	// across Responses, Chat Completions, and mixed-protocol gateways so partial responses are
+	// classified as infra_error with captured diagnostics instead of false degradation.
+	respCompleted := streamDone || respFinalText != ""
+	chatCompleted := streamDone || chatFinishReason != ""
+	if apiMode == "responses" {
+		if respSeen && !respCompleted {
+			populatePartialMeta()
+			return fmt.Errorf("upstream stream ended prematurely before completion (events=%d, text_chars=%d, last_event=%s)",
+				validEvents, accumulatedTextChars(), lastEventType)
+		}
+		if !respSeen && chatSeen && !chatCompleted {
+			populatePartialMeta()
+			return fmt.Errorf("upstream chat stream ended prematurely before finish_reason or [DONE] (events=%d, text_chars=%d)",
+				validEvents, accumulatedTextChars())
+		}
+	} else {
+		if chatSeen && !chatCompleted {
+			populatePartialMeta()
+			return fmt.Errorf("upstream chat stream ended prematurely before finish_reason or [DONE] (events=%d, text_chars=%d)",
+				validEvents, accumulatedTextChars())
+		}
+		if !chatSeen && respSeen && !respCompleted {
+			populatePartialMeta()
+			return fmt.Errorf("upstream stream ended prematurely before completion (events=%d, text_chars=%d, last_event=%s)",
+				validEvents, accumulatedTextChars(), lastEventType)
+		}
+	}
+
 	applyResponses := func() bool {
 		if !respSeen {
 			return false
@@ -903,24 +1119,24 @@ func hasNonNullRawJSON(raw json.RawMessage) bool {
 	return s != "" && s != "null"
 }
 
-func formatRawErrorJSON(raw json.RawMessage) string {
+func formatRawErrorJSON(raw json.RawMessage, secrets ...string) string {
 	if !hasNonNullRawJSON(raw) {
 		return ""
 	}
 	var obj sseErrorPayload
 	if err := json.Unmarshal(raw, &obj); err == nil {
 		if formatted := obj.format(); formatted != "" {
-			return truncateCleanError(formatted, 260)
+			return truncateCleanError(formatted, 260, secrets...)
 		}
 	}
 	var str string
 	if err := json.Unmarshal(raw, &str); err == nil && strings.TrimSpace(str) != "" {
-		return truncateCleanError(str, 260)
+		return truncateCleanError(str, 260, secrets...)
 	}
-	return truncateCleanError(string(raw), 260)
+	return truncateCleanError(string(raw), 260, secrets...)
 }
 
-func extractJSONErrorOnly(raw []byte) string {
+func extractJSONErrorOnly(raw []byte, secrets ...string) string {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed[0] != '{' {
 		return ""
@@ -943,26 +1159,26 @@ func extractJSONErrorOnly(raw []byte) string {
 		}
 		p.Code = errObj["code"]
 		if formatted := p.format(); formatted != "" {
-			return truncateCleanError(formatted, 260)
+			return truncateCleanError(formatted, 260, secrets...)
 		}
 	} else if errStr, ok := jsonErr.Error.(string); ok && strings.TrimSpace(errStr) != "" {
-		return truncateCleanError(errStr, 260)
+		return truncateCleanError(errStr, 260, secrets...)
 	}
 	if strings.TrimSpace(jsonErr.Message) != "" {
-		return truncateCleanError(jsonErr.Message, 260)
+		return truncateCleanError(jsonErr.Message, 260, secrets...)
 	}
 	if strings.TrimSpace(jsonErr.Detail) != "" {
-		return truncateCleanError(jsonErr.Detail, 260)
+		return truncateCleanError(jsonErr.Detail, 260, secrets...)
 	}
 	return ""
 }
 
-func extractUpstreamErrorDetail(raw []byte) string {
+func extractUpstreamErrorDetail(raw []byte, secrets ...string) string {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
 		return ""
 	}
-	if jsonDetail := extractJSONErrorOnly(raw); jsonDetail != "" {
+	if jsonDetail := extractJSONErrorOnly(raw, secrets...); jsonDetail != "" {
 		return jsonDetail
 	}
 
@@ -970,19 +1186,22 @@ func extractUpstreamErrorDetail(raw []byte) string {
 	lower := strings.ToLower(trimmed)
 	if strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype") {
 		if m := reHTMLTitle.FindStringSubmatch(trimmed); len(m) > 1 {
-			if title := truncateCleanError(m[1], 160); title != "" {
+			if title := truncateCleanError(m[1], 160, secrets...); title != "" {
 				return title
 			}
 		}
 		stripped := reHTMLTags.ReplaceAllString(trimmed, " ")
-		return truncateCleanError(stripped, 200)
+		return truncateCleanError(stripped, 200, secrets...)
 	}
 
-	return truncateCleanError(trimmed, 240)
+	return truncateCleanError(trimmed, 240, secrets...)
 }
 
-func truncateCleanError(s string, maxRunes int) string {
-	fields := strings.Fields(s)
+// truncateCleanError scrubs known credentials BEFORE normalizing whitespace and truncating to maxRunes
+// so secrets spanning the truncation boundary can never leave partial plaintext fragments (R4-H01).
+func truncateCleanError(s string, maxRunes int, secrets ...string) string {
+	scrubbed := ScrubSecrets(s, secrets...)
+	fields := strings.Fields(scrubbed)
 	clean := strings.Join(fields, " ")
 	runes := []rune(clean)
 	if len(runes) > maxRunes {

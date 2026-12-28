@@ -1,9 +1,14 @@
 package probe
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -167,4 +172,226 @@ func TestAuditAndSanitizePandaSVG(t *testing.T) {
 	tinyAudit := AuditAndSanitizePandaSVG(tiny, "stop")
 	assert.False(t, tinyAudit.Valid)
 	assert.Contains(t, tinyAudit.RedFlags, "panda_svg_too_simple")
+}
+
+func TestOpenAIClientResponsesSSEStreaming(t *testing.T) {
+	var capturedBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/v1/responses", r.URL.Path)
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&capturedBody))
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+
+		events := []string{
+			": keep-alive\n\n",
+			"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\"}}\n\n",
+			"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"<svg \"}\n\n",
+			"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"viewBox=\\\"0 0 800 500\\\"></svg>\"}\n\n",
+			"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"usage\":{\"input_tokens\":320,\"output_tokens\":4100,\"output_tokens_details\":{\"reasoning_tokens\":1850}}}}\n\n",
+			"data: [DONE]\n\n",
+		}
+		for _, chunk := range events {
+			_, _ = fmt.Fprint(w, chunk)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	client := NewOpenAIClient(5 * time.Second)
+	resp, err := client.Do(context.Background(), OpenAIRequest{
+		BaseURL:         srv.URL,
+		APIKey:          "sk-test-1234567890",
+		APIMode:         "responses",
+		Model:           "gpt-6.3-astra",
+		ReasoningEffort: "high",
+		SystemPrompt:    "sys",
+		UserPrompt:      "usr",
+		MaxOutputTokens: 0,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	assert.Equal(t, true, capturedBody["stream"])
+	_, hasMaxTokens := capturedBody["max_output_tokens"]
+	assert.False(t, hasMaxTokens, "max_output_tokens should be omitted when MaxOutputTokens is 0")
+
+	assert.Equal(t, http.StatusOK, resp.HTTPStatus)
+	assert.Equal(t, "gpt-6.3-astra", resp.ResponseModel)
+	assert.Equal(t, `<svg viewBox="0 0 800 500"></svg>`, resp.OutputText)
+	assert.Equal(t, "completed", resp.FinishReason)
+	assert.Equal(t, 320, resp.InputTokens)
+	assert.Equal(t, 4100, resp.OutputTokens)
+	assert.Equal(t, 1850, resp.ReasoningTokens)
+}
+
+func TestOpenAIClientChatCompletionsSSEStreaming(t *testing.T) {
+	var capturedBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/v1/chat/completions", r.URL.Path)
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&capturedBody))
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, strings.Join([]string{
+			`data: {"id":"chatcmpl-1","model":"gpt-5.4","choices":[{"index":0,"delta":{"content":"{\"a\":"},"finish_reason":null}]}`,
+			``,
+			`data: {"id":"chatcmpl-1","model":"gpt-5.4","choices":[{"index":0,"delta":{"content":"1}"},"finish_reason":"stop"}]}`,
+			``,
+			`data: {"id":"chatcmpl-1","model":"gpt-5.4","choices":[],"usage":{"prompt_tokens":88,"completion_tokens":450,"completion_tokens_details":{"reasoning_tokens":310}}}`,
+			``,
+			`data: [DONE]`,
+			``,
+		}, "\n"))
+	}))
+	defer srv.Close()
+
+	client := NewOpenAIClient(5 * time.Second)
+	resp, err := client.Do(context.Background(), OpenAIRequest{
+		BaseURL:         srv.URL,
+		APIKey:          "sk-test-1234567890",
+		APIMode:         "chat_completions",
+		Model:           "gpt-5.4",
+		ReasoningEffort: "high",
+		SystemPrompt:    "sys",
+		UserPrompt:      "usr",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, true, capturedBody["stream"])
+	assert.Equal(t, map[string]any{"include_usage": true}, capturedBody["stream_options"])
+	assert.Equal(t, "gpt-5.4", resp.ResponseModel)
+	assert.Equal(t, `{"a":1}`, resp.OutputText)
+	assert.Equal(t, "stop", resp.FinishReason)
+	assert.Equal(t, 88, resp.InputTokens)
+	assert.Equal(t, 450, resp.OutputTokens)
+	assert.Equal(t, 310, resp.ReasoningTokens)
+}
+
+func TestOpenAIClientErrorDetailsAndElapsedTiming(t *testing.T) {
+	t.Run("non-2xx json error body", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"type":"permission_error","code":"ip_blocked","message":"access denied by upstream WAF"}}`))
+		}))
+		defer srv.Close()
+
+		client := NewOpenAIClient(5 * time.Second)
+		resp, err := client.Do(context.Background(), OpenAIRequest{
+			BaseURL: srv.URL,
+			APIKey:  "sk-test-1234567890",
+			APIMode: "responses",
+			Model:   "gpt-6.3-astra",
+		})
+		require.Error(t, err)
+		require.NotNil(t, resp)
+		assert.Equal(t, http.StatusForbidden, resp.HTTPStatus)
+		assert.Contains(t, err.Error(), "HTTP 403")
+		assert.Contains(t, err.Error(), "access denied by upstream WAF")
+	})
+
+	t.Run("non-2xx html gateway timeout", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_, _ = w.Write([]byte(`<html><head><title>504 Gateway Time-out</title></head><body><h1>504 Gateway Time-out</h1></body></html>`))
+		}))
+		defer srv.Close()
+
+		client := NewOpenAIClient(5 * time.Second)
+		resp, err := client.Do(context.Background(), OpenAIRequest{
+			BaseURL: srv.URL,
+			APIKey:  "sk-test-1234567890",
+			APIMode: "responses",
+			Model:   "gpt-6.3-astra",
+		})
+		require.Error(t, err)
+		require.NotNil(t, resp)
+		assert.Equal(t, http.StatusGatewayTimeout, resp.HTTPStatus)
+		assert.Contains(t, err.Error(), "504 Gateway Time-out")
+	})
+
+	t.Run("sse response.failed event", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"upstream worker overloaded\"}}}\n\n")
+		}))
+		defer srv.Close()
+
+		client := NewOpenAIClient(5 * time.Second)
+		resp, err := client.Do(context.Background(), OpenAIRequest{
+			BaseURL: srv.URL,
+			APIKey:  "sk-test-1234567890",
+			APIMode: "responses",
+			Model:   "gpt-6.3-astra",
+		})
+		require.Error(t, err)
+		require.NotNil(t, resp)
+		assert.Contains(t, err.Error(), "upstream worker overloaded")
+	})
+
+	t.Run("sse string error payload", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, "data: {\"error\":\"upstream rate limit exceeded\"}\n\n")
+		}))
+		defer srv.Close()
+
+		client := NewOpenAIClient(5 * time.Second)
+		resp, err := client.Do(context.Background(), OpenAIRequest{
+			BaseURL: srv.URL,
+			APIKey:  "sk-test-1234567890",
+			APIMode: "responses",
+			Model:   "gpt-6.3-astra",
+		})
+		require.Error(t, err)
+		require.NotNil(t, resp)
+		assert.Contains(t, err.Error(), "upstream rate limit exceeded")
+	})
+
+	t.Run("http 200 json error despite event-stream header", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"error":{"message":"insufficient quota"}}`))
+		}))
+		defer srv.Close()
+
+		client := NewOpenAIClient(5 * time.Second)
+		resp, err := client.Do(context.Background(), OpenAIRequest{
+			BaseURL: srv.URL,
+			APIKey:  "sk-test-1234567890",
+			APIMode: "responses",
+			Model:   "gpt-6.3-astra",
+		})
+		require.Error(t, err)
+		require.NotNil(t, resp)
+		assert.Contains(t, err.Error(), "insufficient quota")
+	})
+
+	t.Run("request timeout still records elapsed totalMs", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-time.After(500 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+		}))
+		defer srv.Close()
+
+		client := NewOpenAIClient(60 * time.Millisecond)
+		resp, err := client.Do(context.Background(), OpenAIRequest{
+			BaseURL: srv.URL,
+			APIKey:  "sk-test-1234567890",
+			APIMode: "responses",
+			Model:   "gpt-6.3-astra",
+		})
+		require.Error(t, err)
+		require.NotNil(t, resp)
+		assert.GreaterOrEqual(t, resp.TotalMs, 40)
+	})
 }

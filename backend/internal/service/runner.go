@@ -244,7 +244,7 @@ func (r *ProbeRunner) runCandyProbe(
 		ReasoningEffort: policy.ReasoningEffort,
 		SystemPrompt:    "你是一个精确的逻辑推理引擎。请仔细逐步推演后，严格只输出题目要求的 JSON 对象，不要包含多余说明。",
 		UserPrompt:      problem.Prompt,
-		MaxOutputTokens: 2048,
+		MaxOutputTokens: 0,
 	})
 
 	run := &model.ProbeRun{
@@ -358,7 +358,7 @@ func (r *ProbeRunner) runPandaProbe(
 		ReasoningEffort: policy.ReasoningEffort,
 		SystemPrompt:    "你是一位精通矢量几何构图与编辑美学插画的前端工程师。严格只输出纯净、自包含的 <svg>...</svg> 代码，禁止包含 <script>、事件属性、@import 或外链资源。",
 		UserPrompt:      spec.Prompt,
-		MaxOutputTokens: 6144,
+		MaxOutputTokens: 0,
 	})
 
 	now := time.Now().UTC()
@@ -763,8 +763,9 @@ func newPublicRunUID() string {
 
 func scrubErrorText(raw string) string {
 	s := reSecretToken.ReplaceAllString(raw, "[REDACTED]")
-	if len(s) > 320 {
-		s = s[:320] + "..."
+	runes := []rune(s)
+	if len(runes) > 500 {
+		s = string(runes[:500]) + "..."
 	}
 	return s
 }

@@ -84,7 +84,7 @@ func NewScheduler(
 		workers:            workers,
 		retentionDays:      retentionDays,
 		retryDelay:         20 * time.Second,
-		maxInFlightRetries: 15, // 300s total retry budget covers worst-case 150s upstream + 12s resvg + 120s vision judge
+		maxInFlightRetries: 20, // 400s total retry budget covers worst-case 300s streaming probe + resvg + vision judge
 		nowFunc:            time.Now,
 		jobs:               make(chan probeJob, 256),
 		queued:             make(map[string]struct{}),
@@ -178,8 +178,13 @@ func (s *Scheduler) runJobSafely(ctx context.Context, workerID int, job probeJob
 				log.Printf("[scheduler worker-%d] probe channel=%d suite=%s error: %v", workerID, job.ChannelID, suite, err)
 			}
 		} else {
-			log.Printf("[scheduler worker-%d] probe done channel=%d suite=%s model=%s verdict=%s score=%.1f reasoning=%d",
-				workerID, job.ChannelID, suite, run.RequestedModel, run.Verdict, run.TotalScore, run.ReasoningTokens)
+			if run.ErrorMessage != "" || run.Verdict == "infra_error" {
+				log.Printf("[scheduler worker-%d] probe done channel=%d suite=%s model=%s effective=%s verdict=%s http=%d ttft_ms=%d total_ms=%d score=%.1f reasoning=%d err=%q",
+					workerID, job.ChannelID, suite, run.RequestedModel, run.EffectiveModel, run.Verdict, run.HTTPStatus, run.TtftMs, run.TotalMs, run.TotalScore, run.ReasoningTokens, run.ErrorMessage)
+			} else {
+				log.Printf("[scheduler worker-%d] probe done channel=%d suite=%s model=%s verdict=%s http=%d ttft_ms=%d total_ms=%d score=%.1f reasoning=%d",
+					workerID, job.ChannelID, suite, run.RequestedModel, run.Verdict, run.HTTPStatus, run.TtftMs, run.TotalMs, run.TotalScore, run.ReasoningTokens)
+			}
 		}
 
 		s.releaseQueuedSuites(job.ChannelID, []string{suite})
@@ -279,8 +284,13 @@ func (s *Scheduler) runOnePandaFallback(ctx context.Context, workerID int, fbID 
 	}
 	run, err := s.runner.RunChannelProbeWithGuard(ctx, fbID, "panda", false, guardCheck)
 	if err == nil {
-		log.Printf("[scheduler worker-%d] probe done (rotate fallback) channel=%d suite=panda model=%s verdict=%s score=%.1f reasoning=%d",
-			workerID, fbID, run.RequestedModel, run.Verdict, run.TotalScore, run.ReasoningTokens)
+		if run.ErrorMessage != "" || run.Verdict == "infra_error" {
+			log.Printf("[scheduler worker-%d] probe done (rotate fallback) channel=%d suite=panda model=%s effective=%s verdict=%s http=%d ttft_ms=%d total_ms=%d score=%.1f reasoning=%d err=%q",
+				workerID, fbID, run.RequestedModel, run.EffectiveModel, run.Verdict, run.HTTPStatus, run.TtftMs, run.TotalMs, run.TotalScore, run.ReasoningTokens, run.ErrorMessage)
+		} else {
+			log.Printf("[scheduler worker-%d] probe done (rotate fallback) channel=%d suite=panda model=%s verdict=%s http=%d ttft_ms=%d total_ms=%d score=%.1f reasoning=%d",
+				workerID, fbID, run.RequestedModel, run.Verdict, run.HTTPStatus, run.TtftMs, run.TotalMs, run.TotalScore, run.ReasoningTokens)
+		}
 		return true
 	}
 	if errors.Is(err, ErrProbeInFlight) && ctx.Err() == nil && s.isJobStillAuthorized(ctx, guard, "panda") {

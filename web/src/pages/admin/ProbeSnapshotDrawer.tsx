@@ -126,13 +126,29 @@ export function ProbeSnapshotDrawer({
               <span className='bg-muted-surface text-muted-copy rounded px-1.5 py-0.5 font-mono text-[10px]'>
                 {isPanda ? '熊猫创作' : '糖果答题'}
               </span>
+              {run.httpStatus > 0 && (
+                <span
+                  className={cn(
+                    'rounded px-1.5 py-0.5 font-mono text-[10px] font-medium',
+                    run.httpStatus >= 200 && run.httpStatus < 300
+                      ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                  )}
+                >
+                  HTTP {run.httpStatus}
+                </span>
+              )}
             </div>
             <p className='text-muted-copy font-mono text-xs'>
               Group #{run.sub2GroupId} ({run.groupName}) · Account #
               {run.sub2AccountId} · {run.baseUrl}
             </p>
             <p className='text-muted-copy font-mono text-xs'>
-              请求模型: {run.model} → 实际响应:{' '}
+              请求模型: {run.model}
+              {run.effectiveModel && run.effectiveModel !== run.model
+                ? ` (映射: ${run.effectiveModel})`
+                : ''}{' '}
+              → 实际响应:{' '}
               <span
                 className={cn(
                   run.redFlags.includes('model_mismatch') &&
@@ -155,6 +171,25 @@ export function ProbeSnapshotDrawer({
         </div>
 
         <div className='flex-1 space-y-5 overflow-y-auto px-5 py-5'>
+          {(run.errorMessage || run.verdict === 'infra_error') && (
+            <div className='rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5'>
+              <div className='flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-amber-800 dark:text-amber-300'>
+                <span className='inline-flex items-center gap-2'>
+                  <AlertTriangle className='h-4 w-4 shrink-0' />
+                  上游请求 / 执行故障详情
+                </span>
+                {run.httpStatus > 0 && (
+                  <span className='rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[11px]'>
+                    HTTP {run.httpStatus}
+                  </span>
+                )}
+              </div>
+              <pre className='mt-2 whitespace-pre-wrap break-all rounded-lg border border-amber-500/25 bg-black/5 p-2.5 font-mono text-[11px] leading-relaxed text-amber-900 dark:bg-black/25 dark:text-amber-200'>
+                {run.errorMessage || '上游请求失败（未返回详细错误信息）'}
+              </pre>
+            </div>
+          )}
+
           {run.redFlags.length > 0 && (
             <div className='rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5'>
               <div className='flex items-center gap-2 text-xs font-semibold text-rose-700 dark:text-rose-400'>
@@ -200,7 +235,8 @@ export function ProbeSnapshotDrawer({
             <div className='bg-muted-surface/60 rounded-xl border p-3'>
               <div className='text-muted-copy text-[11px]'>响应 / 总耗时</div>
               <div className='mt-1 text-sm font-semibold tabular-nums'>
-                {run.ttftMs}ms / {(run.totalMs / 1000).toFixed(2)}s
+                {run.ttftMs > 0 ? `${run.ttftMs}ms` : '--'} /{' '}
+                {(run.totalMs / 1000).toFixed(2)}s
               </div>
             </div>
             <div className='bg-muted-surface/60 rounded-xl border p-3'>

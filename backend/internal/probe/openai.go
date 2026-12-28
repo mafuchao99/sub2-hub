@@ -1,6 +1,7 @@
 package probe
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -18,7 +19,15 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-const maxResponseBodyBytes = 4 << 20 // 4 MiB safety cap
+const (
+	maxResponseBodyBytes = 4 << 20  // 4 MiB safety cap
+	maxErrorBodyBytes    = 64 << 10 // 64 KiB cap when reading non-2xx error bodies
+)
+
+var (
+	reHTMLTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	reHTMLTags  = regexp.MustCompile(`<[^>]+>`)
+)
 
 var blockedGatewayHosts = map[string]struct{}{
 	"new-api":     {},
@@ -206,6 +215,7 @@ func (c *OpenAIClient) Do(ctx context.Context, req OpenAIRequest) (*OpenAIRespon
 		return nil, fmt.Errorf("create http request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "text/event-stream, application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+req.APIKey)
 	httpReq.Header.Set("User-Agent", "sub2-hub-probe/1.0")
 
@@ -220,41 +230,66 @@ func (c *OpenAIClient) Do(ctx context.Context, req OpenAIRequest) (*OpenAIRespon
 	startedAt := time.Now()
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("upstream request failed: %w", err)
+		return &OpenAIResponse{
+			TotalMs: int(time.Since(startedAt).Milliseconds()),
+		}, fmt.Errorf("upstream request failed: %w", err)
 	}
 	headerMs := int(time.Since(startedAt).Milliseconds())
 	defer resp.Body.Close()
 
-	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read upstream response: %w", err)
-	}
-	totalMs := int(time.Since(startedAt).Milliseconds())
-
 	out := &OpenAIResponse{
 		HTTPStatus: resp.StatusCode,
 		HeaderMs:   headerMs,
-		TotalMs:    totalMs,
 	}
-	if len(rawBody) > maxResponseBodyBytes {
-		return out, errors.New("upstream response exceeded 4 MiB limit")
-	}
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		out.TotalMs = int(time.Since(startedAt).Milliseconds())
+		if detail := extractUpstreamErrorDetail(errBody); detail != "" {
+			return out, fmt.Errorf("upstream returned HTTP %d: %s", resp.StatusCode, detail)
+		}
 		return out, fmt.Errorf("upstream returned HTTP %d", resp.StatusCode)
 	}
 
-	if req.APIMode == "responses" {
-		if err := parseResponsesAPI(rawBody, out); err != nil {
-			if fallbackErr := parseChatCompletionsAPI(rawBody, out); fallbackErr != nil {
-				return out, err
-			}
+	limited := &countingLimitReader{
+		r:     resp.Body,
+		limit: maxResponseBodyBytes,
+	}
+	br := bufio.NewReaderSize(limited, 32*1024)
+
+	firstByte, peekErr := peekFirstNonSpaceByte(br)
+	isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+	if peekErr == nil {
+		if firstByte == '{' || firstByte == '[' {
+			isSSE = false
+		} else {
+			isSSE = true
 		}
-	} else {
-		if err := parseChatCompletionsAPI(rawBody, out); err != nil {
-			if fallbackErr := parseResponsesAPI(rawBody, out); fallbackErr != nil {
-				return out, err
-			}
+	}
+
+	if isSSE {
+		parseErr := parseSSEStream(br, req.APIMode, out)
+		out.TotalMs = int(time.Since(startedAt).Milliseconds())
+		if limited.exceeded {
+			return out, errors.New("upstream response exceeded 4 MiB limit")
 		}
+		if parseErr != nil {
+			return out, parseErr
+		}
+		return out, nil
+	}
+
+	rawBody, err := io.ReadAll(br)
+	out.TotalMs = int(time.Since(startedAt).Milliseconds())
+	if limited.exceeded {
+		return out, errors.New("upstream response exceeded 4 MiB limit")
+	}
+	if err != nil {
+		return out, fmt.Errorf("read upstream response: %w", err)
+	}
+
+	if err := parseNonStreamingPayload(rawBody, req.APIMode, out); err != nil {
+		return out, err
 	}
 	return out, nil
 }
@@ -275,20 +310,18 @@ func buildOpenAIEndpoint(baseURL, apiMode string) string {
 }
 
 func buildRequestPayload(req OpenAIRequest) ([]byte, error) {
-	maxTokens := req.MaxOutputTokens
-	if maxTokens <= 0 {
-		maxTokens = 2048
-	}
-
 	if req.APIMode == "responses" {
 		payload := map[string]any{
-			"model":             req.Model,
-			"max_output_tokens": maxTokens,
-			"store":             false,
+			"model":  req.Model,
+			"stream": true,
+			"store":  false,
 			"input": []map[string]any{
 				{"role": "system", "content": req.SystemPrompt},
 				{"role": "user", "content": req.UserPrompt},
 			},
+		}
+		if req.MaxOutputTokens > 0 {
+			payload["max_output_tokens"] = req.MaxOutputTokens
 		}
 		if eff := strings.TrimSpace(req.ReasoningEffort); eff != "" && eff != "none" {
 			payload["reasoning"] = map[string]any{"effort": eff}
@@ -297,17 +330,537 @@ func buildRequestPayload(req OpenAIRequest) ([]byte, error) {
 	}
 
 	payload := map[string]any{
-		"model":                 req.Model,
-		"max_completion_tokens": maxTokens,
+		"model":  req.Model,
+		"stream": true,
+		"stream_options": map[string]any{
+			"include_usage": true,
+		},
 		"messages": []map[string]any{
 			{"role": "system", "content": req.SystemPrompt},
 			{"role": "user", "content": req.UserPrompt},
 		},
 	}
+	if req.MaxOutputTokens > 0 {
+		payload["max_completion_tokens"] = req.MaxOutputTokens
+	}
 	if eff := strings.TrimSpace(req.ReasoningEffort); eff != "" && eff != "none" {
 		payload["reasoning_effort"] = eff
 	}
 	return json.Marshal(payload)
+}
+
+type countingLimitReader struct {
+	r        io.Reader
+	limit    int64
+	read     int64
+	exceeded bool
+}
+
+func (c *countingLimitReader) Read(p []byte) (int, error) {
+	if c.read > c.limit {
+		c.exceeded = true
+		return 0, io.EOF
+	}
+	remaining := (c.limit + 1) - c.read
+	if int64(len(p)) > remaining {
+		p = p[:remaining]
+	}
+	n, err := c.r.Read(p)
+	c.read += int64(n)
+	if c.read > c.limit {
+		c.exceeded = true
+		return n, io.EOF
+	}
+	return n, err
+}
+
+func peekFirstNonSpaceByte(br *bufio.Reader) (byte, error) {
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			return 0, err
+		}
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			continue
+		}
+		_ = br.UnreadByte()
+		return b, nil
+	}
+}
+
+func parseNonStreamingPayload(rawBody []byte, apiMode string, out *OpenAIResponse) error {
+	if apiMode == "responses" {
+		if err := parseResponsesAPI(rawBody, out); err != nil {
+			if fallbackErr := parseChatCompletionsAPI(rawBody, out); fallbackErr != nil {
+				if detail := extractJSONErrorOnly(rawBody); detail != "" {
+					return fmt.Errorf("upstream error: %s", detail)
+				}
+				return err
+			}
+		}
+		return nil
+	}
+	if err := parseChatCompletionsAPI(rawBody, out); err != nil {
+		if fallbackErr := parseResponsesAPI(rawBody, out); fallbackErr != nil {
+			if detail := extractJSONErrorOnly(rawBody); detail != "" {
+				return fmt.Errorf("upstream error: %s", detail)
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+type sseErrorPayload struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
+	Code    any    `json:"code"`
+}
+
+func (e *sseErrorPayload) format() string {
+	if e == nil {
+		return ""
+	}
+	parts := make([]string, 0, 3)
+	if s := strings.TrimSpace(e.Type); s != "" {
+		parts = append(parts, s)
+	}
+	if e.Code != nil {
+		codeStr := strings.TrimSpace(fmt.Sprint(e.Code))
+		if codeStr != "" && codeStr != "<nil>" && codeStr != e.Type {
+			parts = append(parts, codeStr)
+		}
+	}
+	msg := strings.TrimSpace(e.Message)
+	if len(parts) > 0 && msg != "" {
+		return fmt.Sprintf("%s: %s", strings.Join(parts, "/"), msg)
+	}
+	if msg != "" {
+		return msg
+	}
+	return strings.Join(parts, "/")
+}
+
+func parseSSEStream(br *bufio.Reader, apiMode string, out *OpenAIResponse) error {
+	var (
+		eventName string
+		dataLines []string
+
+		validEvents int
+
+		// Responses API streaming accumulator
+		respSeen         bool
+		respModel        string
+		respFinishReason string
+		respFinalText    string
+		respDeltaText    strings.Builder
+		respDoneText     strings.Builder
+		respItemDoneText strings.Builder
+		respInTok        int
+		respOutTok       int
+		respReasonTok    int
+
+		// Chat Completions streaming accumulator
+		chatSeen         bool
+		chatModel        string
+		chatFinishReason string
+		chatDeltaText    strings.Builder
+		chatInTok        int
+		chatOutTok       int
+		chatReasonTok    int
+	)
+
+	dispatchEvent := func() error {
+		if len(dataLines) == 0 {
+			eventName = ""
+			return nil
+		}
+		rawData := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		curEvent := strings.TrimSpace(eventName)
+		dataLines = dataLines[:0]
+		eventName = ""
+
+		if rawData == "" || rawData == "[DONE]" {
+			return nil
+		}
+
+		var ev struct {
+			Type     string          `json:"type"`
+			Model    string          `json:"model"`
+			Delta    string          `json:"delta"`
+			Text     string          `json:"text"`
+			Message  string          `json:"message"`
+			Code     any             `json:"code"`
+			Error    json.RawMessage `json:"error"`
+			Response *struct {
+				Model             string          `json:"model"`
+				Status            string          `json:"status"`
+				OutputText        string          `json:"output_text"`
+				Error             json.RawMessage `json:"error"`
+				IncompleteDetails *struct {
+					Reason string `json:"reason"`
+				} `json:"incomplete_details"`
+				Output []struct {
+					Type    string `json:"type"`
+					Content []struct {
+						Type string `json:"type"`
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"output"`
+				Usage *struct {
+					InputTokens         int `json:"input_tokens"`
+					OutputTokens        int `json:"output_tokens"`
+					OutputTokensDetails struct {
+						ReasoningTokens int `json:"reasoning_tokens"`
+					} `json:"output_tokens_details"`
+				} `json:"usage"`
+			} `json:"response"`
+			Item *struct {
+				Type    string `json:"type"`
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"item"`
+			Choices []struct {
+				FinishReason string `json:"finish_reason"`
+				Delta        struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+			Usage *struct {
+				PromptTokens            int `json:"prompt_tokens"`
+				CompletionTokens        int `json:"completion_tokens"`
+				InputTokens             int `json:"input_tokens"`
+				OutputTokens            int `json:"output_tokens"`
+				CompletionTokensDetails struct {
+					ReasoningTokens int `json:"reasoning_tokens"`
+				} `json:"completion_tokens_details"`
+				OutputTokensDetails struct {
+					ReasoningTokens int `json:"reasoning_tokens"`
+				} `json:"output_tokens_details"`
+			} `json:"usage"`
+		}
+
+		if err := json.Unmarshal([]byte(rawData), &ev); err != nil {
+			return nil
+		}
+		validEvents++
+
+		evType := strings.TrimSpace(ev.Type)
+		if evType == "" {
+			evType = curEvent
+		}
+
+		if evType == "error" || hasNonNullRawJSON(ev.Error) {
+			detail := formatRawErrorJSON(ev.Error)
+			if detail == "" {
+				detail = strings.TrimSpace(ev.Message)
+			}
+			if detail == "" {
+				detail = extractUpstreamErrorDetail([]byte(rawData))
+			}
+			return fmt.Errorf("upstream stream error: %s", detail)
+		}
+
+		if evType == "response.failed" {
+			detail := ""
+			if ev.Response != nil && hasNonNullRawJSON(ev.Response.Error) {
+				detail = formatRawErrorJSON(ev.Response.Error)
+			}
+			if detail == "" {
+				detail = extractUpstreamErrorDetail([]byte(rawData))
+			}
+			return fmt.Errorf("upstream response failed: %s", detail)
+		}
+
+		// Responses API SSE events
+		if strings.HasPrefix(evType, "response.") || ev.Response != nil {
+			respSeen = true
+			if ev.Response != nil {
+				if m := strings.TrimSpace(ev.Response.Model); m != "" {
+					respModel = m
+				}
+				if ev.Response.Usage != nil {
+					if ev.Response.Usage.InputTokens > 0 {
+						respInTok = ev.Response.Usage.InputTokens
+					}
+					if ev.Response.Usage.OutputTokens > 0 {
+						respOutTok = ev.Response.Usage.OutputTokens
+					}
+					if ev.Response.Usage.OutputTokensDetails.ReasoningTokens > 0 {
+						respReasonTok = ev.Response.Usage.OutputTokensDetails.ReasoningTokens
+					}
+				}
+				if ev.Response.IncompleteDetails != nil && ev.Response.IncompleteDetails.Reason != "" {
+					respFinishReason = ev.Response.IncompleteDetails.Reason
+				} else if ev.Response.Status != "" {
+					respFinishReason = ev.Response.Status
+				}
+				if evType == "response.completed" || evType == "response.incomplete" {
+					text := strings.TrimSpace(ev.Response.OutputText)
+					if text == "" {
+						var sb strings.Builder
+						for _, item := range ev.Response.Output {
+							if item.Type != "" && item.Type != "message" {
+								continue
+							}
+							for _, part := range item.Content {
+								if part.Type != "" && part.Type != "output_text" && part.Type != "text" {
+									continue
+								}
+								if part.Text != "" {
+									sb.WriteString(part.Text)
+								}
+							}
+						}
+						text = strings.TrimSpace(sb.String())
+					}
+					if text != "" {
+						respFinalText = text
+					}
+				}
+			}
+			switch evType {
+			case "response.output_text.delta":
+				if ev.Delta != "" {
+					respDeltaText.WriteString(ev.Delta)
+				}
+			case "response.output_text.done":
+				if ev.Text != "" {
+					respDoneText.WriteString(ev.Text)
+				}
+			case "response.output_item.done":
+				if ev.Item != nil && (ev.Item.Type == "" || ev.Item.Type == "message") {
+					for _, part := range ev.Item.Content {
+						if part.Type != "" && part.Type != "output_text" && part.Type != "text" {
+							continue
+						}
+						if part.Text != "" {
+							respItemDoneText.WriteString(part.Text)
+						}
+					}
+				}
+			}
+		}
+
+		// Chat Completions SSE chunks (including final usage-only chunk where choices is empty)
+		if len(ev.Choices) > 0 || (ev.Usage != nil && !strings.HasPrefix(evType, "response.") && ev.Response == nil) || (ev.Model != "" && !strings.HasPrefix(evType, "response.") && ev.Response == nil) {
+			if len(ev.Choices) > 0 || ev.Usage != nil {
+				chatSeen = true
+			}
+			if m := strings.TrimSpace(ev.Model); m != "" {
+				chatModel = m
+			}
+			if len(ev.Choices) > 0 {
+				if ev.Choices[0].Delta.Content != "" {
+					chatDeltaText.WriteString(ev.Choices[0].Delta.Content)
+				} else if ev.Choices[0].Message.Content != "" {
+					chatDeltaText.WriteString(ev.Choices[0].Message.Content)
+				}
+				if ev.Choices[0].FinishReason != "" {
+					chatFinishReason = ev.Choices[0].FinishReason
+				}
+			}
+			if ev.Usage != nil {
+				if ev.Usage.PromptTokens > 0 {
+					chatInTok = ev.Usage.PromptTokens
+				} else if ev.Usage.InputTokens > 0 {
+					chatInTok = ev.Usage.InputTokens
+				}
+				if ev.Usage.CompletionTokens > 0 {
+					chatOutTok = ev.Usage.CompletionTokens
+				} else if ev.Usage.OutputTokens > 0 {
+					chatOutTok = ev.Usage.OutputTokens
+				}
+				if ev.Usage.CompletionTokensDetails.ReasoningTokens > 0 {
+					chatReasonTok = ev.Usage.CompletionTokensDetails.ReasoningTokens
+				} else if ev.Usage.OutputTokensDetails.ReasoningTokens > 0 {
+					chatReasonTok = ev.Usage.OutputTokensDetails.ReasoningTokens
+				}
+			}
+		}
+
+		return nil
+	}
+
+	for {
+		line, err := br.ReadString('\n')
+		if len(line) > 0 {
+			trimmed := strings.TrimRight(line, "\r\n")
+			if trimmed == "" {
+				if dispErr := dispatchEvent(); dispErr != nil {
+					return dispErr
+				}
+			} else if strings.HasPrefix(trimmed, ":") {
+				// SSE keepalive comment; ignore
+			} else if strings.HasPrefix(trimmed, "event:") {
+				eventName = strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
+			} else if strings.HasPrefix(trimmed, "data:") {
+				val := strings.TrimPrefix(trimmed, "data:")
+				if strings.HasPrefix(val, " ") {
+					val = val[1:]
+				}
+				dataLines = append(dataLines, val)
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				if dispErr := dispatchEvent(); dispErr != nil {
+					return dispErr
+				}
+				break
+			}
+			return fmt.Errorf("read upstream stream: %w", err)
+		}
+	}
+
+	if validEvents == 0 {
+		return errors.New("upstream stream returned no valid events")
+	}
+
+	applyResponses := func() bool {
+		if !respSeen {
+			return false
+		}
+		text := respFinalText
+		if text == "" {
+			text = strings.TrimSpace(respDeltaText.String())
+		}
+		if text == "" {
+			text = strings.TrimSpace(respDoneText.String())
+		}
+		if text == "" {
+			text = strings.TrimSpace(respItemDoneText.String())
+		}
+		out.ResponseModel = respModel
+		out.OutputText = text
+		out.FinishReason = respFinishReason
+		out.InputTokens = respInTok
+		out.OutputTokens = respOutTok
+		out.ReasoningTokens = respReasonTok
+		return true
+	}
+
+	applyChat := func() bool {
+		if !chatSeen {
+			return false
+		}
+		out.ResponseModel = chatModel
+		out.OutputText = strings.TrimSpace(chatDeltaText.String())
+		out.FinishReason = chatFinishReason
+		out.InputTokens = chatInTok
+		out.OutputTokens = chatOutTok
+		out.ReasoningTokens = chatReasonTok
+		return true
+	}
+
+	if apiMode == "responses" {
+		if !applyResponses() && !applyChat() {
+			return errors.New("upstream stream did not contain recognizable responses or chat events")
+		}
+	} else {
+		if !applyChat() && !applyResponses() {
+			return errors.New("upstream stream did not contain recognizable chat or responses events")
+		}
+	}
+	return nil
+}
+
+func hasNonNullRawJSON(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s != "" && s != "null"
+}
+
+func formatRawErrorJSON(raw json.RawMessage) string {
+	if !hasNonNullRawJSON(raw) {
+		return ""
+	}
+	var obj sseErrorPayload
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		if formatted := obj.format(); formatted != "" {
+			return truncateCleanError(formatted, 260)
+		}
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err == nil && strings.TrimSpace(str) != "" {
+		return truncateCleanError(str, 260)
+	}
+	return truncateCleanError(string(raw), 260)
+}
+
+func extractJSONErrorOnly(raw []byte) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed[0] != '{' {
+		return ""
+	}
+	var jsonErr struct {
+		Error   any    `json:"error"`
+		Message string `json:"message"`
+		Detail  string `json:"detail"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &jsonErr); err != nil {
+		return ""
+	}
+	if errObj, ok := jsonErr.Error.(map[string]any); ok {
+		p := &sseErrorPayload{}
+		if v, ok := errObj["message"].(string); ok {
+			p.Message = v
+		}
+		if v, ok := errObj["type"].(string); ok {
+			p.Type = v
+		}
+		p.Code = errObj["code"]
+		if formatted := p.format(); formatted != "" {
+			return truncateCleanError(formatted, 260)
+		}
+	} else if errStr, ok := jsonErr.Error.(string); ok && strings.TrimSpace(errStr) != "" {
+		return truncateCleanError(errStr, 260)
+	}
+	if strings.TrimSpace(jsonErr.Message) != "" {
+		return truncateCleanError(jsonErr.Message, 260)
+	}
+	if strings.TrimSpace(jsonErr.Detail) != "" {
+		return truncateCleanError(jsonErr.Detail, 260)
+	}
+	return ""
+}
+
+func extractUpstreamErrorDetail(raw []byte) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return ""
+	}
+	if jsonDetail := extractJSONErrorOnly(raw); jsonDetail != "" {
+		return jsonDetail
+	}
+
+	// HTML error page (e.g., Nginx 504 / Cloudflare 403)
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype") {
+		if m := reHTMLTitle.FindStringSubmatch(trimmed); len(m) > 1 {
+			if title := truncateCleanError(m[1], 160); title != "" {
+				return title
+			}
+		}
+		stripped := reHTMLTags.ReplaceAllString(trimmed, " ")
+		return truncateCleanError(stripped, 200)
+	}
+
+	return truncateCleanError(trimmed, 240)
+}
+
+func truncateCleanError(s string, maxRunes int) string {
+	fields := strings.Fields(s)
+	clean := strings.Join(fields, " ")
+	runes := []rune(clean)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes]) + "..."
+	}
+	return clean
 }
 
 func parseResponsesAPI(raw []byte, out *OpenAIResponse) error {
@@ -345,7 +898,13 @@ func parseResponsesAPI(raw []byte, out *OpenAIResponse) error {
 	if text == "" {
 		var sb strings.Builder
 		for _, item := range body.Output {
+			if item.Type != "" && item.Type != "message" {
+				continue
+			}
 			for _, part := range item.Content {
+				if part.Type != "" && part.Type != "output_text" && part.Type != "text" {
+					continue
+				}
 				if part.Text != "" {
 					sb.WriteString(part.Text)
 				}

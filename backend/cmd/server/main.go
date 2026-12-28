@@ -61,12 +61,16 @@ func main() {
 	adminHandler := api.NewAdminHandler(cfg, gdb, cipher, sub2Reader, syncSvc, runner, aggregator)
 	router := api.NewRouter(cfg, publicHandler, adminHandler, webdist.FS())
 
+	writeTimeout := cfg.ProbeTimeout + 60*time.Second
+	if writeTimeout < 240*time.Second {
+		writeTimeout = 240 * time.Second
+	}
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr(),
 		Handler:           router,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      180 * time.Second, // covers worst-case 120s upstream + 12s resvg + 30s vision judge
+		WriteTimeout:      writeTimeout, // covers worst-case streaming probe + resvg + vision judge
 		IdleTimeout:       60 * time.Second,
 		BaseContext: func(_ net.Listener) context.Context {
 			return rootCtx

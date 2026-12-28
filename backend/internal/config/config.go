@@ -92,12 +92,12 @@ func Load() (*Config, error) {
 		workerConcurrency = 16
 	}
 
-	timeoutSec := envInt("PROBE_TIMEOUT_SECONDS", 120)
+	timeoutSec := envInt("PROBE_TIMEOUT_SECONDS", 180)
 	if timeoutSec < 15 {
 		timeoutSec = 15
 	}
-	if timeoutSec > 150 {
-		timeoutSec = 150
+	if timeoutSec > 300 {
+		timeoutSec = 300
 	}
 
 	retentionDays := envInt("RETENTION_DAYS", 30)

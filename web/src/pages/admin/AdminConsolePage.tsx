@@ -1346,7 +1346,24 @@ export function AdminConsolePage({
                             </div>
                           </td>
                           <td className='px-4 py-3'>
-                            <StatusBadge status={run.verdict} />
+                            <div className='flex flex-wrap items-center gap-1.5'>
+                              <StatusBadge status={run.verdict} />
+                              {run.httpStatus > 0 &&
+                                (run.httpStatus < 200 ||
+                                  run.httpStatus >= 300) && (
+                                  <span className='rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-rose-700 dark:text-rose-300'>
+                                    HTTP {run.httpStatus}
+                                  </span>
+                                )}
+                            </div>
+                            {run.errorMessage && (
+                              <div
+                                title={run.errorMessage}
+                                className='text-muted-copy mt-1 max-w-[240px] truncate font-mono text-[10px]'
+                              >
+                                {run.errorMessage}
+                              </div>
+                            )}
                           </td>
                           <td className='px-4 py-3 text-sm'>
                             <ScorePill score={run.totalScore} />
@@ -1364,8 +1381,12 @@ export function AdminConsolePage({
                               {run.reasoningTokens}
                             </span>
                           </td>
-                          <td className='px-4 py-3 tabular-nums'>
-                            {run.ttftMs} ms
+                          <td className='px-4 py-3 tabular-nums whitespace-nowrap'>
+                            {run.ttftMs > 0
+                              ? `${run.ttftMs} ms`
+                              : run.totalMs > 0
+                                ? `-- / ${(run.totalMs / 1000).toFixed(1)}s`
+                                : '0 ms'}
                           </td>
                           <td className='px-4 py-3 text-right whitespace-nowrap'>
                             <span className='font-medium text-sky-600 dark:text-sky-400'>

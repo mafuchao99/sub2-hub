@@ -55,6 +55,7 @@ function mapBackendProbeRun(raw: Record<string, unknown>): ProbeRunRecord {
     hasArtwork:
       typeof raw.hasArtwork === 'boolean' ? raw.hasArtwork : undefined,
     model: String(raw.model ?? ''),
+    effectiveModel: raw.effectiveModel ? String(raw.effectiveModel) : undefined,
     responseModel: String(raw.responseModel ?? ''),
     apiMode: (raw.apiMode === 'chat_completions'
       ? 'chat_completions'
@@ -83,6 +84,7 @@ function mapBackendProbeRun(raw: Record<string, unknown>): ProbeRunRecord {
     totalMs: Number(raw.totalMs ?? 0),
     httpStatus: Number(raw.httpStatus ?? 0),
     redFlags: Array.isArray(raw.redFlags) ? (raw.redFlags as string[]) : [],
+    errorMessage: raw.errorMessage ? String(raw.errorMessage) : undefined,
     createdAt: String(raw.createdAt ?? new Date().toISOString()),
     candySnapshot: candy
       ? {

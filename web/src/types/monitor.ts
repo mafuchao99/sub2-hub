@@ -282,6 +282,7 @@ export interface ProbeRunRecord {
   suite?: 'candy' | 'panda'
   hasArtwork?: boolean
   model: string
+  effectiveModel?: string
   responseModel: string
   apiMode: ApiMode
   reasoningEffort: ReasoningEffort
@@ -295,6 +296,7 @@ export interface ProbeRunRecord {
   totalMs: number
   httpStatus: number
   redFlags: string[]
+  errorMessage?: string
   createdAt: string
   candySnapshot: CandyProblemSnapshot
   toolSnapshot: ToolCallSnapshot

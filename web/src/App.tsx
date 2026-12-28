@@ -635,6 +635,7 @@ export function App() {
         windowStart: config.windowStart,
         windowEnd: config.windowEnd,
         fixedTimes: config.fixedTimes,
+        candyPacingMode: config.candyPacingMode ?? 'stagger',
         enablePandaProbe: config.enablePandaProbe,
         pandaIntervalMinutes: config.pandaIntervalMinutes,
         pandaSampleMode: config.pandaSampleMode ?? 'rotate',

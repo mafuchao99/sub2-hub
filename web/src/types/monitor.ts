@@ -12,6 +12,7 @@ export type UpstreamStatus =
 export type LineStatus = 'healthy' | 'degraded' | 'unhealthy'
 export type ScheduleMode = 'interval' | 'window' | 'fixed_times'
 export type PandaSampleMode = 'rotate' | 'all'
+export type CandyPacingMode = 'stagger' | 'all'
 export type AccountType = 'apikey' | 'api_key' | 'upstream' | 'oauth'
 export type NewChannelPolicy = 'auto' | 'manual'
 export type PandaThemeKey = 'coastal' | 'sunset' | 'studio'
@@ -104,6 +105,7 @@ export interface GroupProbeConfig {
   windowStart: string
   windowEnd: string
   fixedTimes: string[]
+  candyPacingMode?: CandyPacingMode
   enablePandaProbe: boolean
   pandaIntervalMinutes: number
   pandaSampleMode?: PandaSampleMode

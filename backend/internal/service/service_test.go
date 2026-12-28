@@ -427,8 +427,9 @@ func TestSchedulerCandyAndPandaSequentialAndRotation(t *testing.T) {
 	_, err = syncSvc.SyncSource(context.Background(), src.ID)
 	require.NoError(t, err)
 
-	// Enable both channels; policy defaults to enable_panda_probe=true, panda_sample_mode="rotate"
+	// Enable both channels; explicitly test all-at-once candy pacing with panda_sample_mode="rotate"
 	require.NoError(t, gdb.Model(&model.ChannelConfig{}).Where("sub2_group_id = ?", 10).Update("probe_enabled", true).Error)
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 10).Update("candy_pacing_mode", "all").Error)
 
 	runner := NewProbeRunner(gdb, cipher, fakeReader, probe.NewOpenAIClient(15*time.Second), fakeSVGRenderer{}, &fakeVisionJudge{}, 4)
 	loc := time.FixedZone("CST", 8*3600)
@@ -576,7 +577,7 @@ func TestSchedulerInFlightRetrySucceedsAfterLockRelease(t *testing.T) {
 	})
 	sched.Start(ctx)
 
-	_, pOK := sched.tryEnqueueSuites(ch.ID, []string{"panda"}, nil, nil)
+	_, pOK := sched.tryEnqueueSuites(ch.ID, []string{"panda"}, nil, nil, nil)
 	require.True(t, pOK)
 
 	// Wait deterministically until ErrProbeInFlight actually scheduled retry attempt #1!
@@ -1035,7 +1036,7 @@ func TestSchedulerRetryWaitsForFullQueueAndDeferredInvalidation(t *testing.T) {
 	sched.qMu.Lock()
 	sched.queued["1:panda"] = struct{}{}
 	sched.qMu.Unlock()
-	sched.scheduleRetry(ctx, 1, []string{"panda"}, 1, nil, nil)
+	sched.scheduleRetry(ctx, 1, []string{"panda"}, 1, nil, nil, nil)
 	time.Sleep(35 * time.Millisecond)
 	// Drain blocking slot -> retry job must immediately enter queue!
 	<-sched.jobs
@@ -1187,6 +1188,7 @@ func TestSchedulerQueuedJobAbortsOnConfigChangeWindowExitAndFixedExpiry(t *testi
 		"schedule_mode":     "window",
 		"window_start":      "09:00",
 		"window_end":        "23:00",
+		"candy_pacing_mode": "all",
 		"panda_sample_mode": "all",
 	}).Error)
 
@@ -1469,4 +1471,130 @@ func TestSelectSVGPromptSelectionModes(t *testing.T) {
 	require.NoError(t, gdb.Model(&model.SVGPrompt{}).Where("1 = 1").Update("enabled", false).Error)
 	_, selErr := runner.selectSVGPrompt(context.Background())
 	require.ErrorIs(t, selErr, ErrProbeSkipped)
+}
+
+func TestSchedulerCandyStaggeredPacingAndFallback(t *testing.T) {
+	gdb, err := db.Open(&config.Config{
+		DatabaseDriver: "sqlite",
+		DatabaseDSN:    ":memory:",
+	})
+	require.NoError(t, err)
+	cipher := crypto.NewCipher("unit-test-key-32-bytes-minimum!!")
+	encDSN, err := cipher.Encrypt("postgres://sub2_ro:secret@sub2api-postgres:5432/sub2api")
+	require.NoError(t, err)
+
+	src := model.Sub2Source{Name: "s-stagger", BaseURL: "http://sub2", ReadonlyPGDSNEnc: encDSN, Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":  "gpt-6.3-astra",
+			"status": "completed",
+			"output": []map[string]any{{"type": "message", "content": []map[string]any{{"type": "output_text", "text": `{"chen":10,"zhou":10,"lu":10,"total":30}`}}}},
+			"usage":  map[string]any{"input_tokens": 100, "output_tokens": 80, "output_tokens_details": map[string]any{"reasoning_tokens": 120}},
+		})
+	}))
+	defer srv.Close()
+
+	cooldown := time.Now().UTC().Add(30 * time.Minute)
+	fakeReader := &fakeSub2Reader{
+		groups: []sub2.GroupMeta{{ID: 91, Name: "stagger-grp", Platform: "openai", Status: "active"}},
+		accounts: []sub2.AccountMeta{
+			{AccountID: 901, GroupID: 91, Name: "ch-1", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true},
+			{AccountID: 902, GroupID: 91, Name: "ch-2", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true},
+			{AccountID: 903, GroupID: 91, Name: "ch-3", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true},
+			{AccountID: 904, GroupID: 91, Name: "ch-4", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true},
+		},
+		creds: map[int64]*sub2.LiveCredential{
+			901: {AccountID: 901, Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURL: srv.URL, APIKey: "sk-1"},
+			902: {AccountID: 902, Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURL: srv.URL, APIKey: "sk-2", RateLimitResetAt: &cooldown}, // live-skipped -> fallback to ch-3
+			903: {AccountID: 903, Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURL: srv.URL, APIKey: "sk-3"},
+			904: {AccountID: 904, Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURL: srv.URL, APIKey: "sk-4"},
+		},
+	}
+
+	syncSvc := NewSyncService(gdb, cipher, fakeReader)
+	_, err = syncSvc.SyncSource(context.Background(), src.ID)
+	require.NoError(t, err)
+	require.NoError(t, gdb.Model(&model.ChannelConfig{}).Where("sub2_group_id = ?", 91).Update("probe_enabled", true).Error)
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 91).Updates(map[string]any{
+		"schedule_mode":      "window",
+		"window_start":       "09:00",
+		"window_end":         "23:00",
+		"interval_minutes":   60,
+		"candy_pacing_mode":  "stagger",
+		"enable_panda_probe": false,
+	}).Error)
+
+	loc := time.FixedZone("CST", 8*3600)
+	runner := NewProbeRunner(gdb, cipher, fakeReader, probe.NewOpenAIClient(5*time.Second), nil, nil, 2)
+	sched := NewScheduler(gdb, runner, syncSvc, loc, 1, 30)
+
+	// 4 channels over 60m -> pace = 15m!
+	// Tick 1 at 10:00 -> fires ONLY 1 channel (ch-1)
+	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, loc).UTC()
+	sched.nowFunc = func() time.Time { return t0 }
+	sched.evaluateDueProbes(context.Background(), t0)
+	require.Equal(t, 1, len(sched.jobs), "stagger mode must enqueue only 1 channel per paced tick")
+	j1 := <-sched.jobs
+	assert.Len(t, j1.CandyFallbacks, 3)
+	sched.runJobSafely(context.Background(), 1, j1)
+
+	// Tick at 10:10 (+10m < 15m pace) -> must NOT fire yet!
+	t10 := t0.Add(10 * time.Minute)
+	sched.nowFunc = func() time.Time { return t10 }
+	sched.evaluateDueProbes(context.Background(), t10)
+	assert.Equal(t, 0, len(sched.jobs), "must wait for 15m stagger pace before next channel")
+
+	// Tick at 10:15 (+15m) -> picks ch-2, which is in 429 cooldown -> falls back to ch-3 automatically!
+	t15 := t0.Add(15 * time.Minute)
+	sched.nowFunc = func() time.Time { return t15 }
+	sched.evaluateDueProbes(context.Background(), t15)
+	require.Equal(t, 1, len(sched.jobs))
+	j2 := <-sched.jobs
+	sched.runJobSafely(context.Background(), 1, j2)
+
+	var runs []model.ProbeRun
+	require.NoError(t, gdb.Order("id ASC").Find(&runs).Error)
+	require.Len(t, runs, 2)
+	assert.Equal(t, int64(901), runs[0].Sub2AccountID)
+	assert.Equal(t, int64(903), runs[1].Sub2AccountID, "live-skipped ch-2 must fall back to ch-3")
+}
+
+func TestAggregatorRollupSimultaneousBurstAndPreserveStaggeredDots(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	line := model.VirtualLine{HealthyWeightThreshold: 0.70, HealthyScoreThreshold: 85}
+	base := time.Date(2026, 12, 28, 19, 0, 0, 0, loc).UTC()
+
+	// 8 simultaneous runs at 19:00:00..19:00:14 (7 pass, 1 degraded), followed by 2 staggered runs at 19:08 and 19:16
+	runs := []model.ProbeRun{
+		{RunUID: "r1", Suite: "candy", Verdict: "pass", TotalScore: 95, ReasoningTokens: 80, CreatedAt: base},
+		{RunUID: "r2", Suite: "candy", Verdict: "pass", TotalScore: 95, ReasoningTokens: 80, CreatedAt: base.Add(2 * time.Second)},
+		{RunUID: "r3", Suite: "candy", Verdict: "pass", TotalScore: 95, ReasoningTokens: 80, CreatedAt: base.Add(4 * time.Second)},
+		{RunUID: "r4", Suite: "candy", Verdict: "pass", TotalScore: 95, ReasoningTokens: 80, CreatedAt: base.Add(6 * time.Second)},
+		{RunUID: "r5", Suite: "candy", Verdict: "pass", TotalScore: 95, ReasoningTokens: 80, CreatedAt: base.Add(8 * time.Second)},
+		{RunUID: "r6", Suite: "candy", Verdict: "pass", TotalScore: 95, ReasoningTokens: 80, CreatedAt: base.Add(10 * time.Second)},
+		{RunUID: "r7", Suite: "candy", Verdict: "pass", TotalScore: 95, ReasoningTokens: 80, CreatedAt: base.Add(12 * time.Second)},
+		{RunUID: "r8", Suite: "candy", Verdict: "degraded", TotalScore: 40, ReasoningTokens: 10, CreatedAt: base.Add(14 * time.Second)},
+		// Staggered runs (> 3m apart) must stay separate dots
+		{RunUID: "r9", Suite: "candy", Verdict: "pass", TotalScore: 100, ReasoningTokens: 90, CreatedAt: base.Add(8 * time.Minute)},
+		{RunUID: "r10", Suite: "candy", Verdict: "pass", TotalScore: 92, ReasoningTokens: 85, CreatedAt: base.Add(16 * time.Minute)},
+	}
+
+	timeline, passCnt := rollupSuiteTimeline(runs, loc, nil, line, 30)
+	require.Len(t, timeline, 3, "8 simultaneous runs must roll up into 1 dot + 2 staggered runs = 3 dots")
+	assert.Equal(t, 3, passCnt)
+	assert.Equal(t, "19:00", timeline[0].TimeLabel)
+	assert.Equal(t, "pass", timeline[0].Status)
+	assert.Contains(t, timeline[0].Summary, "同批次 8 个上游汇总：7/8 通过")
+	assert.Equal(t, "19:08", timeline[1].TimeLabel)
+	assert.Equal(t, "19:16", timeline[2].TimeLabel)
+
+	trend := rollupTrendPoints(runs, loc, 24)
+	require.Len(t, trend, 3, "trend chart must collapse simultaneous burst into 1 averaged point")
+	assert.Equal(t, "19:00", trend[0].Time)
+	assert.Equal(t, 88.1, trend[0].Score)
+	assert.Equal(t, "19:08", trend[1].Time)
+	assert.Equal(t, "19:16", trend[2].Time)
 }

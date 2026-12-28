@@ -384,11 +384,12 @@ func (a *AggregatorService) buildGroupModelSummary(
 	modelMatch := weighted(func(c model.ChannelConfig) float64 { return c.ModelMatchRate })
 
 	// Filter strictly by requested_model = policy.TargetModel so changing target model never mixes old results!
+	// Query a generous raw window so short-window batch rollup still yields up to 30 distinct timeline buckets.
 	var candyRuns []model.ProbeRun
 	if err := a.db.WithContext(ctx).
 		Where("channel_id IN ? AND suite = ? AND requested_model = ?", poolIDs, "candy", policy.TargetModel).
 		Order("created_at DESC").
-		Limit(60).
+		Limit(240).
 		Find(&candyRuns).Error; err != nil {
 		return PublicModelSummaryDTO{}, err
 	}
@@ -396,7 +397,7 @@ func (a *AggregatorService) buildGroupModelSummary(
 	if err := a.db.WithContext(ctx).
 		Where("channel_id IN ? AND suite = ? AND requested_model = ?", poolIDs, "panda", policy.TargetModel).
 		Order("created_at DESC").
-		Limit(60).
+		Limit(120).
 		Find(&pandaRuns).Error; err != nil {
 		return PublicModelSummaryDTO{}, err
 	}
@@ -490,48 +491,8 @@ func (a *AggregatorService) buildGroupModelSummary(
 		})
 	}
 
-	candyTimeline := make([]PublicSuiteCheckDTO, 0, len(candyRuns))
-	candyPass := 0
-	for _, r := range candyRuns {
-		st := verdictToDotStatus(r.Verdict)
-		if st == "pass" {
-			candyPass++
-		}
-		tLocal := r.CreatedAt.In(a.location)
-		candyTimeline = append(candyTimeline, PublicSuiteCheckDTO{
-			ID:              r.RunUID,
-			TimeLabel:       tLocal.Format("15:04"),
-			FullTime:        tLocal.Format("2006/01/02 15:04:05"),
-			Status:          st,
-			Score:           r.TotalScore,
-			ReasoningTokens: r.ReasoningTokens,
-			Summary:         summarizePublicRun(r),
-		})
-	}
-
-	pandaTimeline := make([]PublicSuiteCheckDTO, 0, len(pandaRuns))
-	pandaPass := 0
-	for _, r := range pandaRuns {
-		st := verdictToDotStatus(r.Verdict)
-		if st == "pass" {
-			pandaPass++
-		}
-		tLocal := r.CreatedAt.In(a.location)
-		sampleID := ""
-		if _, ok := sampleIDSet[r.RunUID]; ok {
-			sampleID = r.RunUID
-		}
-		pandaTimeline = append(pandaTimeline, PublicSuiteCheckDTO{
-			ID:              r.RunUID,
-			TimeLabel:       tLocal.Format("15:04"),
-			FullTime:        tLocal.Format("2006/01/02 15:04:05"),
-			Status:          st,
-			Score:           r.TotalScore,
-			ReasoningTokens: r.ReasoningTokens,
-			Summary:         summarizePublicRun(r),
-			SampleID:        sampleID,
-		})
-	}
+	candyTimeline, candyPass := rollupSuiteTimeline(candyRuns, a.location, nil, line, 30)
+	pandaTimeline, pandaPass := rollupSuiteTimeline(pandaRuns, a.location, sampleIDSet, line, 30)
 
 	merged := make([]model.ProbeRun, 0, len(candyRuns)+len(pandaRuns))
 	merged = append(merged, candyRuns...)
@@ -539,7 +500,6 @@ func (a *AggregatorService) buildGroupModelSummary(
 	sort.Slice(merged, func(i, j int) bool {
 		return merged[i].CreatedAt.Before(merged[j].CreatedAt)
 	})
-	trend := make([]PublicQualityTrendPoint, 0, 24)
 	reasoningValidCount := 0
 	reasoningOKCount := 0
 	for _, r := range merged {
@@ -551,15 +511,8 @@ func (a *AggregatorService) buildGroupModelSummary(
 		if !sliceContains(flags, "reasoning_tokens_zero") && !sliceContains(flags, "reasoning_tokens_low") {
 			reasoningOKCount++
 		}
-		trend = append(trend, PublicQualityTrendPoint{
-			Time:            r.CreatedAt.In(a.location).Format("15:04"),
-			Score:           r.TotalScore,
-			ReasoningTokens: r.ReasoningTokens,
-		})
 	}
-	if len(trend) > 24 {
-		trend = trend[len(trend)-24:]
-	}
+	trend := rollupTrendPoints(merged, a.location, 24)
 
 	recentAvg := score
 	if len(trend) > 0 {
@@ -614,7 +567,7 @@ func (a *AggregatorService) buildGroupModelSummary(
 		LogicPassRate:          candyRate,
 		PandaPassRate:          pandaRate,
 		AvgReasoningTokens:     avgReasoning,
-		ScheduleSummary:        formatScheduleDesc(policy),
+		ScheduleSummary:        formatScheduleDesc(policy, len(pool)),
 		PandaScheduleSummary:   formatPandaScheduleDesc(policy),
 		LastCheckedAt:          lastCheckedAt,
 		LastCheckedFullTime:    lastCheckedFull,
@@ -731,18 +684,208 @@ func resolveLineStatus(healthyRatio, score, weightThreshold, scoreThreshold floa
 	return "unhealthy"
 }
 
-func formatScheduleDesc(p model.Sub2GroupPolicy) string {
+const publicRollupWindow = 3 * time.Minute
+
+// rollupSuiteTimeline merges runs fired within the same short batch window (3 minutes)
+// into a single public timeline dot so simultaneous multi-channel bursts or fixed-time rounds
+// never flood the public timeline with duplicate timestamps, while staggered runs stay distinct.
+func rollupSuiteTimeline(
+	runs []model.ProbeRun,
+	loc *time.Location,
+	sampleIDSet map[string]struct{},
+	line model.VirtualLine,
+	maxPoints int,
+) ([]PublicSuiteCheckDTO, int) {
+	if len(runs) == 0 {
+		return []PublicSuiteCheckDTO{}, 0
+	}
+
+	type cluster struct {
+		start time.Time
+		items []model.ProbeRun
+	}
+	clusters := make([]cluster, 0, len(runs))
+	for _, r := range runs {
+		if len(clusters) == 0 || r.CreatedAt.Sub(clusters[len(clusters)-1].start) > publicRollupWindow {
+			clusters = append(clusters, cluster{start: r.CreatedAt, items: []model.ProbeRun{r}})
+		} else {
+			last := &clusters[len(clusters)-1]
+			last.items = append(last.items, r)
+		}
+	}
+
+	if maxPoints > 0 && len(clusters) > maxPoints {
+		clusters = clusters[len(clusters)-maxPoints:]
+	}
+
+	weightThreshold := line.HealthyWeightThreshold
+	if weightThreshold <= 0 || weightThreshold > 1 {
+		weightThreshold = 0.70
+	}
+	scoreThreshold := line.HealthyScoreThreshold
+	if scoreThreshold <= 0 {
+		scoreThreshold = 85
+	}
+
+	out := make([]PublicSuiteCheckDTO, 0, len(clusters))
+	passCount := 0
+	for _, cl := range clusters {
+		if len(cl.items) == 1 {
+			r := cl.items[0]
+			st := verdictToDotStatus(r.Verdict)
+			if st == "pass" {
+				passCount++
+			}
+			tLocal := r.CreatedAt.In(loc)
+			sampleID := ""
+			if sampleIDSet != nil {
+				if _, ok := sampleIDSet[r.RunUID]; ok {
+					sampleID = r.RunUID
+				}
+			}
+			out = append(out, PublicSuiteCheckDTO{
+				ID:              r.RunUID,
+				TimeLabel:       tLocal.Format("15:04"),
+				FullTime:        tLocal.Format("2006/01/02 15:04:05"),
+				Status:          st,
+				Score:           r.TotalScore,
+				ReasoningTokens: r.ReasoningTokens,
+				Summary:         summarizePublicRun(r),
+				SampleID:        sampleID,
+			})
+			continue
+		}
+
+		// Multi-run burst inside the same batch window -> aggregate cleanly into 1 dot.
+		var (
+			validCnt     int
+			passedCnt    int
+			infraCnt     int
+			scoreSum     float64
+			reasoningSum int
+			sampleID     string
+		)
+		latest := cl.items[len(cl.items)-1]
+		for _, r := range cl.items {
+			if sampleIDSet != nil {
+				if _, ok := sampleIDSet[r.RunUID]; ok {
+					sampleID = r.RunUID
+				}
+			}
+			if r.Verdict == "infra_error" {
+				infraCnt++
+				continue
+			}
+			validCnt++
+			if r.Verdict == "pass" {
+				passedCnt++
+			}
+			scoreSum += r.TotalScore
+			reasoningSum += r.ReasoningTokens
+		}
+
+		st := "error"
+		avgScore := 0.0
+		avgReason := 0
+		if validCnt > 0 {
+			avgScore = roundFloat1(scoreSum / float64(validCnt))
+			avgReason = int(float64(reasoningSum) / float64(validCnt))
+			passRatio := float64(passedCnt) / float64(validCnt)
+			if passRatio >= weightThreshold && avgScore >= scoreThreshold {
+				st = "pass"
+				passCount++
+			} else {
+				st = "fail"
+			}
+		}
+
+		summary := fmt.Sprintf("同批次 %d 个上游汇总：%d/%d 通过 · 均分 %.1f · 平均思考 %d tok",
+			len(cl.items), passedCnt, len(cl.items), avgScore, avgReason)
+		if validCnt == 0 {
+			summary = fmt.Sprintf("同批次 %d 个上游均遭遇网络或上游异常（不归类为降智）", infraCnt)
+		} else if infraCnt > 0 {
+			summary = fmt.Sprintf("同批次 %d 个上游汇总：%d 通过 / %d 有效（%d 异常）· 均分 %.1f",
+				len(cl.items), passedCnt, validCnt, infraCnt, avgScore)
+		}
+
+		tLocal := cl.start.In(loc)
+		out = append(out, PublicSuiteCheckDTO{
+			ID:              latest.RunUID,
+			TimeLabel:       tLocal.Format("15:04"),
+			FullTime:        tLocal.Format("2006/01/02 15:04:05"),
+			Status:          st,
+			Score:           avgScore,
+			ReasoningTokens: avgReason,
+			Summary:         summary,
+			SampleID:        sampleID,
+		})
+	}
+	return out, passCount
+}
+
+func rollupTrendPoints(merged []model.ProbeRun, loc *time.Location, maxPoints int) []PublicQualityTrendPoint {
+	type bucket struct {
+		start        time.Time
+		scoreSum     float64
+		reasoningSum int
+		count        int
+	}
+	buckets := make([]bucket, 0, len(merged))
+	for _, r := range merged {
+		if r.Verdict == "infra_error" {
+			continue
+		}
+		if len(buckets) == 0 || r.CreatedAt.Sub(buckets[len(buckets)-1].start) > publicRollupWindow {
+			buckets = append(buckets, bucket{
+				start:        r.CreatedAt,
+				scoreSum:     r.TotalScore,
+				reasoningSum: r.ReasoningTokens,
+				count:        1,
+			})
+		} else {
+			last := &buckets[len(buckets)-1]
+			last.scoreSum += r.TotalScore
+			last.reasoningSum += r.ReasoningTokens
+			last.count++
+		}
+	}
+	if maxPoints > 0 && len(buckets) > maxPoints {
+		buckets = buckets[len(buckets)-maxPoints:]
+	}
+	trend := make([]PublicQualityTrendPoint, 0, len(buckets))
+	for _, b := range buckets {
+		trend = append(trend, PublicQualityTrendPoint{
+			Time:            b.start.In(loc).Format("15:04"),
+			Score:           roundFloat1(b.scoreSum / float64(b.count)),
+			ReasoningTokens: int(float64(b.reasoningSum) / float64(b.count)),
+		})
+	}
+	return trend
+}
+
+func formatScheduleDesc(p model.Sub2GroupPolicy, poolSize int) string {
 	if !p.Enabled {
 		return "自动定时探测已暂停（保留历史与手动抽检）"
+	}
+	staggerNote := ""
+	if NormalizeCandyPacingMode(p.CandyPacingMode) == "stagger" &&
+		(p.ScheduleMode == "interval" || p.ScheduleMode == "window") &&
+		poolSize > 1 {
+		pace := CandyEffectivePace(p, poolSize)
+		paceMin := int((pace + 30*time.Second) / time.Minute)
+		if paceMin < 1 {
+			paceMin = 1
+		}
+		staggerNote = fmt.Sprintf("（组内 %d 上游错峰 · 约每 %d 分钟 1 次）", poolSize, paceMin)
 	}
 	switch p.ScheduleMode {
 	case "interval":
 		if p.IntervalMinutes >= 60 && p.IntervalMinutes%60 == 0 {
-			return fmt.Sprintf("每 %d 小时自动执行", p.IntervalMinutes/60)
+			return fmt.Sprintf("每 %d 小时/上游%s", p.IntervalMinutes/60, staggerNote)
 		}
-		return fmt.Sprintf("每 %d 分钟自动执行", p.IntervalMinutes)
+		return fmt.Sprintf("每 %d 分钟/上游%s", p.IntervalMinutes, staggerNote)
 	case "window":
-		return fmt.Sprintf("%s–%s · 每 %d 分钟自动执行", p.WindowStart, p.WindowEnd, p.IntervalMinutes)
+		return fmt.Sprintf("%s–%s · 每 %d 分钟/上游%s", p.WindowStart, p.WindowEnd, p.IntervalMinutes, staggerNote)
 	default:
 		return fmt.Sprintf("每日定时 %s 自动执行", strings.Join(ParseStringSliceJSON(p.FixedTimesJSON), " / "))
 	}

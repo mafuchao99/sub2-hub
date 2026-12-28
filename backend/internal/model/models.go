@@ -38,7 +38,8 @@ type Sub2GroupPolicy struct {
 	IntervalMinutes        int        `gorm:"not null" json:"interval_minutes"`          // candy probe interval
 	WindowStart            string     `gorm:"size:8;not null" json:"window_start"`       // "09:00"
 	WindowEnd              string     `gorm:"size:8;not null" json:"window_end"`         // "23:00"
-	FixedTimesJSON         string     `gorm:"type:text;not null" json:"-"`               // JSON []string e.g. ["09:00","14:00","20:00"]
+	FixedTimesJSON         string     `gorm:"type:text;not null" json:"-"`                                  // JSON []string e.g. ["09:00","14:00","20:00"]
+	CandyPacingMode        string     `gorm:"size:16;not null;default:'stagger'" json:"candy_pacing_mode"`  // "stagger" | "all"
 	EnablePandaProbe       bool       `gorm:"not null" json:"enable_panda_probe"`
 	PandaIntervalMinutes   int        `gorm:"not null" json:"panda_interval_minutes"`
 	PandaSampleMode        string     `gorm:"size:16;not null;default:'rotate'" json:"panda_sample_mode"` // "rotate" | "all"

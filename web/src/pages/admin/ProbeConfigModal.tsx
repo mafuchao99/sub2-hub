@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { cn } from '@/lib/utils'
 import type {
   ApiMode,
+  CandyPacingMode,
   GroupProbeConfig,
   NewChannelPolicy,
   PandaSampleMode,
@@ -473,6 +474,78 @@ export function ProbeConfigModal({
                     添加时间点
                   </button>
                 </div>
+              </div>
+            )}
+
+            {draft.scheduleMode !== 'fixed_times' && (
+              <div className='space-y-1.5 border-t pt-2.5'>
+                <label className='text-muted-copy block text-[11px]'>
+                  组内多上游调度节奏（避免同一时间扎堆并发与重复时间点）
+                </label>
+                <div className='bg-muted-surface grid grid-cols-2 gap-1 rounded-lg border p-1'>
+                  {(
+                    [
+                      {
+                        id: 'stagger',
+                        label: '组内均匀错峰（推荐）',
+                      },
+                      {
+                        id: 'all',
+                        label: '同批齐测（展示自动汇总）',
+                      },
+                    ] as { id: CandyPacingMode; label: string }[]
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type='button'
+                      onClick={() =>
+                        setDraft({ ...draft, candyPacingMode: opt.id })
+                      }
+                      className={cn(
+                        'cursor-pointer rounded-md py-1.5 text-xs font-medium transition',
+                        (draft.candyPacingMode ?? 'stagger') === opt.id
+                          ? 'bg-card-surface text-foreground shadow-xs ring-1 ring-slate-900/5 dark:ring-white/10'
+                          : 'text-muted-copy hover:bg-white/75 hover:text-foreground hover:shadow-2xs dark:hover:bg-slate-800/80'
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                {(() => {
+                  const enabledCount = group.channels.filter(
+                    (c) => c.probeEnabled && !c.skipReason
+                  ).length
+                  if ((draft.candyPacingMode ?? 'stagger') === 'stagger') {
+                    if (enabledCount > 1) {
+                      const paceMin = Math.max(
+                        1,
+                        Math.round((draft.intervalMinutes / enabledCount) * 10) /
+                          10
+                      )
+                      return (
+                        <p className='text-muted-copy text-[11px]'>
+                          当前已启用 {enabledCount} 个上游：将自动每隔约{' '}
+                          <strong className='text-foreground font-semibold'>
+                            {paceMin} 分钟
+                          </strong>
+                          轮流探测 1 个上游，每个上游依然保证每{' '}
+                          {draft.intervalMinutes} 分钟完整覆盖 1 次。
+                        </p>
+                      )
+                    }
+                    return (
+                      <p className='text-muted-copy text-[11px]'>
+                        开启 2 个及以上上游时，系统自动按「周期 ÷ 启用数」均匀错峰轮流探测；对外公开页同 3 分钟内的并发批次也会自动汇总为单个点。
+                      </p>
+                    )
+                  }
+                  return (
+                    <p className='text-muted-copy text-[11px]'>
+                      到点同时探测组内全部已启用上游；对外公开页会自动将同一轮次合并为单个综合圆点与趋势点。
+                    </p>
+                  )
+                })()}
               </div>
             )}
           </div>

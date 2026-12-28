@@ -178,6 +178,7 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 				"windowStart":          p.WindowStart,
 				"windowEnd":            p.WindowEnd,
 				"fixedTimes":           service.ParseStringSliceJSON(p.FixedTimesJSON),
+				"candyPacingMode":      service.NormalizeCandyPacingMode(p.CandyPacingMode),
 				"enablePandaProbe":     p.EnablePandaProbe,
 				"pandaIntervalMinutes": p.PandaIntervalMinutes,
 				"pandaSampleMode":      service.NormalizePandaSampleMode(p.PandaSampleMode),
@@ -460,6 +461,7 @@ func (h *AdminHandler) UpdateGroupPolicy(c *gin.Context) {
 		WindowStart          *string  `json:"windowStart"`
 		WindowEnd            *string  `json:"windowEnd"`
 		FixedTimes           []string `json:"fixedTimes"`
+		CandyPacingMode      *string  `json:"candyPacingMode"`
 		EnablePandaProbe     *bool    `json:"enablePandaProbe"`
 		PandaIntervalMinutes *int     `json:"pandaIntervalMinutes"`
 		PandaSampleMode      *string  `json:"pandaSampleMode"`
@@ -547,6 +549,14 @@ func (h *AdminHandler) UpdateGroupPolicy(c *gin.Context) {
 			}
 		}
 		updates["fixed_times_json"] = service.MarshalStringSliceJSON(req.FixedTimes)
+	}
+	if req.CandyPacingMode != nil {
+		mode := strings.ToLower(strings.TrimSpace(*req.CandyPacingMode))
+		if mode != "stagger" && mode != "all" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid candyPacingMode (expected stagger or all)"})
+			return
+		}
+		updates["candy_pacing_mode"] = mode
 	}
 	if req.EnablePandaProbe != nil {
 		updates["enable_panda_probe"] = *req.EnablePandaProbe

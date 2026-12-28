@@ -26,6 +26,7 @@ type probeJob struct {
 	ChannelID      uint
 	Suites         []string
 	Attempt        int
+	CandyFallbacks []uint // optional fallback channel IDs in stagger mode if primary is live-skipped (0 upstream spend)
 	PandaFallbacks []uint // optional fallback channel IDs in rotate mode if primary is live-skipped (0 upstream spend)
 	Guard          *probeScheduleGuard
 }
@@ -53,6 +54,7 @@ type Scheduler struct {
 	jobs             chan probeJob
 	qMu              sync.Mutex
 	queued           map[string]struct{}
+	candyAttemptedAt map[uint]time.Time
 	pandaAttemptedAt map[uint]time.Time
 	deferredCycle    map[string]*deferredEntry
 	lastScheduledMem map[string]time.Time // in-memory dedup guard if schedule timestamp DB write fails
@@ -88,6 +90,7 @@ func NewScheduler(
 		nowFunc:            time.Now,
 		jobs:               make(chan probeJob, 256),
 		queued:             make(map[string]struct{}),
+		candyAttemptedAt:   make(map[uint]time.Time),
 		pandaAttemptedAt:   make(map[uint]time.Time),
 		deferredCycle:      make(map[string]*deferredEntry),
 		lastScheduledMem:   make(map[string]time.Time),
@@ -151,7 +154,9 @@ func (s *Scheduler) runJobSafely(ctx context.Context, workerID int, job probeJob
 			suiteAttempt = job.Attempt
 		}
 
-		if suite == "panda" {
+		if suite == "candy" {
+			s.markCandyAttempted(job.ChannelID, s.now().UTC())
+		} else if suite == "panda" {
 			s.markPandaAttempted(job.ChannelID, s.now().UTC())
 		}
 
@@ -164,11 +169,16 @@ func (s *Scheduler) runJobSafely(ctx context.Context, workerID int, job probeJob
 				if suiteAttempt < s.maxInFlightRetries && ctx.Err() == nil && s.isJobStillAuthorized(ctx, job.Guard, suite) {
 					remaining := append([]string(nil), job.Suites[i:]...)
 					pending = nil // ownership transferred to retry goroutine
-					s.scheduleRetry(ctx, job.ChannelID, remaining, suiteAttempt+1, job.PandaFallbacks, job.Guard)
+					s.scheduleRetry(ctx, job.ChannelID, remaining, suiteAttempt+1, job.CandyFallbacks, job.PandaFallbacks, job.Guard)
 					return
 				}
 				log.Printf("[scheduler worker-%d] probe channel=%d suite=%s dropped after %d in-flight retries",
 					workerID, job.ChannelID, suite, suiteAttempt)
+			} else if errors.Is(err, ErrProbeSkipped) && suite == "candy" && len(job.CandyFallbacks) > 0 && ctx.Err() == nil {
+				// Primary staggered candy channel was live-skipped (0 upstream spend, e.g. cooldown); try next oldest eligible channel.
+				if s.isJobStillAuthorized(ctx, job.Guard, "candy") {
+					s.tryCandyFallbacks(ctx, workerID, job.CandyFallbacks, job.Guard)
+				}
 			} else if errors.Is(err, ErrProbeSkipped) && suite == "panda" && len(job.PandaFallbacks) > 0 && ctx.Err() == nil {
 				// Primary channel was live-skipped (0 upstream spend, e.g. cooldown); only fallback if policy schedule is still valid.
 				if s.isJobStillAuthorized(ctx, job.Guard, "panda") {
@@ -243,6 +253,67 @@ func (s *Scheduler) isJobStillAuthorized(ctx context.Context, guard *probeSchedu
 	}
 }
 
+func (s *Scheduler) tryCandyFallbacks(ctx context.Context, workerID int, fallbacks []uint, guard *probeScheduleGuard) {
+	for idx, fbID := range fallbacks {
+		if ctx.Err() != nil || !s.isJobStillAuthorized(ctx, guard, "candy") {
+			return
+		}
+		key := fmt.Sprintf("%d:candy", fbID)
+		s.qMu.Lock()
+		if _, exists := s.queued[key]; exists {
+			s.qMu.Unlock()
+			continue
+		}
+		s.queued[key] = struct{}{}
+		s.qMu.Unlock()
+
+		stop := s.runOneCandyFallback(ctx, workerID, fbID, fallbacks[idx+1:], guard)
+		if stop {
+			return
+		}
+	}
+}
+
+func (s *Scheduler) runOneCandyFallback(ctx context.Context, workerID int, fbID uint, remainingFallbacks []uint, guard *probeScheduleGuard) (stop bool) {
+	transferred := false
+	defer func() {
+		if !transferred {
+			s.releaseQueuedSuites(fbID, []string{"candy"})
+		}
+	}()
+
+	if !s.isJobStillAuthorized(ctx, guard, "candy") {
+		return true
+	}
+	s.markCandyAttempted(fbID, s.now().UTC())
+	guardCheck := func(checkCtx context.Context) bool {
+		return s.isJobStillAuthorized(checkCtx, guard, "candy")
+	}
+	run, err := s.runner.RunChannelProbeWithGuard(ctx, fbID, "candy", false, guardCheck)
+	if err == nil {
+		if run.ErrorMessage != "" || run.Verdict == "infra_error" {
+			log.Printf("[scheduler worker-%d] probe done (stagger fallback) channel=%d suite=candy model=%s effective=%s verdict=%s http=%d ttft_ms=%d total_ms=%d score=%.1f reasoning=%d err=%q",
+				workerID, fbID, run.RequestedModel, run.EffectiveModel, run.Verdict, run.HTTPStatus, run.TtftMs, run.TotalMs, run.TotalScore, run.ReasoningTokens, run.ErrorMessage)
+		} else {
+			log.Printf("[scheduler worker-%d] probe done (stagger fallback) channel=%d suite=candy model=%s verdict=%s http=%d ttft_ms=%d total_ms=%d score=%.1f reasoning=%d",
+				workerID, fbID, run.RequestedModel, run.Verdict, run.HTTPStatus, run.TtftMs, run.TotalMs, run.TotalScore, run.ReasoningTokens)
+		}
+		return true
+	}
+	if errors.Is(err, ErrProbeInFlight) && ctx.Err() == nil && s.isJobStillAuthorized(ctx, guard, "candy") {
+		transferred = true
+		s.scheduleRetry(ctx, fbID, []string{"candy"}, 1, remainingFallbacks, nil, guard)
+		return true
+	}
+	if !errors.Is(err, ErrProbeSkipped) {
+		if ctx.Err() == nil {
+			log.Printf("[scheduler worker-%d] probe (stagger fallback) channel=%d suite=candy error: %v", workerID, fbID, err)
+		}
+		return true
+	}
+	return false
+}
+
 func (s *Scheduler) tryPandaFallbacks(ctx context.Context, workerID int, fallbacks []uint, guard *probeScheduleGuard) {
 	for idx, fbID := range fallbacks {
 		if ctx.Err() != nil || !s.isJobStillAuthorized(ctx, guard, "panda") {
@@ -295,7 +366,7 @@ func (s *Scheduler) runOnePandaFallback(ctx context.Context, workerID int, fbID 
 	}
 	if errors.Is(err, ErrProbeInFlight) && ctx.Err() == nil && s.isJobStillAuthorized(ctx, guard, "panda") {
 		transferred = true
-		s.scheduleRetry(ctx, fbID, []string{"panda"}, 1, remainingFallbacks, guard)
+		s.scheduleRetry(ctx, fbID, []string{"panda"}, 1, nil, remainingFallbacks, guard)
 		return true
 	}
 	if errors.Is(err, ErrProbeSkipped) {
@@ -307,6 +378,14 @@ func (s *Scheduler) runOnePandaFallback(ctx context.Context, workerID int, fbID 
 	return true
 }
 
+func (s *Scheduler) markCandyAttempted(channelID uint, ts time.Time) {
+	s.qMu.Lock()
+	if prev, ok := s.candyAttemptedAt[channelID]; !ok || ts.After(prev) {
+		s.candyAttemptedAt[channelID] = ts
+	}
+	s.qMu.Unlock()
+}
+
 func (s *Scheduler) markPandaAttempted(channelID uint, ts time.Time) {
 	s.qMu.Lock()
 	if prev, ok := s.pandaAttemptedAt[channelID]; !ok || ts.After(prev) {
@@ -315,7 +394,7 @@ func (s *Scheduler) markPandaAttempted(channelID uint, ts time.Time) {
 	s.qMu.Unlock()
 }
 
-func (s *Scheduler) scheduleRetry(ctx context.Context, channelID uint, suites []string, attempt int, pandaFallbacks []uint, guard *probeScheduleGuard) {
+func (s *Scheduler) scheduleRetry(ctx context.Context, channelID uint, suites []string, attempt int, candyFallbacks []uint, pandaFallbacks []uint, guard *probeScheduleGuard) {
 	if s.onInFlightRetry != nil && len(suites) > 0 {
 		s.onInFlightRetry(channelID, suites[0], attempt)
 	}
@@ -338,7 +417,7 @@ func (s *Scheduler) scheduleRetry(ctx context.Context, channelID uint, suites []
 
 		// Wait cleanly for queue capacity or shutdown cancellation instead of dropping retries when jobs is momentarily full.
 		select {
-		case s.jobs <- probeJob{ChannelID: channelID, Suites: suites, Attempt: attempt, PandaFallbacks: pandaFallbacks, Guard: guard}:
+		case s.jobs <- probeJob{ChannelID: channelID, Suites: suites, Attempt: attempt, CandyFallbacks: candyFallbacks, PandaFallbacks: pandaFallbacks, Guard: guard}:
 		case <-ctx.Done():
 			s.releaseQueuedSuites(channelID, suites)
 		}
@@ -355,7 +434,7 @@ func (s *Scheduler) releaseQueuedSuites(channelID uint, suites []string) {
 
 // tryEnqueueSuites bundles all due suites for a single channel into ONE sequential job
 // so candy and panda probes for the same upstream account never collide on the account lock.
-func (s *Scheduler) tryEnqueueSuites(channelID uint, suites []string, pandaFallbacks []uint, guard *probeScheduleGuard) (candyEnqueued bool, pandaEnqueued bool) {
+func (s *Scheduler) tryEnqueueSuites(channelID uint, suites []string, candyFallbacks []uint, pandaFallbacks []uint, guard *probeScheduleGuard) (candyEnqueued bool, pandaEnqueued bool) {
 	candyWanted := sliceContains(suites, "candy")
 	pandaWanted := sliceContains(suites, "panda")
 	candyEnqueued = candyWanted
@@ -374,13 +453,17 @@ func (s *Scheduler) tryEnqueueSuites(channelID uint, suites []string, pandaFallb
 		return candyEnqueued, pandaEnqueued
 	}
 
-	var fbCopy []uint
+	var candyFBCopy []uint
+	if sliceContains(toQueue, "candy") && len(candyFallbacks) > 0 {
+		candyFBCopy = append([]uint(nil), candyFallbacks...)
+	}
+	var pandaFBCopy []uint
 	if sliceContains(toQueue, "panda") && len(pandaFallbacks) > 0 {
-		fbCopy = append([]uint(nil), pandaFallbacks...)
+		pandaFBCopy = append([]uint(nil), pandaFallbacks...)
 	}
 
 	select {
-	case s.jobs <- probeJob{ChannelID: channelID, Suites: toQueue, Attempt: 0, PandaFallbacks: fbCopy, Guard: guard}:
+	case s.jobs <- probeJob{ChannelID: channelID, Suites: toQueue, Attempt: 0, CandyFallbacks: candyFBCopy, PandaFallbacks: pandaFBCopy, Guard: guard}:
 		for _, suite := range toQueue {
 			s.queued[fmt.Sprintf("%d:%s", channelID, suite)] = struct{}{}
 		}
@@ -470,13 +553,6 @@ func (s *Scheduler) evaluateDueProbes(ctx context.Context, nowUTC time.Time) {
 	for _, policy := range policies {
 		// Merge in-memory schedule timestamps to guard against duplicate billing if a previous DB timestamp write failed.
 		effectivePolicy := s.mergeInMemoryScheduleTimestamps(policy)
-		candyDue := IsCandyDue(effectivePolicy, nowLocal)
-		pandaDue := IsPandaDue(effectivePolicy, nowLocal)
-		deferredCandy, deferredCandyExp := s.getValidDeferredCycle(effectivePolicy, "candy", nowUTC, nowLocal)
-		deferredPanda, deferredPandaExp := s.getValidDeferredCycle(effectivePolicy, "panda", nowUTC, nowLocal)
-		if !candyDue && !pandaDue && len(deferredCandy) == 0 && len(deferredPanda) == 0 {
-			continue
-		}
 
 		var channels []model.ChannelConfig
 		if err := s.db.WithContext(ctx).
@@ -498,11 +574,18 @@ func (s *Scheduler) evaluateDueProbes(ctx context.Context, nowUTC time.Time) {
 			continue
 		}
 
+		candyDue := IsCandyDueForPool(effectivePolicy, nowLocal, len(eligible))
+		pandaDue := IsPandaDue(effectivePolicy, nowLocal)
+		deferredCandy, deferredCandyExp := s.getValidDeferredCycle(effectivePolicy, "candy", nowUTC, nowLocal)
+		deferredPanda, deferredPandaExp := s.getValidDeferredCycle(effectivePolicy, "panda", nowUTC, nowLocal)
+		if !candyDue && !pandaDue && len(deferredCandy) == 0 && len(deferredPanda) == 0 {
+			continue
+		}
+
 		candyTargets := make(map[uint]bool)
+		var candyFallbacks []uint
 		if candyDue {
-			for _, ch := range eligible {
-				candyTargets[ch.ID] = true
-			}
+			candyTargets, candyFallbacks = s.selectCandyChannels(policy, eligible)
 		} else if len(deferredCandy) > 0 {
 			for _, ch := range eligible {
 				if deferredCandy[ch.ID] {
@@ -559,14 +642,19 @@ func (s *Scheduler) evaluateDueProbes(ctx context.Context, nowUTC time.Time) {
 			if len(suites) == 0 {
 				continue
 			}
-			var fb []uint
-			if wantPanda && len(pandaFallbacks) > 0 {
-				fb = pandaFallbacks
+			var candyFB []uint
+			if wantCandy && len(candyFallbacks) > 0 {
+				candyFB = candyFallbacks
 			}
-			cOK, pOK := s.tryEnqueueSuites(ch.ID, suites, fb, jobGuard)
+			var pandaFB []uint
+			if wantPanda && len(pandaFallbacks) > 0 {
+				pandaFB = pandaFallbacks
+			}
+			cOK, pOK := s.tryEnqueueSuites(ch.ID, suites, candyFB, pandaFB, jobGuard)
 			if wantCandy {
 				if cOK {
 					candySuccess++
+					s.markCandyAttempted(ch.ID, nowUTC)
 				} else {
 					candyFailed[ch.ID] = true
 				}
@@ -654,12 +742,13 @@ func (s *Scheduler) pruneInactiveDeferred(activePolicyIDs map[uint]bool) {
 }
 
 func policyConfigFingerprint(p model.Sub2GroupPolicy) string {
-	return fmt.Sprintf("%s|%d|%s|%s|%s|%t|%d|%s|%s|%s|%s|%d|%s|%t|%t|%s",
+	return fmt.Sprintf("%s|%d|%s|%s|%s|%s|%t|%d|%s|%s|%s|%s|%d|%s|%t|%t|%s",
 		p.ScheduleMode,
 		p.IntervalMinutes,
 		p.WindowStart,
 		p.WindowEnd,
 		p.FixedTimesJSON,
+		NormalizeCandyPacingMode(p.CandyPacingMode),
 		p.EnablePandaProbe,
 		p.PandaIntervalMinutes,
 		NormalizePandaSampleMode(p.PandaSampleMode),
@@ -758,6 +847,62 @@ func (s *Scheduler) setDeferredCycle(policy model.Sub2GroupPolicy, suite string,
 		ExpiresAt:         expiresAt,
 	}
 	s.qMu.Unlock()
+}
+
+func (s *Scheduler) selectCandyChannels(policy model.Sub2GroupPolicy, eligible []model.ChannelConfig) (map[uint]bool, []uint) {
+	targets := make(map[uint]bool, len(eligible))
+	if NormalizeCandyPacingMode(policy.CandyPacingMode) == "all" || policy.ScheduleMode == "fixed_times" || len(eligible) <= 1 {
+		for _, ch := range eligible {
+			targets[ch.ID] = true
+		}
+		return targets, nil
+	}
+
+	s.qMu.Lock()
+	attemptedSnap := make(map[uint]time.Time, len(eligible))
+	for _, ch := range eligible {
+		if ts, ok := s.candyAttemptedAt[ch.ID]; ok {
+			attemptedSnap[ch.ID] = ts
+		}
+	}
+	s.qMu.Unlock()
+
+	effectiveTime := func(ch model.ChannelConfig) *time.Time {
+		var best *time.Time
+		if ch.LastCandyProbedAt != nil {
+			t := *ch.LastCandyProbedAt
+			best = &t
+		}
+		if ts, ok := attemptedSnap[ch.ID]; ok {
+			if best == nil || ts.After(*best) {
+				t := ts
+				best = &t
+			}
+		}
+		return best
+	}
+
+	sorted := append([]model.ChannelConfig(nil), eligible...)
+	sort.Slice(sorted, func(i, j int) bool {
+		ti, tj := effectiveTime(sorted[i]), effectiveTime(sorted[j])
+		switch {
+		case ti == nil && tj != nil:
+			return true
+		case ti != nil && tj == nil:
+			return false
+		case ti != nil && tj != nil && !ti.Equal(*tj):
+			return ti.Before(*tj)
+		default:
+			return sorted[i].ID < sorted[j].ID
+		}
+	})
+
+	targets[sorted[0].ID] = true
+	fallbacks := make([]uint, 0, len(sorted)-1)
+	for _, ch := range sorted[1:] {
+		fallbacks = append(fallbacks, ch.ID)
+	}
+	return targets, fallbacks
 }
 
 func (s *Scheduler) selectPandaChannels(policy model.Sub2GroupPolicy, eligible []model.ChannelConfig) (map[uint]bool, []uint) {
@@ -865,18 +1010,40 @@ func (s *Scheduler) pruneOldRecords(ctx context.Context) {
 	}
 }
 
-func IsCandyDue(policy model.Sub2GroupPolicy, nowLocal time.Time) bool {
+// CandyEffectivePace returns the spacing between scheduled candy probes for a group.
+// In "stagger" mode with multiple eligible channels under interval/window schedules,
+// probes are evenly paced across the interval (interval / eligibleCount, floored at 1m)
+// so each channel still runs once per interval without bursting simultaneously.
+func CandyEffectivePace(policy model.Sub2GroupPolicy, eligibleCount int) time.Duration {
 	interval := time.Duration(policy.IntervalMinutes) * time.Minute
 	if interval < 5*time.Minute {
 		interval = 5 * time.Minute
 	}
+	if NormalizeCandyPacingMode(policy.CandyPacingMode) == "stagger" &&
+		(policy.ScheduleMode == "interval" || policy.ScheduleMode == "window") &&
+		eligibleCount > 1 {
+		pace := interval / time.Duration(eligibleCount)
+		if pace < time.Minute {
+			pace = time.Minute
+		}
+		return pace
+	}
+	return interval
+}
+
+func IsCandyDue(policy model.Sub2GroupPolicy, nowLocal time.Time) bool {
+	return IsCandyDueForPool(policy, nowLocal, 1)
+}
+
+func IsCandyDueForPool(policy model.Sub2GroupPolicy, nowLocal time.Time, eligibleCount int) bool {
+	pace := CandyEffectivePace(policy, eligibleCount)
 
 	switch policy.ScheduleMode {
 	case "interval":
 		if policy.LastCandyScheduledAt == nil {
 			return true
 		}
-		return nowLocal.Sub(policy.LastCandyScheduledAt.In(nowLocal.Location())) >= interval
+		return nowLocal.Sub(policy.LastCandyScheduledAt.In(nowLocal.Location())) >= pace
 
 	case "window":
 		if !isWithinTimeWindow(nowLocal, policy.WindowStart, policy.WindowEnd) {
@@ -885,7 +1052,7 @@ func IsCandyDue(policy model.Sub2GroupPolicy, nowLocal time.Time) bool {
 		if policy.LastCandyScheduledAt == nil {
 			return true
 		}
-		return nowLocal.Sub(policy.LastCandyScheduledAt.In(nowLocal.Location())) >= interval
+		return nowLocal.Sub(policy.LastCandyScheduledAt.In(nowLocal.Location())) >= pace
 
 	case "fixed_times":
 		slot, ok := matchingFixedTimeSlot(nowLocal, ParseStringSliceJSON(policy.FixedTimesJSON))

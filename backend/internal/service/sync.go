@@ -89,6 +89,7 @@ func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResul
 					WindowStart:          "09:00",
 					WindowEnd:            "23:00",
 					FixedTimesJSON:       `["09:00","14:00","20:00"]`,
+					CandyPacingMode:      "stagger",
 					EnablePandaProbe:     true,
 					PandaIntervalMinutes: 120,
 					PandaSampleMode:      "rotate",
@@ -267,6 +268,14 @@ func NormalizePandaSampleMode(mode string) string {
 		return "all"
 	}
 	return "rotate"
+}
+
+// NormalizeCandyPacingMode returns "all" or defaults safely to "stagger".
+func NormalizeCandyPacingMode(mode string) string {
+	if strings.EqualFold(strings.TrimSpace(mode), "all") {
+		return "all"
+	}
+	return "stagger"
 }
 
 func ParseStringSliceJSON(raw string) []string {

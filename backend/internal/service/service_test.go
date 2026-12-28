@@ -1598,3 +1598,67 @@ func TestAggregatorRollupSimultaneousBurstAndPreserveStaggeredDots(t *testing.T)
 	assert.Equal(t, "19:08", trend[1].Time)
 	assert.Equal(t, "19:16", trend[2].Time)
 }
+
+func TestRunnerPersistsPandaRecordEvenWhenContextCanceledMidStream(t *testing.T) {
+	gdb, err := db.Open(&config.Config{
+		DatabaseDriver: "sqlite",
+		DatabaseDSN:    ":memory:",
+	})
+	require.NoError(t, err)
+	cipher := crypto.NewCipher("unit-test-key-32-bytes-minimum!!")
+	encDSN, err := cipher.Encrypt("postgres://sub2_ro:secret@sub2api-postgres:5432/sub2api")
+	require.NoError(t, err)
+
+	src := model.Sub2Source{Name: "s-cancel", BaseURL: "http://sub2", ReadonlyPGDSNEnc: encDSN, Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.3-astra\"}}\n\n"))
+		_, _ = w.Write([]byte("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"<svg viewBox=\\\"0 0 800 500\\\">\"}\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	fakeReader := &fakeSub2Reader{
+		groups:   []sub2.GroupMeta{{ID: 95, Name: "cancel-grp", Platform: "openai", Status: "active"}},
+		accounts: []sub2.AccountMeta{{AccountID: 951, GroupID: 95, Name: "ch-cancel", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true}},
+		creds: map[int64]*sub2.LiveCredential{
+			951: {AccountID: 951, Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURL: srv.URL, APIKey: "sk-cancel"},
+		},
+	}
+
+	syncSvc := NewSyncService(gdb, cipher, fakeReader)
+	_, err = syncSvc.SyncSource(context.Background(), src.ID)
+	require.NoError(t, err)
+	require.NoError(t, gdb.Model(&model.ChannelConfig{}).Where("sub2_group_id = ?", 95).Update("probe_enabled", true).Error)
+
+	var ch model.ChannelConfig
+	require.NoError(t, gdb.Where("sub2_group_id = ?", 95).First(&ch).Error)
+
+	runner := NewProbeRunner(gdb, cipher, fakeReader, probe.NewOpenAIClient(5*time.Second), nil, nil, 2)
+	callCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-started
+		time.Sleep(25 * time.Millisecond)
+		cancel()
+	}()
+
+	run, runErr := runner.RunChannelProbe(callCtx, ch.ID, "panda", true)
+	require.NoError(t, runErr, "canceled upstream call must still persist infra_error run cleanly")
+	require.NotNil(t, run)
+	assert.Equal(t, "infra_error", run.Verdict)
+	assert.Contains(t, run.ErrorMessage, "context canceled")
+
+	var art model.ProbeArtifact
+	require.NoError(t, gdb.Where("run_uid = ?", run.RunUID).First(&art).Error)
+	assert.NotEmpty(t, art.Prompt)
+	assert.Contains(t, art.RawOutput, `<svg viewBox="0 0 800 500">`)
+}

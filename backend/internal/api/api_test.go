@@ -570,3 +570,76 @@ func TestAdminSVGPromptsCRUDAndSelectionConfig(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &listResp))
 	assert.Empty(t, listResp.Items, "deleted default prompts must stay deleted across restarts")
 }
+
+func TestAdminAsyncProbeJobReturnsAcceptedAndPollsError(t *testing.T) {
+	cfg := &config.Config{
+		DatabaseDriver:        "sqlite",
+		DatabaseDSN:           ":memory:",
+		AdminToken:            "test-admin-token-123456",
+		EmbedSecret:           "test-embed-secret-123456",
+		EncryptionKey:         "test-enc-key-1234567890",
+		AllowedFrameAncestors: "'self'",
+		Location:              time.UTC,
+	}
+	gdb, err := db.Open(cfg)
+	require.NoError(t, err)
+
+	cipher := crypto.NewCipher(cfg.EncryptionKey)
+	agg := service.NewAggregatorService(gdb, time.UTC)
+	runner := service.NewProbeRunner(gdb, cipher, nil, nil, nil, nil, 2)
+	pubH := NewPublicHandler(agg)
+	admH := NewAdminHandler(cfg, gdb, cipher, nil, nil, runner, agg)
+	router := NewRouter(cfg, pubH, admH, nil)
+
+	src := model.Sub2Source{Name: "s1", BaseURL: "http://sub2", ReadonlyPGDSNEnc: "x", Enabled: false}
+	require.NoError(t, gdb.Create(&src).Error)
+	pol := model.Sub2GroupPolicy{
+		SourceID: src.ID, Sub2GroupID: 10, GroupName: "g1", DisplayAlias: "g1", Platform: "openai",
+		TargetModel: "gpt-6.3-astra", APIMode: "responses", ReasoningEffort: "high",
+		ScheduleMode: "interval", IntervalMinutes: 60, WindowStart: "09:00", WindowEnd: "23:00",
+		FixedTimesJSON: "[]", ExcludeKeywordsJSON: "[]", NewAPIChannelIDsJSON: "[]",
+		NewChannelPolicy: "manual", Enabled: true,
+	}
+	require.NoError(t, gdb.Create(&pol).Error)
+	ch := model.ChannelConfig{
+		SourceID: src.ID, Sub2GroupID: 10, Sub2AccountID: 101, Name: "ch1",
+		AccountType: "apikey", BaseURLDisplay: "https://api.example.com", ProxyLabel: "直连",
+		Sub2Status: "active", Sub2Schedulable: true, Weight: 50, ProbeEnabled: true,
+		LastStatus: "pending", RedFlagsJSON: "[]",
+	}
+	require.NoError(t, gdb.Create(&ch).Error)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/admin/channels/%d/probe", ch.ID), bytes.NewBufferString(`{"suite":"panda","force":true,"async":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusAccepted, w.Code)
+
+	var accepted struct {
+		JobID  string `json:"jobId"`
+		Status string `json:"status"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &accepted))
+	require.NotEmpty(t, accepted.JobID)
+	assert.Equal(t, "running", accepted.Status)
+
+	// Poll until goroutine finishes (source disabled -> error status with HTTP 400)
+	require.Eventually(t, func() bool {
+		pw := httptest.NewRecorder()
+		preq := httptest.NewRequest(http.MethodGet, "/api/admin/probe-jobs/"+accepted.JobID, nil)
+		preq.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+		router.ServeHTTP(pw, preq)
+		if pw.Code != http.StatusOK {
+			return false
+		}
+		var jobResp struct {
+			Status       string `json:"status"`
+			ErrorMessage string `json:"errorMessage"`
+		}
+		if err := json.Unmarshal(pw.Body.Bytes(), &jobResp); err != nil {
+			return false
+		}
+		return jobResp.Status == "error" && jobResp.ErrorMessage != ""
+	}, 2*time.Second, 20*time.Millisecond)
+}

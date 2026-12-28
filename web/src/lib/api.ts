@@ -132,21 +132,41 @@ export const hubApi = {
     token: string,
     id: number,
     suite: 'candy' | 'panda',
-    force = true
+    force = true,
+    async = true
   ) {
     return requestJson<{
-      runUid: string
+      jobId?: string
+      status?: 'running' | 'done' | 'error'
+      runUid?: string
       suite: string
-      verdict: string
-      totalScore: number
-      reasoningTokens: number
-      responseModel: string
+      verdict?: string
+      totalScore?: number
+      reasoningTokens?: number
+      responseModel?: string
       errorMessage?: string
     }>(
       `/api/admin/channels/${id}/probe`,
-      { method: 'POST', body: JSON.stringify({ suite, force }) },
+      { method: 'POST', body: JSON.stringify({ suite, force, async }) },
       token
     )
+  },
+
+  getProbeJob(token: string, jobId: string) {
+    return requestJson<{
+      jobId: string
+      channelId: number
+      suite: 'candy' | 'panda'
+      status: 'running' | 'done' | 'error'
+      httpStatus?: number
+      runUid?: string
+      verdict?: string
+      totalScore?: number
+      reasoningTokens?: number
+      responseModel?: string
+      errorMessage?: string
+      elapsedMs: number
+    }>(`/api/admin/probe-jobs/${encodeURIComponent(jobId)}`, { method: 'GET' }, token)
   },
 
   issueEmbedToken(token: string, ttlSeconds = 600, signal?: AbortSignal) {

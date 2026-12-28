@@ -706,19 +706,69 @@ export function App() {
 
     setProbingTarget({ channelId, suite })
     setActionBanner(null)
+    const suiteLabel = suite === 'panda' ? 'SVG 创作' : '糖果答题'
     try {
       if (isLiveBackend && adminToken) {
         const res = await hubApi.triggerChannelProbe(
           adminToken,
           channelId,
           suite,
+          true,
           true
         )
+
+        if (res.jobId && res.status === 'running') {
+          setActionBanner({
+            type: 'ok',
+            text: `已在后台启动 ${channel.name}（${suiteLabel}）探测，正在等待上游完成...`,
+          })
+          const startedAt = Date.now()
+          const maxWaitMs = 420_000
+          let finalJob: Awaited<ReturnType<typeof hubApi.getProbeJob>> | null =
+            null
+          while (Date.now() - startedAt < maxWaitMs) {
+            await new Promise((r) => setTimeout(r, 2000))
+            const job = await hubApi.getProbeJob(adminToken, res.jobId)
+            if (job.status === 'running') {
+              const sec = Math.max(1, Math.round(job.elapsedMs / 1000))
+              setActionBanner({
+                type: 'ok',
+                text: `正在后台执行 ${channel.name}（${suiteLabel}）探测，已耗时 ${sec}s...`,
+              })
+              continue
+            }
+            finalJob = job
+            break
+          }
+          await loadLiveAdmin(adminToken)
+          await loadLivePublic(adminToken)
+
+          if (!finalJob) {
+            setActionBanner({
+              type: 'err',
+              text: `${channel.name}（${suiteLabel}）探测仍在后台运行，请稍后刷新「探测流水」查看完整记录`,
+            })
+            return
+          }
+          if (finalJob.status === 'error') {
+            setActionBanner({
+              type: 'err',
+              text: `${channel.name}（${suiteLabel}）触发失败：${finalJob.errorMessage || '未知错误'}`,
+            })
+            return
+          }
+          setActionBanner({
+            type: finalJob.verdict === 'pass' ? 'ok' : 'err',
+            text: `${channel.name}（${suiteLabel}）完成：判定 ${finalJob.verdict} · 得分 ${finalJob.totalScore ?? 0} · 思考 ${finalJob.reasoningTokens ?? 0} tok${finalJob.errorMessage ? ` · ${finalJob.errorMessage}` : ''}`,
+          })
+          return
+        }
+
         await loadLiveAdmin(adminToken)
         await loadLivePublic(adminToken)
         setActionBanner({
           type: res.verdict === 'pass' ? 'ok' : 'err',
-          text: `${channel.name}（${suite === 'panda' ? 'SVG 创作' : '糖果答题'}）完成：判定 ${res.verdict} · 得分 ${res.totalScore} · 思考 ${res.reasoningTokens} tok${res.errorMessage ? ` · ${res.errorMessage}` : ''}`,
+          text: `${channel.name}（${suiteLabel}）完成：判定 ${res.verdict} · 得分 ${res.totalScore ?? 0} · 思考 ${res.reasoningTokens ?? 0} tok${res.errorMessage ? ` · ${res.errorMessage}` : ''}`,
         })
         return
       }
@@ -726,6 +776,9 @@ export function App() {
       const newRun = generateSimulatedChannelProbe(group, channel, suite)
       setProbeRuns((prev) => [newRun, ...prev])
     } catch (err) {
+      if (isLiveBackend && adminToken) {
+        void loadLiveAdmin(adminToken)
+      }
       setActionBanner({
         type: 'err',
         text: `触发探测失败：${err instanceof Error ? err.message : String(err)}`,

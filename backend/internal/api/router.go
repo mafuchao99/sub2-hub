@@ -44,6 +44,7 @@ func NewRouter(
 		admin.PUT("/groups/:id/policy", adminHandler.UpdateGroupPolicy)
 		admin.PATCH("/channels/:id", adminHandler.UpdateChannel)
 		admin.POST("/channels/:id/probe", adminHandler.TriggerChannelProbe)
+		admin.GET("/probe-jobs/:jobId", adminHandler.GetProbeJob)
 		admin.POST("/virtual-lines", adminHandler.UpsertVirtualLine)
 		admin.PATCH("/virtual-lines/:id", adminHandler.PatchVirtualLine)
 		admin.GET("/vision-judge", adminHandler.GetVisionJudge)

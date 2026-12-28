@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -24,6 +27,22 @@ import (
 	"sub2-hub/internal/sub2"
 )
 
+type manualProbeJob struct {
+	JobID           string     `json:"jobId"`
+	ChannelID       uint       `json:"channelId"`
+	Suite           string     `json:"suite"`
+	Status          string     `json:"status"` // "running" | "done" | "error"
+	HTTPStatus      int        `json:"httpStatus,omitempty"`
+	RunUID          string     `json:"runUid,omitempty"`
+	Verdict         string     `json:"verdict,omitempty"`
+	TotalScore      float64    `json:"totalScore,omitempty"`
+	ReasoningTokens int        `json:"reasoningTokens,omitempty"`
+	ResponseModel   string     `json:"responseModel,omitempty"`
+	ErrorMessage    string     `json:"errorMessage,omitempty"`
+	StartedAt       time.Time  `json:"startedAt"`
+	FinishedAt      *time.Time `json:"finishedAt,omitempty"`
+}
+
 type AdminHandler struct {
 	cfg        *config.Config
 	db         *gorm.DB
@@ -32,6 +51,9 @@ type AdminHandler struct {
 	syncSvc    *service.SyncService
 	runner     *service.ProbeRunner
 	aggregator *service.AggregatorService
+
+	jobsMu     sync.Mutex
+	manualJobs map[string]*manualProbeJob
 }
 
 func NewAdminHandler(
@@ -51,6 +73,7 @@ func NewAdminHandler(
 		syncSvc:    syncSvc,
 		runner:     runner,
 		aggregator: aggregator,
+		manualJobs: make(map[string]*manualProbeJob),
 	}
 }
 
@@ -669,11 +692,82 @@ func (h *AdminHandler) TriggerChannelProbe(c *gin.Context) {
 	var req struct {
 		Suite string `json:"suite"`
 		Force bool   `json:"force"`
+		Async bool   `json:"async"`
 	}
 	_ = c.ShouldBindJSON(&req)
 	suite := strings.TrimSpace(req.Suite)
 	if suite == "" {
 		suite = "candy"
+	}
+	if suite != "candy" && suite != "panda" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("unsupported probe suite %q", suite)})
+		return
+	}
+
+	if req.Async {
+		var ch model.ChannelConfig
+		if err := h.db.WithContext(c.Request.Context()).First(&ch, id).Error; err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"error": "channel not found"})
+			return
+		}
+		jobID := newManualJobID()
+		now := time.Now().UTC()
+		job := &manualProbeJob{
+			JobID:     jobID,
+			ChannelID: id,
+			Suite:     suite,
+			Status:    "running",
+			StartedAt: now,
+		}
+		h.jobsMu.Lock()
+		h.pruneManualJobsLocked(now)
+		h.manualJobs[jobID] = job
+		h.jobsMu.Unlock()
+
+		// Detach from HTTP request cancellation so reverse proxies (Nginx/Cloudflare 60s-100s timeout)
+		// never abort an in-flight long streaming SVG probe or drop its DB record.
+		bgCtx := context.WithoutCancel(c.Request.Context())
+		go func() {
+			run, runErr := h.runner.RunChannelProbe(bgCtx, id, suite, req.Force)
+			doneAt := time.Now().UTC()
+			h.jobsMu.Lock()
+			defer h.jobsMu.Unlock()
+			j, ok := h.manualJobs[jobID]
+			if !ok {
+				return
+			}
+			j.FinishedAt = &doneAt
+			if runErr != nil {
+				j.Status = "error"
+				j.ErrorMessage = runErr.Error()
+				switch {
+				case errors.Is(runErr, service.ErrProbeInFlight):
+					j.HTTPStatus = http.StatusConflict
+				case errors.Is(runErr, service.ErrProbeSkipped):
+					j.HTTPStatus = http.StatusBadRequest
+				default:
+					j.HTTPStatus = http.StatusBadGateway
+				}
+				return
+			}
+			j.Status = "done"
+			j.HTTPStatus = http.StatusOK
+			j.RunUID = run.RunUID
+			j.Verdict = run.Verdict
+			j.TotalScore = run.TotalScore
+			j.ReasoningTokens = run.ReasoningTokens
+			j.ResponseModel = run.ResponseModel
+			j.ErrorMessage = run.ErrorMessage
+		}()
+
+		c.JSON(http.StatusAccepted, gin.H{
+			"jobId":     jobID,
+			"status":    "running",
+			"channelId": id,
+			"suite":     suite,
+			"startedAt": now,
+		})
+		return
 	}
 
 	run, err := h.runner.RunChannelProbe(c.Request.Context(), id, suite, req.Force)
@@ -698,6 +792,59 @@ func (h *AdminHandler) TriggerChannelProbe(c *gin.Context) {
 		"responseModel":   run.ResponseModel,
 		"errorMessage":    run.ErrorMessage,
 	})
+}
+
+func (h *AdminHandler) GetProbeJob(c *gin.Context) {
+	jobID := strings.TrimSpace(c.Param("jobId"))
+	if jobID == "" || len(jobID) > 64 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid job id"})
+		return
+	}
+	h.jobsMu.Lock()
+	job, ok := h.manualJobs[jobID]
+	var snap manualProbeJob
+	if ok {
+		snap = *job
+	}
+	h.jobsMu.Unlock()
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "probe job not found or expired"})
+		return
+	}
+	elapsed := time.Since(snap.StartedAt)
+	if snap.FinishedAt != nil {
+		elapsed = snap.FinishedAt.Sub(snap.StartedAt)
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"jobId":           snap.JobID,
+		"channelId":       snap.ChannelID,
+		"suite":           snap.Suite,
+		"status":          snap.Status,
+		"httpStatus":      snap.HTTPStatus,
+		"runUid":          snap.RunUID,
+		"verdict":         snap.Verdict,
+		"totalScore":      snap.TotalScore,
+		"reasoningTokens": snap.ReasoningTokens,
+		"responseModel":   snap.ResponseModel,
+		"errorMessage":    snap.ErrorMessage,
+		"startedAt":       snap.StartedAt,
+		"finishedAt":      snap.FinishedAt,
+		"elapsedMs":       elapsed.Milliseconds(),
+	})
+}
+
+func (h *AdminHandler) pruneManualJobsLocked(now time.Time) {
+	for id, j := range h.manualJobs {
+		if j.FinishedAt != nil && now.Sub(*j.FinishedAt) > 15*time.Minute {
+			delete(h.manualJobs, id)
+		}
+	}
+}
+
+func newManualJobID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return "mj_" + hex.EncodeToString(b)
 }
 
 func (h *AdminHandler) UpsertVirtualLine(c *gin.Context) {

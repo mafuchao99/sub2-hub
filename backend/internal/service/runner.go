@@ -219,13 +219,19 @@ func (r *ProbeRunner) RunChannelProbeWithGuard(
 		return nil, err
 	}
 
-	if err := r.updateChannelRollingState(ctx, ch.ID, policy.TargetModel); err != nil {
+	persistCtx, persistCancel := persistContext(ctx)
+	defer persistCancel()
+	if err := r.updateChannelRollingState(persistCtx, ch.ID, policy.TargetModel); err != nil {
 		return run, fmt.Errorf("update channel rolling status: %w", err)
 	}
 	if r.aggregator != nil {
 		r.aggregator.InvalidateCache()
 	}
 	return run, nil
+}
+
+func persistContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 }
 
 func (r *ProbeRunner) runCandyProbe(
@@ -319,7 +325,9 @@ func (r *ProbeRunner) runCandyProbe(
 		run.SnapshotJSON = string(snap)
 	}
 
-	if err := r.db.WithContext(ctx).Create(run).Error; err != nil {
+	persistCtx, persistCancel := persistContext(ctx)
+	defer persistCancel()
+	if err := r.db.WithContext(persistCtx).Create(run).Error; err != nil {
 		return nil, fmt.Errorf("persist candy probe run: %w", err)
 	}
 	return run, nil
@@ -505,7 +513,9 @@ func (r *ProbeRunner) runPandaProbe(
 			},
 		})
 		run.SnapshotJSON = string(snap)
-		err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		persistCtx, persistCancel := persistContext(ctx)
+		defer persistCancel()
+		err = r.db.WithContext(persistCtx).Transaction(func(tx *gorm.DB) error {
 			if err := tx.Create(run).Error; err != nil {
 				return err
 			}
@@ -689,7 +699,9 @@ func (r *ProbeRunner) runPandaProbe(
 	run.SnapshotJSON = string(snap)
 	checksBytes, _ := json.Marshal(checks)
 
-	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	persistCtx, persistCancel := persistContext(ctx)
+	defer persistCancel()
+	err = r.db.WithContext(persistCtx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(run).Error; err != nil {
 			return err
 		}

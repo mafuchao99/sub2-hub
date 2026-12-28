@@ -59,8 +59,12 @@ func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResul
 
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		policyByGroupID := make(map[int64]model.Sub2GroupPolicy, len(groups))
+		seenGroups := make(map[int64]struct{}, len(groups))
 
 		for _, g := range groups {
+			seenGroups[g.ID] = struct{}{}
+			gStatus := normalizeSub2Status(g.Status)
+
 			var existing model.Sub2GroupPolicy
 			findErr := tx.Where("source_id = ? AND sub2_group_id = ?", src.ID, g.ID).First(&existing).Error
 			if errors.Is(findErr, gorm.ErrRecordNotFound) {
@@ -74,6 +78,7 @@ func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResul
 					GroupName:            g.Name,
 					DisplayAlias:         g.Name,
 					Platform:             g.Platform,
+					Sub2Status:           gStatus,
 					DefaultMappedModel:   g.DefaultMappedModel,
 					TargetModel:          targetModel,
 					APIMode:              "responses",
@@ -93,7 +98,7 @@ func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResul
 					NewChannelPolicy:     "manual", // Safe default: zero unexpected upstream spend until opted in
 					ExcludeKeywordsJSON:  `["测试","兜底","mini"]`,
 					NewAPIChannelIDsJSON: `[]`,
-					Enabled:              true,
+					Enabled:              strings.EqualFold(gStatus, "active"),
 				}
 				if err := tx.Create(&policy).Error; err != nil {
 					return err
@@ -105,6 +110,7 @@ func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResul
 				updates := map[string]any{
 					"group_name":           g.Name,
 					"platform":             g.Platform,
+					"sub2_status":          gStatus,
 					"default_mapped_model": g.DefaultMappedModel,
 				}
 				if err := tx.Model(&existing).Updates(updates).Error; err != nil {
@@ -112,8 +118,23 @@ func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResul
 				}
 				existing.GroupName = g.Name
 				existing.Platform = g.Platform
+				existing.Sub2Status = gStatus
 				existing.DefaultMappedModel = g.DefaultMappedModel
 				policyByGroupID[g.ID] = existing
+			}
+		}
+
+		// Mark groups deleted from sub2api as removed and disable auto-probing (preserve historical runs).
+		var allPolicies []model.Sub2GroupPolicy
+		if err := tx.Where("source_id = ?", src.ID).Find(&allPolicies).Error; err != nil {
+			return err
+		}
+		for _, p := range allPolicies {
+			if _, ok := seenGroups[p.Sub2GroupID]; !ok {
+				_ = tx.Model(&p).Updates(map[string]any{
+					"sub2_status": "removed",
+					"enabled":     false,
+				}).Error
 			}
 		}
 
@@ -122,6 +143,7 @@ func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResul
 		for _, a := range accounts {
 			seen[fmt.Sprintf("%d:%d", a.GroupID, a.AccountID)] = struct{}{}
 			policy := policyByGroupID[a.GroupID]
+			aStatus := normalizeSub2Status(a.Status)
 
 			var existing model.ChannelConfig
 			findErr := tx.Where(
@@ -133,7 +155,7 @@ func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResul
 				autoEnable := policy.NewChannelPolicy == "auto" &&
 					sub2.IsDirectAPIKeyType(a.AccountType) &&
 					a.Schedulable &&
-					strings.EqualFold(a.Status, "active")
+					strings.EqualFold(aStatus, "active")
 
 				ch := model.ChannelConfig{
 					SourceID:           src.ID,
@@ -144,7 +166,7 @@ func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResul
 					BaseURLDisplay:     a.BaseURLDisplay,
 					ProxyLabel:         a.ProxyLabel,
 					ModelMappingHint:   a.ModelMappingHint,
-					Sub2Status:         a.Status,
+					Sub2Status:         aStatus,
 					Sub2Schedulable:    a.Schedulable,
 					Weight:             50,
 					ProbeEnabled:       autoEnable,
@@ -164,7 +186,7 @@ func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResul
 					"base_url_display":   a.BaseURLDisplay,
 					"proxy_label":        a.ProxyLabel,
 					"model_mapping_hint": a.ModelMappingHint,
-					"sub2_status":        a.Status,
+					"sub2_status":        aStatus,
 					"sub2_schedulable":   a.Schedulable,
 				}).Error; err != nil {
 					return err
@@ -204,26 +226,37 @@ func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResul
 	}, nil
 }
 
+func normalizeSub2Status(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return "active"
+	}
+	return s
+}
+
 // ChannelSkipReason returns an empty string if the channel should be probed,
 // or a human-readable explanation if skipped (0 token cost).
 func ChannelSkipReason(policy model.Sub2GroupPolicy, ch model.ChannelConfig) string {
-	if !ch.ProbeEnabled {
-		return "已手动关闭（不测试 · 0 消耗）"
+	if strings.EqualFold(policy.Sub2Status, "removed") {
+		return "分组已在 sub2api 中删除"
 	}
-	if ch.Sub2Status == "removed" {
-		return "已在 sub2api 分组中移除"
+	if strings.EqualFold(ch.Sub2Status, "removed") {
+		return "已在 sub2api 中删除或移出分组"
 	}
 	if policy.OnlyAPIKey && !sub2.IsDirectAPIKeyType(ch.AccountType) {
-		return "分组规则过滤：跳过非 apikey 类型账号"
+		return "非 apikey 账号（规则跳过）"
 	}
 	if policy.OnlySchedulable && (!ch.Sub2Schedulable || !strings.EqualFold(ch.Sub2Status, "active")) {
-		return "分组规则过滤：sub2 中已暂停或非活跃状态"
+		return "sub2 中已停用或不可调度"
 	}
 	for _, kw := range ParseStringSliceJSON(policy.ExcludeKeywordsJSON) {
 		kw = strings.TrimSpace(kw)
 		if kw != "" && strings.Contains(strings.ToLower(ch.Name), strings.ToLower(kw)) {
-			return fmt.Sprintf("分组规则过滤：命中排除词「%s」", kw)
+			return fmt.Sprintf("命中排除词「%s」", kw)
 		}
+	}
+	if !ch.ProbeEnabled {
+		return "未开启探测（0 消耗）"
 	}
 	return ""
 }

@@ -28,6 +28,7 @@ type Sub2GroupPolicy struct {
 	GroupName              string     `gorm:"size:120;not null" json:"group_name"`
 	DisplayAlias           string     `gorm:"size:120;not null" json:"display_alias"`
 	Platform               string     `gorm:"size:50;not null" json:"platform"`
+	Sub2Status             string     `gorm:"size:32;not null;default:'active'" json:"sub2_status"` // active | inactive | disabled | removed
 	DefaultMappedModel     string     `gorm:"size:120" json:"default_mapped_model"`
 	TargetModel            string     `gorm:"size:120;not null" json:"target_model"`
 	APIMode                string     `gorm:"size:32;not null" json:"api_mode"`          // "responses" | "chat_completions"

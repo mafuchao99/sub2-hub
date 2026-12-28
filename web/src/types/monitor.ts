@@ -120,6 +120,7 @@ export interface UpstreamChannel {
   baseUrl: string
   proxyLabel: string
   modelMappingHint?: string
+  sub2Status?: string
   sub2Schedulable: boolean
   weight: number
   probeEnabled: boolean
@@ -144,6 +145,7 @@ export interface Sub2Group {
   groupName: string
   displayAlias: string
   platform: 'openai'
+  sub2Status?: string
   enabled?: boolean
   probeConfig: GroupProbeConfig
   newapiChannelIds: number[]

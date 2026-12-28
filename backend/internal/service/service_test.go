@@ -1351,3 +1351,60 @@ func TestSchedulerQueuedJobAbortsOnConfigChangeWindowExitAndFixedExpiry(t *testi
 	gdb.Model(&model.ProbeRun{}).Where("channel_id = ? AND suite = ?", combinedJob.ChannelID, "panda").Count(&pandaRunsG)
 	assert.Equal(t, int64(1), pandaRunsG)
 }
+
+func TestSyncMarksDeletedGroupsAndChannelsAsRemoved(t *testing.T) {
+	gdb, err := db.Open(&config.Config{
+		DatabaseDriver: "sqlite",
+		DatabaseDSN:    ":memory:",
+	})
+	require.NoError(t, err)
+	cipher := crypto.NewCipher("unit-test-key-32-bytes-minimum!!")
+	encDSN, err := cipher.Encrypt("postgres://sub2_ro:secret@sub2api-postgres:5432/sub2api")
+	require.NoError(t, err)
+
+	src := model.Sub2Source{Name: "s1", BaseURL: "http://sub2", ReadonlyPGDSNEnc: encDSN, Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+
+	fakeReader := &fakeSub2Reader{
+		groups: []sub2.GroupMeta{
+			{ID: 1, Name: "group-active", Platform: "openai", Status: "active"},
+			{ID: 2, Name: "group-inactive", Platform: "openai", Status: "inactive"},
+		},
+		accounts: []sub2.AccountMeta{
+			{AccountID: 10, GroupID: 1, Name: "acc-keep", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true},
+			{AccountID: 11, GroupID: 1, Name: "acc-del", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true},
+		},
+	}
+
+	syncSvc := NewSyncService(gdb, cipher, fakeReader)
+	_, err = syncSvc.SyncSource(context.Background(), src.ID)
+	require.NoError(t, err)
+
+	var p1, p2 model.Sub2GroupPolicy
+	require.NoError(t, gdb.Where("sub2_group_id = ?", 1).First(&p1).Error)
+	require.NoError(t, gdb.Where("sub2_group_id = ?", 2).First(&p2).Error)
+	assert.Equal(t, "active", p1.Sub2Status)
+	assert.True(t, p1.Enabled)
+	assert.Equal(t, "inactive", p2.Sub2Status)
+	assert.False(t, p2.Enabled)
+
+	// Now simulate deleting group 2 and account 11 in sub2api.
+	fakeReader.groups = []sub2.GroupMeta{
+		{ID: 1, Name: "group-active", Platform: "openai", Status: "active"},
+	}
+	fakeReader.accounts = []sub2.AccountMeta{
+		{AccountID: 10, GroupID: 1, Name: "acc-keep", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true},
+	}
+	_, err = syncSvc.SyncSource(context.Background(), src.ID)
+	require.NoError(t, err)
+
+	require.NoError(t, gdb.Where("sub2_group_id = ?", 2).First(&p2).Error)
+	assert.Equal(t, "removed", p2.Sub2Status)
+	assert.False(t, p2.Enabled)
+
+	var chDel model.ChannelConfig
+	require.NoError(t, gdb.Where("sub2_account_id = ?", 11).First(&chDel).Error)
+	assert.Equal(t, "removed", chDel.Sub2Status)
+	assert.False(t, chDel.Sub2Schedulable)
+	assert.Contains(t, ChannelSkipReason(p1, chDel), "删除或移出")
+}

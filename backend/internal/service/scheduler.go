@@ -211,7 +211,7 @@ func (s *Scheduler) isJobStillAuthorized(ctx context.Context, guard *probeSchedu
 		return false
 	}
 	var policy model.Sub2GroupPolicy
-	if err := s.db.WithContext(ctx).First(&policy, guard.PolicyID).Error; err != nil || !policy.Enabled {
+	if err := s.db.WithContext(ctx).First(&policy, guard.PolicyID).Error; err != nil || !policy.Enabled || strings.EqualFold(policy.Sub2Status, "removed") {
 		return false
 	}
 	var src model.Sub2Source
@@ -450,7 +450,7 @@ func (s *Scheduler) evaluateDueProbes(ctx context.Context, nowUTC time.Time) {
 
 	var policies []model.Sub2GroupPolicy
 	if err := s.db.WithContext(ctx).
-		Where("enabled = ? AND source_id IN ?", true, enabledSourceIDs).
+		Where("enabled = ? AND COALESCE(sub2_status, 'active') != ? AND source_id IN ?", true, "removed", enabledSourceIDs).
 		Find(&policies).Error; err != nil {
 		log.Printf("[scheduler] list group policies failed: %v", err)
 		return
@@ -814,6 +814,11 @@ func (s *Scheduler) selectPandaChannels(policy model.Sub2GroupPolicy, eligible [
 		fallbacks = append(fallbacks, ch.ID)
 	}
 	return targets, fallbacks
+}
+
+// SyncEnabledSources triggers an immediate read-only metadata sync across all enabled sub2 sources.
+func (s *Scheduler) SyncEnabledSources(ctx context.Context) {
+	s.syncEnabledSources(ctx)
 }
 
 func (s *Scheduler) syncEnabledSources(ctx context.Context) {

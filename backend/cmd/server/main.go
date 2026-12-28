@@ -56,6 +56,7 @@ func main() {
 	defer stop()
 
 	scheduler.Start(rootCtx)
+	go scheduler.SyncEnabledSources(rootCtx)
 
 	publicHandler := api.NewPublicHandler(aggregator)
 	adminHandler := api.NewAdminHandler(cfg, gdb, cipher, sub2Reader, syncSvc, runner, aggregator)

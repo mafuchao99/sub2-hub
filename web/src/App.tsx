@@ -717,7 +717,7 @@ export function App() {
     <div className='bg-surface min-h-screen transition-colors'>
       {!simulateEmbedded ? (
         <header className='bg-card-surface/90 sticky top-0 z-40 border-b backdrop-blur-md'>
-          <div className='mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-2.5 lg:px-6'>
+          <div className='mx-auto flex max-w-[1400px] flex-wrap items-center justify-between gap-3 px-4 py-2.5 lg:px-6'>
             <div className='flex items-center gap-2.5'>
               <div className='flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-600 text-white shadow-xs'>
                 <ShieldCheck className='h-4 w-4' />

@@ -320,3 +320,105 @@ func TestEmbedTokenFlowAndAdminArtworkEndpoint(t *testing.T) {
 	}
 	assert.True(t, foundLegacy)
 }
+
+func TestOverviewExcludesRemovedGroupsAndChannelsAndExposesSub2Status(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{
+		DatabaseDriver:        "sqlite",
+		DatabaseDSN:           ":memory:",
+		AdminToken:            "test-admin-token-123456",
+		EmbedSecret:           "test-embed-secret-123456",
+		EncryptionKey:         "test-encryption-key-32-bytes!!!!",
+		RequireEmbedToken:     false,
+		AllowedFrameAncestors: "'self'",
+		Location:              time.UTC,
+	}
+	gdb, err := db.Open(cfg)
+	require.NoError(t, err)
+	cipher := crypto.NewCipher(cfg.EncryptionKey)
+	reader := sub2.NewPGReader()
+	t.Cleanup(reader.Close)
+
+	syncSvc := service.NewSyncService(gdb, cipher, reader)
+	agg := service.NewAggregatorService(gdb, cfg.Location)
+	runner := service.NewProbeRunner(gdb, cipher, reader, probe.NewOpenAIClient(5*time.Second), nil, nil, 2)
+	router := NewRouter(cfg, NewPublicHandler(agg), NewAdminHandler(cfg, gdb, cipher, reader, syncSvc, runner, agg), nil)
+
+	src := model.Sub2Source{Name: "s1", Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+
+	activePolicy := model.Sub2GroupPolicy{
+		SourceID: src.ID, Sub2GroupID: 10, GroupName: "g-active", DisplayAlias: "Active Group",
+		Platform: "openai", Sub2Status: "active", TargetModel: "gpt-6.3-astra", APIMode: "responses",
+		ReasoningEffort: "high", MinReasoningTokens: 80, ScheduleMode: "window", IntervalMinutes: 30,
+		WindowStart: "09:00", WindowEnd: "23:00", FixedTimesJSON: "[]", EnablePandaProbe: true,
+		PandaIntervalMinutes: 120, PandaSampleMode: "rotate", OnlyAPIKey: true, OnlySchedulable: true,
+		NewChannelPolicy: "manual", ExcludeKeywordsJSON: "[]", NewAPIChannelIDsJSON: "[]", Enabled: true,
+	}
+	inactivePolicy := activePolicy
+	inactivePolicy.Sub2GroupID = 11
+	inactivePolicy.GroupName = "g-inactive"
+	inactivePolicy.DisplayAlias = "Inactive Group"
+	inactivePolicy.Sub2Status = "inactive"
+	inactivePolicy.Enabled = false
+
+	removedPolicy := activePolicy
+	removedPolicy.Sub2GroupID = 12
+	removedPolicy.GroupName = "g-removed"
+	removedPolicy.DisplayAlias = "Removed Group"
+	removedPolicy.Sub2Status = "removed"
+	removedPolicy.Enabled = false
+
+	require.NoError(t, gdb.Create(&activePolicy).Error)
+	require.NoError(t, gdb.Create(&inactivePolicy).Error)
+	require.NoError(t, gdb.Create(&removedPolicy).Error)
+
+	require.NoError(t, gdb.Create(&model.ChannelConfig{
+		SourceID: src.ID, Sub2GroupID: 10, Sub2AccountID: 101, Name: "keep-ch",
+		AccountType: "apikey", BaseURLDisplay: "https://api.example.com", ProxyLabel: "直连",
+		Sub2Status: "active", Sub2Schedulable: true, Weight: 50, ProbeEnabled: true,
+		LastStatus: "healthy", RedFlagsJSON: "[]",
+	}).Error)
+	require.NoError(t, gdb.Create(&model.ChannelConfig{
+		SourceID: src.ID, Sub2GroupID: 10, Sub2AccountID: 102, Name: "deleted-ch",
+		AccountType: "apikey", BaseURLDisplay: "https://deleted.example.com", ProxyLabel: "直连",
+		Sub2Status: "removed", Sub2Schedulable: false, Weight: 50, ProbeEnabled: false,
+		LastStatus: "skipped", RedFlagsJSON: "[]",
+	}).Error)
+	require.NoError(t, gdb.Create(&model.ChannelConfig{
+		SourceID: src.ID, Sub2GroupID: 10, Sub2AccountID: 103, Name: "oauth-ch",
+		AccountType: "oauth", BaseURLDisplay: "oauth://openai", ProxyLabel: "直连",
+		Sub2Status: "active", Sub2Schedulable: true, Weight: 50, ProbeEnabled: false,
+		LastStatus: "skipped", RedFlagsJSON: "[]",
+	}).Error)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/admin/overview", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var resp struct {
+		Groups []struct {
+			Sub2GroupID int64  `json:"sub2GroupId"`
+			Sub2Status  string `json:"sub2Status"`
+			Channels    []struct {
+				Sub2AccountID int64  `json:"sub2AccountId"`
+				Sub2Status    string `json:"sub2Status"`
+				SkipReason    string `json:"skipReason"`
+			} `json:"channels"`
+		} `json:"groups"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Len(t, resp.Groups, 2, "removed group must be hidden from admin overview")
+	assert.Equal(t, int64(10), resp.Groups[0].Sub2GroupID)
+	assert.Equal(t, "active", resp.Groups[0].Sub2Status)
+	assert.Equal(t, int64(11), resp.Groups[1].Sub2GroupID)
+	assert.Equal(t, "inactive", resp.Groups[1].Sub2Status)
+
+	require.Len(t, resp.Groups[0].Channels, 2, "removed channel must be hidden from admin overview")
+	assert.Equal(t, int64(101), resp.Groups[0].Channels[0].Sub2AccountID)
+	assert.Empty(t, resp.Groups[0].Channels[0].SkipReason)
+	assert.Equal(t, int64(103), resp.Groups[0].Channels[1].Sub2AccountID)
+	assert.Contains(t, resp.Groups[0].Channels[1].SkipReason, "非 apikey")
+}

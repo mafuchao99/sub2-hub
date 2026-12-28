@@ -239,7 +239,7 @@ func (a *AggregatorService) BuildPublicLines(ctx context.Context, includeHidden 
 			} else {
 				policy, ok = policyByGroup[b.Sub2GroupID]
 			}
-			if !ok || !enabledSources[policy.SourceID] {
+			if !ok || !enabledSources[policy.SourceID] || strings.EqualFold(policy.Sub2Status, "removed") {
 				continue
 			}
 			groupChannels := channelsByGroupKey[fmt.Sprintf("%d:%d", policy.SourceID, policy.Sub2GroupID)]

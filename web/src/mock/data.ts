@@ -773,8 +773,11 @@ export function getChannelSkipReason(
   group: Sub2Group,
   channel: UpstreamChannel
 ): string | null {
-  if (!channel.probeEnabled) {
-    return '已手动关闭（不测试 · 0 消耗）'
+  if ((group.sub2Status ?? 'active').toLowerCase() === 'removed') {
+    return '分组已在 sub2api 中删除'
+  }
+  if ((channel.sub2Status ?? 'active').toLowerCase() === 'removed') {
+    return '已在 sub2api 中删除或移出分组'
   }
   const rules = group.probeConfig.filterRules
   const isApiKey =
@@ -782,17 +785,24 @@ export function getChannelSkipReason(
     channel.accountType === 'api_key' ||
     channel.accountType === 'upstream'
   if (rules.onlyApiKey && !isApiKey) {
-    return '分组规则过滤：跳过非 apikey 类型账号'
+    return '非 apikey 账号（规则跳过）'
   }
-  if (rules.onlySchedulable && !channel.sub2Schedulable) {
-    return '分组规则过滤：sub2 中已暂停调度'
+  if (
+    rules.onlySchedulable &&
+    (!channel.sub2Schedulable ||
+      (channel.sub2Status ?? 'active').toLowerCase() !== 'active')
+  ) {
+    return 'sub2 中已停用或不可调度'
   }
   const matchedKw = rules.excludeKeywords.find(
     (kw) =>
       kw.trim() && channel.name.toLowerCase().includes(kw.trim().toLowerCase())
   )
   if (matchedKw) {
-    return `分组规则过滤：命中排除词「${matchedKw}」`
+    return `命中排除词「${matchedKw}」`
+  }
+  if (!channel.probeEnabled) {
+    return '未开启探测（0 消耗）'
   }
   return null
 }

@@ -99,8 +99,19 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 		policyMap[fmt.Sprintf("%d:%d", p.SourceID, p.Sub2GroupID)] = p
 	}
 	for _, ch := range channels {
+		// Hide soft-deleted / removed accounts from active management lists while preserving historical probe_runs.
+		if strings.EqualFold(ch.Sub2Status, "removed") {
+			continue
+		}
 		gk := fmt.Sprintf("%d:%d", ch.SourceID, ch.Sub2GroupID)
-		p := policyMap[gk]
+		p, ok := policyMap[gk]
+		if !ok || strings.EqualFold(p.Sub2Status, "removed") {
+			continue
+		}
+		chSub2Status := strings.ToLower(strings.TrimSpace(ch.Sub2Status))
+		if chSub2Status == "" {
+			chSub2Status = "active"
+		}
 		channelsByGroup[gk] = append(channelsByGroup[gk], gin.H{
 			"id":                 ch.ID,
 			"sub2AccountId":      ch.Sub2AccountID,
@@ -110,7 +121,7 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 			"baseUrl":            ch.BaseURLDisplay,
 			"proxyLabel":         ch.ProxyLabel,
 			"modelMappingHint":   ch.ModelMappingHint,
-			"sub2Status":         ch.Sub2Status,
+			"sub2Status":         chSub2Status,
 			"sub2Schedulable":    ch.Sub2Schedulable,
 			"weight":             ch.Weight,
 			"probeEnabled":       ch.ProbeEnabled,
@@ -134,9 +145,17 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 
 	groupDTOs := make([]gin.H, 0, len(policies))
 	for _, p := range policies {
+		// Hide groups deleted from sub2api so they never clutter management or enterprise line aggregation.
+		if strings.EqualFold(p.Sub2Status, "removed") {
+			continue
+		}
 		chs := channelsByGroup[fmt.Sprintf("%d:%d", p.SourceID, p.Sub2GroupID)]
 		if chs == nil {
 			chs = []gin.H{}
+		}
+		pSub2Status := strings.ToLower(strings.TrimSpace(p.Sub2Status))
+		if pSub2Status == "" {
+			pSub2Status = "active"
 		}
 		groupDTOs = append(groupDTOs, gin.H{
 			"id":           p.ID,
@@ -146,6 +165,7 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 			"groupName":    p.GroupName,
 			"displayAlias": p.DisplayAlias,
 			"platform":     p.Platform,
+			"sub2Status":   pSub2Status,
 			"enabled":      p.Enabled,
 			"probeConfig": gin.H{
 				"targetModel":          p.TargetModel,
@@ -400,6 +420,7 @@ func (h *AdminHandler) SyncSource(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
+	h.aggregator.InvalidateCache()
 	c.JSON(http.StatusOK, res)
 }
 

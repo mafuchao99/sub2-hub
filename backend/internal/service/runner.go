@@ -272,6 +272,10 @@ func (r *ProbeRunner) runCandyProbe(
 		run.ErrorMessage = scrubbedErr
 		if resp != nil {
 			run.HTTPStatus = resp.HTTPStatus
+			run.ResponseModel = resp.ResponseModel
+			run.InputTokens = resp.InputTokens
+			run.OutputTokens = resp.OutputTokens
+			run.ReasoningTokens = resp.ReasoningTokens
 			run.TtftMs = resp.HeaderMs
 			run.TotalMs = resp.TotalMs
 		}
@@ -387,6 +391,10 @@ func (r *ProbeRunner) runPandaProbe(
 		run.ErrorMessage = scrubbedErr
 		if resp != nil {
 			run.HTTPStatus = resp.HTTPStatus
+			run.ResponseModel = resp.ResponseModel
+			run.InputTokens = resp.InputTokens
+			run.OutputTokens = resp.OutputTokens
+			run.ReasoningTokens = resp.ReasoningTokens
 			run.TtftMs = resp.HeaderMs
 			run.TotalMs = resp.TotalMs
 		}

@@ -159,6 +159,7 @@ func TestAuditAndSanitizePandaSVG(t *testing.T) {
 	assert.True(t, audit.Valid)
 	assert.True(t, audit.HasViewBox)
 	assert.GreaterOrEqual(t, audit.ElementsCount, 24)
+	assert.Contains(t, audit.SanitizedSVG, `xmlns="http://www.w3.org/2000/svg"`, "root svg must retain SVG xmlns for resvg/usvg rendering")
 	lower := strings.ToLower(audit.SanitizedSVG)
 	assert.NotContains(t, lower, "<script")
 	assert.NotContains(t, lower, "onload=")
@@ -166,6 +167,14 @@ func TestAuditAndSanitizePandaSVG(t *testing.T) {
 	assert.NotContains(t, lower, "foreignobject")
 	assert.NotContains(t, lower, "<image")
 	assert.NotContains(t, lower, "evil.example")
+
+	// Missing xmlns on root <svg> must be auto-injected, while foreign xmlns on child elements is stripped
+	noXMLNS := strings.Replace(sb.String(), `xmlns="http://www.w3.org/2000/svg"`, "", 1)
+	noXMLNS = strings.Replace(noXMLNS, `<rect `, `<rect xmlns="http://www.w3.org/1999/xhtml" `, 1)
+	auditInjected := AuditAndSanitizePandaSVG(noXMLNS, "stop")
+	assert.True(t, auditInjected.Valid)
+	assert.Contains(t, auditInjected.SanitizedSVG, `xmlns="http://www.w3.org/2000/svg"`)
+	assert.NotContains(t, auditInjected.SanitizedSVG, "xhtml")
 
 	// Tiny lazy SVG must fail complexity baseline
 	tiny := `<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="10"/></svg>`
@@ -393,5 +402,112 @@ func TestOpenAIClientErrorDetailsAndElapsedTiming(t *testing.T) {
 		require.Error(t, err)
 		require.NotNil(t, resp)
 		assert.GreaterOrEqual(t, resp.TotalMs, 40)
+	})
+
+	t.Run("responses sse returns immediately on response.completed even if stream stays open", func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			_, _ = fmt.Fprint(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.3-astra\"}}\n\n")
+			_, _ = fmt.Fprint(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"<svg viewBox=\\\"0 0 800 500\\\"></svg>\"}\n\n")
+			_, _ = fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"output_tokens\":500,\"output_tokens_details\":{\"reasoning_tokens\":200}}}}\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			// Simulate proxy keeping SSE stream open past completion without closing TCP/HTTP stream.
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+		}))
+		defer srv.Close()
+
+		client := NewOpenAIClient(2 * time.Second)
+		started := time.Now()
+		resp, err := client.Do(context.Background(), OpenAIRequest{
+			BaseURL: srv.URL,
+			APIKey:  "sk-test-1234567890",
+			APIMode: "responses",
+			Model:   "gpt-6.3-astra",
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.Less(t, time.Since(started), time.Second, "should not wait for EOF after response.completed")
+		assert.Equal(t, "gpt-6.3-astra", resp.ResponseModel)
+		assert.Equal(t, `<svg viewBox="0 0 800 500"></svg>`, resp.OutputText)
+		assert.Equal(t, 200, resp.ReasoningTokens)
+	})
+
+	t.Run("chat sse returns immediately on [DONE] even if stream stays open", func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			_, _ = fmt.Fprint(w, "data: {\"model\":\"gpt-5.4\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n")
+			_, _ = fmt.Fprint(w, "data: {\"model\":\"gpt-5.4\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20,\"completion_tokens_details\":{\"reasoning_tokens\":5}}}\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+		}))
+		defer srv.Close()
+
+		client := NewOpenAIClient(2 * time.Second)
+		started := time.Now()
+		resp, err := client.Do(context.Background(), OpenAIRequest{
+			BaseURL: srv.URL,
+			APIKey:  "sk-test-1234567890",
+			APIMode: "chat_completions",
+			Model:   "gpt-5.4",
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.Less(t, time.Since(started), time.Second, "should not wait for EOF after [DONE]")
+		assert.Equal(t, "ok", resp.OutputText)
+		assert.Equal(t, 5, resp.ReasoningTokens)
+	})
+
+	t.Run("mid-stream timeout preserves model and includes progress diagnostics", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			_, _ = fmt.Fprint(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-6.3-astra\"}}\n\n")
+			_, _ = fmt.Fprint(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"<svg viewBox=\\\"0 0 800 500\\\">\"}\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+		}))
+		defer srv.Close()
+
+		client := NewOpenAIClient(150 * time.Millisecond)
+		resp, err := client.Do(context.Background(), OpenAIRequest{
+			BaseURL: srv.URL,
+			APIKey:  "sk-test-1234567890",
+			APIMode: "responses",
+			Model:   "gpt-6.3-astra",
+		})
+		require.Error(t, err)
+		require.NotNil(t, resp)
+		assert.Equal(t, "gpt-6.3-astra", resp.ResponseModel)
+		assert.Contains(t, err.Error(), "timeout=150ms")
+		assert.Contains(t, err.Error(), "events=2")
+		assert.Contains(t, err.Error(), "text_chars=27")
+		assert.Contains(t, err.Error(), "last_event=response.output_text.delta")
 	})
 }

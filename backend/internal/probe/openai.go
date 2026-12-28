@@ -268,7 +268,7 @@ func (c *OpenAIClient) Do(ctx context.Context, req OpenAIRequest) (*OpenAIRespon
 	}
 
 	if isSSE {
-		parseErr := parseSSEStream(br, req.APIMode, out)
+		parseErr := parseSSEStream(br, req.APIMode, c.opts.Timeout, out)
 		out.TotalMs = int(time.Since(startedAt).Milliseconds())
 		if limited.exceeded {
 			return out, errors.New("upstream response exceeded 4 MiB limit")
@@ -441,12 +441,14 @@ func (e *sseErrorPayload) format() string {
 	return strings.Join(parts, "/")
 }
 
-func parseSSEStream(br *bufio.Reader, apiMode string, out *OpenAIResponse) error {
+func parseSSEStream(br *bufio.Reader, apiMode string, timeout time.Duration, out *OpenAIResponse) error {
 	var (
 		eventName string
 		dataLines []string
 
-		validEvents int
+		validEvents   int
+		lastEventType string
+		streamDone    bool
 
 		// Responses API streaming accumulator
 		respSeen         bool
@@ -480,7 +482,11 @@ func parseSSEStream(br *bufio.Reader, apiMode string, out *OpenAIResponse) error
 		dataLines = dataLines[:0]
 		eventName = ""
 
-		if rawData == "" || rawData == "[DONE]" {
+		if rawData == "" {
+			return nil
+		}
+		if rawData == "[DONE]" {
+			streamDone = true
 			return nil
 		}
 
@@ -554,6 +560,9 @@ func parseSSEStream(br *bufio.Reader, apiMode string, out *OpenAIResponse) error
 		if evType == "" {
 			evType = curEvent
 		}
+		if evType != "" {
+			lastEventType = evType
+		}
 
 		if evType == "error" || hasNonNullRawJSON(ev.Error) {
 			detail := formatRawErrorJSON(ev.Error)
@@ -622,7 +631,10 @@ func parseSSEStream(br *bufio.Reader, apiMode string, out *OpenAIResponse) error
 					if text != "" {
 						respFinalText = text
 					}
+					streamDone = true
 				}
+			} else if evType == "response.completed" || evType == "response.incomplete" {
+				streamDone = true
 			}
 			switch evType {
 			case "response.output_text.delta":
@@ -687,34 +699,134 @@ func parseSSEStream(br *bufio.Reader, apiMode string, out *OpenAIResponse) error
 		return nil
 	}
 
-	for {
+	populatePartialMeta := func() {
+		if respModel != "" {
+			out.ResponseModel = respModel
+		} else if chatModel != "" {
+			out.ResponseModel = chatModel
+		}
+		if respInTok > 0 {
+			out.InputTokens = respInTok
+		} else if chatInTok > 0 {
+			out.InputTokens = chatInTok
+		}
+		if respOutTok > 0 {
+			out.OutputTokens = respOutTok
+		} else if chatOutTok > 0 {
+			out.OutputTokens = chatOutTok
+		}
+		if respReasonTok > 0 {
+			out.ReasoningTokens = respReasonTok
+		} else if chatReasonTok > 0 {
+			out.ReasoningTokens = chatReasonTok
+		}
+	}
+
+	accumulatedTextChars := func() int {
+		n := respDeltaText.Len()
+		if len(respFinalText) > n {
+			n = len(respFinalText)
+		}
+		if respDoneText.Len() > n {
+			n = respDoneText.Len()
+		}
+		if respItemDoneText.Len() > n {
+			n = respItemDoneText.Len()
+		}
+		if chatDeltaText.Len() > n {
+			n = chatDeltaText.Len()
+		}
+		return n
+	}
+
+	for !streamDone {
 		line, err := br.ReadString('\n')
 		if len(line) > 0 {
 			trimmed := strings.TrimRight(line, "\r\n")
 			if trimmed == "" {
 				if dispErr := dispatchEvent(); dispErr != nil {
+					populatePartialMeta()
 					return dispErr
+				}
+				if streamDone {
+					break
 				}
 			} else if strings.HasPrefix(trimmed, ":") {
 				// SSE keepalive comment; ignore
 			} else if strings.HasPrefix(trimmed, "event:") {
+				// Some non-standard proxies omit blank lines between events; flush pending JSON event before new event header.
+				if len(dataLines) > 0 && json.Valid([]byte(strings.TrimSpace(strings.Join(dataLines, "\n")))) {
+					if dispErr := dispatchEvent(); dispErr != nil {
+						populatePartialMeta()
+						return dispErr
+					}
+					if streamDone {
+						break
+					}
+				}
 				eventName = strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
 			} else if strings.HasPrefix(trimmed, "data:") {
 				val := strings.TrimPrefix(trimmed, "data:")
 				if strings.HasPrefix(val, " ") {
 					val = val[1:]
 				}
+				valTrimmed := strings.TrimSpace(val)
+				if valTrimmed == "[DONE]" {
+					if len(dataLines) > 0 {
+						if dispErr := dispatchEvent(); dispErr != nil {
+							populatePartialMeta()
+							return dispErr
+						}
+					}
+					streamDone = true
+					break
+				}
+				// If a non-standard proxy sends consecutive single-line JSON `data:` lines without blank separators,
+				// dispatch the already-complete previous JSON event before buffering the next one.
+				if len(dataLines) > 0 && json.Valid([]byte(strings.TrimSpace(strings.Join(dataLines, "\n")))) {
+					if dispErr := dispatchEvent(); dispErr != nil {
+						populatePartialMeta()
+						return dispErr
+					}
+					if streamDone {
+						break
+					}
+				}
 				dataLines = append(dataLines, val)
+				// Immediately dispatch terminal Responses API events even if proxy omits trailing blank line or keeps connection open.
+				if len(dataLines) == 1 && strings.HasPrefix(valTrimmed, "{") && strings.HasSuffix(valTrimmed, "}") &&
+					(eventName == "response.completed" || eventName == "response.incomplete" ||
+						strings.Contains(valTrimmed, `"response.completed"`) || strings.Contains(valTrimmed, `"response.incomplete"`)) &&
+					json.Valid([]byte(valTrimmed)) {
+					if dispErr := dispatchEvent(); dispErr != nil {
+						populatePartialMeta()
+						return dispErr
+					}
+					if streamDone {
+						break
+					}
+				}
 			}
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				if dispErr := dispatchEvent(); dispErr != nil {
+					populatePartialMeta()
 					return dispErr
 				}
 				break
 			}
-			return fmt.Errorf("read upstream stream: %w", err)
+			populatePartialMeta()
+			timeoutLabel := timeout.Round(time.Second).String()
+			if timeout < time.Second {
+				timeoutLabel = timeout.Round(time.Millisecond).String()
+			}
+			if lastEventType != "" {
+				return fmt.Errorf("read upstream stream: %w (timeout=%s, events=%d, text_chars=%d, last_event=%s)",
+					err, timeoutLabel, validEvents, accumulatedTextChars(), lastEventType)
+			}
+			return fmt.Errorf("read upstream stream: %w (timeout=%s, events=%d, text_chars=%d)",
+				err, timeoutLabel, validEvents, accumulatedTextChars())
 		}
 	}
 

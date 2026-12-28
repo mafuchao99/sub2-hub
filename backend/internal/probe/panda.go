@@ -116,9 +116,9 @@ func GeneratePandaPrompt(customSubject string) PandaPromptSpec {
 			"- 必须包含的随机细节 2：%s；\n"+
 			"- 光影氛围：%s；\n"+
 			"- 技术要求：\n"+
-			"  1) 严格使用 <svg viewBox=\"0 0 800 500\" xmlns=\"http://www.w3.org/2000/svg\"> 闭合输出；\n"+
-			"  2) 使用精致的矢量路径（path/circle/ellipse/rect/linearGradient 等，不少于 %d 个图元），保证空间比例合理、部件连接自然；\n"+
-			"  3) 允许使用纯 CSS <style> @keyframes 做轻微动效，但严禁包含 <script>、事件属性、@import 或任何外链 URL；\n"+
+			"  1) 严格使用 <svg viewBox=\"0 0 800 500\" xmlns=\"http://www.w3.org/2000/svg\"> 完整闭合输出；\n"+
+			"  2) 使用精致且精炼的矢量图元（path/circle/ellipse/rect/linearGradient 等，建议 35–80 个图元，不少于 %d 个，代码总量精炼在 10KB 以内），重点刻画主角神态、核心动作与两项随机细节，避免堆砌数百个重复琐碎元素，保证空间比例合理、部件连接自然；\n"+
+			"  3) 可选使用简短纯 CSS <style> @keyframes 做 1–2 处轻柔动效，严禁包含 <script>、事件属性、@import 或任何外链 URL；\n"+
 			"  4) 只返回原始 <svg>...</svg> 代码，不要任何 Markdown 解释文字。",
 		seed, subject, scene.desc, acc, prop, atmo, minSVGElements,
 	)
@@ -154,10 +154,12 @@ var allowedSVGElements = map[string]bool{
 
 var allowedSVGAttrs = map[string]bool{
 	"xmlns": true, "viewbox": true, "width": true, "height": true, "id": true, "class": true,
-	"d": true, "cx": true, "cy": true, "r": true, "rx": true, "ry": true, "x": true, "y": true,
-	"x1": true, "y1": true, "x2": true, "y2": true, "points": true, "transform": true,
+	"d": true, "cx": true, "cy": true, "r": true, "rx": true, "ry": true, "fx": true, "fy": true, "fr": true,
+	"x": true, "y": true, "x1": true, "y1": true, "x2": true, "y2": true, "points": true,
+	"transform": true, "transform-origin": true,
 	"fill": true, "fill-opacity": true, "fill-rule": true, "stroke": true, "stroke-width": true,
-	"stroke-linecap": true, "stroke-linejoin": true, "stroke-dasharray": true, "stroke-opacity": true,
+	"stroke-linecap": true, "stroke-linejoin": true, "stroke-dasharray": true, "stroke-dashoffset": true,
+	"stroke-miterlimit": true, "stroke-opacity": true,
 	"opacity": true, "offset": true, "stop-color": true, "stop-opacity": true,
 	"gradientunits": true, "gradienttransform": true, "clip-path": true, "mask": true,
 	"font-size": true, "font-weight": true, "font-family": true, "text-anchor": true,
@@ -351,13 +353,26 @@ func whitelistRebuildSVG(raw string) (string, svgRebuildStats, error) {
 				inStyle = true
 			}
 
-			cleanAttrs := make([]xml.Attr, 0, len(t.Attr))
+			cleanAttrs := make([]xml.Attr, 0, len(t.Attr)+1)
+			hasSVGXMLNS := false
 			for _, attr := range t.Attr {
 				attrName := strings.ToLower(attr.Name.Local)
 				if strings.HasPrefix(attrName, "on") || !allowedSVGAttrs[attrName] {
 					continue
 				}
 				val := strings.TrimSpace(attr.Value)
+				// Preserve the standard SVG namespace on root <svg> (required by resvg/usvg XML parser),
+				// while rejecting any other xmlns or external http/https/data/javascript URLs.
+				if attrName == "xmlns" {
+					if local == "svg" && depth == 1 && strings.EqualFold(val, "http://www.w3.org/2000/svg") {
+						hasSVGXMLNS = true
+						cleanAttrs = append(cleanAttrs, xml.Attr{
+							Name:  xml.Name{Local: "xmlns"},
+							Value: "http://www.w3.org/2000/svg",
+						})
+					}
+					continue
+				}
 				// Allow local fragment url(#id), block any external http/https/data/javascript URLs.
 				if reExternalURLRef.MatchString(val) {
 					continue
@@ -372,6 +387,12 @@ func whitelistRebuildSVG(raw string) (string, svgRebuildStats, error) {
 					Name:  xml.Name{Local: attr.Name.Local},
 					Value: val,
 				})
+			}
+			if local == "svg" && depth == 1 && !hasSVGXMLNS {
+				cleanAttrs = append([]xml.Attr{{
+					Name:  xml.Name{Local: "xmlns"},
+					Value: "http://www.w3.org/2000/svg",
+				}}, cleanAttrs...)
 			}
 
 			if err := enc.EncodeToken(xml.StartElement{

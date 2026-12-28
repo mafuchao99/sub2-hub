@@ -78,8 +78,12 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("sub2-hub listening on %s (driver=%s, workers=%d, tz=%s, requireEmbedToken=%v)",
-			cfg.ListenAddr(), cfg.DatabaseDriver, cfg.WorkerConcurrency, cfg.Timezone, cfg.RequireEmbedToken)
+		log.Printf("sub2-hub listening on %s (driver=%s, workers=%d, probeTimeout=%s, tz=%s, requireEmbedToken=%v)",
+			cfg.ListenAddr(), cfg.DatabaseDriver, cfg.WorkerConcurrency, cfg.ProbeTimeout, cfg.Timezone, cfg.RequireEmbedToken)
+		if cfg.ProbeTimeout < 180*time.Second {
+			log.Printf("WARNING: PROBE_TIMEOUT_SECONDS=%ds is low for high-reasoning Panda SVG streaming probes; recommend 240-360s in .env",
+				int(cfg.ProbeTimeout.Seconds()))
+		}
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server error: %v", err)
 		}

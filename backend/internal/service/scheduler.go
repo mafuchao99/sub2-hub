@@ -84,7 +84,7 @@ func NewScheduler(
 		workers:            workers,
 		retentionDays:      retentionDays,
 		retryDelay:         20 * time.Second,
-		maxInFlightRetries: 20, // 400s total retry budget covers worst-case 300s streaming probe + resvg + vision judge
+		maxInFlightRetries: 24, // 480s total retry budget covers worst-case 360s streaming probe + resvg + vision judge
 		nowFunc:            time.Now,
 		jobs:               make(chan probeJob, 256),
 		queued:             make(map[string]struct{}),

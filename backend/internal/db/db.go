@@ -72,6 +72,7 @@ func Open(cfg *config.Config) (*gorm.DB, error) {
 		&model.VirtualLineBinding{},
 		&model.ProbeRun{},
 		&model.PandaArtwork{},
+		&model.ProbeArtifact{},
 		&model.VisionJudgeConfig{},
 	); err != nil {
 		return nil, fmt.Errorf("auto migrate: %w", err)

@@ -274,6 +274,16 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 				artworkUIDSet[uid] = true
 			}
 		}
+		var captureUIDs []string
+		if err := h.db.WithContext(ctx).Model(&model.ProbeArtifact{}).
+			Where("run_uid IN ?", pandaRunUIDs).
+			Pluck("run_uid", &captureUIDs).Error; err != nil {
+			log.Printf("[admin overview] query probe artifact uids failed: %v", err)
+		} else {
+			for _, uid := range captureUIDs {
+				artworkUIDSet[uid] = true
+			}
+		}
 	}
 
 	runDTOs := make([]gin.H, 0, len(runs))
@@ -915,23 +925,52 @@ func (h *AdminHandler) GetRunArtwork(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid run uid"})
 		return
 	}
+	ctx := c.Request.Context()
+
 	var art model.PandaArtwork
-	if err := h.db.WithContext(c.Request.Context()).Where("run_uid = ?", uid).First(&art).Error; err != nil {
+	hasArt := true
+	if err := h.db.WithContext(ctx).Where("run_uid = ?", uid).First(&art).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			c.JSON(http.StatusNotFound, gin.H{"error": "artwork not found for this probe run"})
+			hasArt = false
+		} else {
+			log.Printf("[admin artwork] load run_uid=%s failed: %v", uid, err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load artwork"})
 			return
 		}
-		log.Printf("[admin artwork] load run_uid=%s failed: %v", uid, err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load artwork"})
+	}
+
+	var artifact model.ProbeArtifact
+	hasArtifact := true
+	if err := h.db.WithContext(ctx).Where("run_uid = ?", uid).First(&artifact).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			hasArtifact = false
+		} else {
+			log.Printf("[admin artifact] load run_uid=%s failed: %v", uid, err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load probe artifact"})
+			return
+		}
+	}
+
+	if !hasArt && !hasArtifact {
+		c.JSON(http.StatusNotFound, gin.H{"error": "artwork not found for this probe run"})
 		return
 	}
-	var checks []probe.PandaCheckItem
-	_ = json.Unmarshal([]byte(art.ChecksJSON), &checks)
-	if checks == nil {
-		checks = []probe.PandaCheckItem{}
+
+	checks := []probe.PandaCheckItem{}
+	if hasArt {
+		_ = json.Unmarshal([]byte(art.ChecksJSON), &checks)
+		if checks == nil {
+			checks = []probe.PandaCheckItem{}
+		}
 	}
+
+	createdAt := art.CreatedAt
+	if !hasArt {
+		createdAt = artifact.CreatedAt
+	}
+
 	c.JSON(http.StatusOK, gin.H{
-		"runUid":           art.RunUID,
+		"runUid":           uid,
 		"model":            art.Model,
 		"title":            art.SceneTitle,
 		"subtitle":         art.SceneSubtitle,
@@ -946,7 +985,11 @@ func (h *AdminHandler) GetRunArtwork(c *gin.Context) {
 		"judgeModel":       art.JudgeModel,
 		"judgeReason":      art.JudgeReason,
 		"checks":           checks,
-		"createdAt":        art.CreatedAt,
+		"prompt":           artifact.Prompt,
+		"rawOutput":        artifact.RawOutput,
+		"finishReason":     artifact.FinishReason,
+		"auditError":       artifact.AuditError,
+		"createdAt":        createdAt,
 	})
 }
 

@@ -657,7 +657,7 @@ export function App() {
         await loadLivePublic(adminToken)
         setActionBanner({
           type: 'ok',
-          text: `${group.displayAlias} 已${nextEnabled ? '恢复自动定时探测' : '暂停自动定时探测（后续调度与排队任务停止，已在途请求不受影响；仍可手动测糖果/测熊猫）'}`,
+          text: `${group.displayAlias} 已${nextEnabled ? '恢复自动定时探测' : '暂停自动定时探测（后续调度与排队任务停止，已在途请求不受影响；仍可手动测糖果/测 SVG）'}`,
         })
       } catch (err) {
         setActionBanner({
@@ -699,7 +699,7 @@ export function App() {
         await loadLivePublic(adminToken)
         setActionBanner({
           type: res.verdict === 'pass' ? 'ok' : 'err',
-          text: `${channel.name}（${suite === 'panda' ? '熊猫创作' : '糖果答题'}）完成：判定 ${res.verdict} · 得分 ${res.totalScore} · 思考 ${res.reasoningTokens} tok${res.errorMessage ? ` · ${res.errorMessage}` : ''}`,
+          text: `${channel.name}（${suite === 'panda' ? 'SVG 创作' : '糖果答题'}）完成：判定 ${res.verdict} · 得分 ${res.totalScore} · 思考 ${res.reasoningTokens} tok${res.errorMessage ? ` · ${res.errorMessage}` : ''}`,
         })
         return
       }
@@ -733,7 +733,7 @@ export function App() {
                   </span>
                 </div>
                 <div className='text-muted-copy mt-0.5 text-[11px]'>
-                  糖果动态推理 + 熊猫随机 SVG 视觉裁判防降智观测（去探活）
+                  糖果动态推理 + 随机动态 SVG 视觉裁判防降智观测（去探活）
                 </div>
               </div>
             </div>

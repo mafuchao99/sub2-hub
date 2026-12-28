@@ -140,7 +140,7 @@ export function PandaArtworkCanvas({
         >
           {/* sandbox="" blocks ALL scripts, forms, popups, and parent DOM access */}
           <iframe
-            title={`熊猫创作作品：${title}`}
+            title={`SVG 创作作品：${title}`}
             sandbox=''
             srcDoc={sandboxDoc}
             className='pointer-events-none h-full w-full border-0'

@@ -43,7 +43,7 @@ const DIMENSION_ITEMS = [
   },
   {
     key: 'panda' as const,
-    label: '熊猫创作（随机 SVG + 视觉裁判）',
+    label: 'SVG 创作（随机动态 SVG + 视觉裁判）',
     weight: '30%',
     desc: '随机场景与配饰防关键词劫持，resvg 渲染 PNG 交独立视觉模型验收',
     icon: Palette,
@@ -176,7 +176,7 @@ export function ModelDetailDrawer({
               <div>
                 <h4 className='text-sm font-medium'>近 24 次满血指数走势</h4>
                 <p className='text-muted-copy text-xs'>
-                  基于糖果推理、熊猫创作与思考链综合加权
+                  基于糖果推理、SVG 创作与思考链综合加权
                 </p>
               </div>
               <span className='text-muted-copy inline-flex items-center gap-1 text-xs'>

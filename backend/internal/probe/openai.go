@@ -720,6 +720,22 @@ func parseSSEStream(br *bufio.Reader, apiMode string, timeout time.Duration, out
 		} else if chatReasonTok > 0 {
 			out.ReasoningTokens = chatReasonTok
 		}
+		if respFinishReason != "" {
+			out.FinishReason = respFinishReason
+		} else if chatFinishReason != "" {
+			out.FinishReason = chatFinishReason
+		}
+		if respFinalText != "" {
+			out.OutputText = respFinalText
+		} else if respDeltaText.Len() > 0 {
+			out.OutputText = respDeltaText.String()
+		} else if respDoneText.Len() > 0 {
+			out.OutputText = respDoneText.String()
+		} else if respItemDoneText.Len() > 0 {
+			out.OutputText = respItemDoneText.String()
+		} else if chatDeltaText.Len() > 0 {
+			out.OutputText = chatDeltaText.String()
+		}
 	}
 
 	accumulatedTextChars := func() int {

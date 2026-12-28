@@ -270,6 +270,10 @@ export interface RunArtworkDTO {
   judgeModel?: string
   judgeReason?: string
   checks: PandaVerificationCheck[]
+  prompt?: string
+  rawOutput?: string
+  finishReason?: string
+  auditError?: string
   createdAt: string
 }
 

@@ -750,7 +750,7 @@ export function GroupsManagementPanel({
                   <div className='space-y-0.5 px-1'>
                     <div className='text-muted-copy flex items-center gap-1 text-[10px]'>
                       <Palette className='h-3 w-3' />
-                      熊猫创作
+                      SVG 创作
                     </div>
                     <div className='truncate text-xs font-medium'>
                       {activeItem.group.probeConfig.enablePandaProbe
@@ -1045,7 +1045,7 @@ export function GroupsManagementPanel({
                                       <button
                                         type='button'
                                         disabled={isProbingAny}
-                                        title='立即发起一次熊猫动态 SVG 创作探测'
+                                        title='立即发起一次动态 SVG 创作探测'
                                         onClick={() =>
                                           onTriggerChannelProbe(
                                             activeItem.group.id,
@@ -1066,7 +1066,7 @@ export function GroupsManagementPanel({
                                         ) : (
                                           <Palette className='h-3 w-3 text-indigo-500' />
                                         )}
-                                        {isProbingPanda ? '探测中' : '测熊猫'}
+                                        {isProbingPanda ? '探测中' : '测 SVG'}
                                       </button>
 
                                       <button

@@ -92,7 +92,7 @@ func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResul
 					EnablePandaProbe:     true,
 					PandaIntervalMinutes: 120,
 					PandaSampleMode:      "rotate",
-					PandaCustomTheme:     "大熊猫",
+					PandaCustomTheme:     "",
 					OnlyAPIKey:           true,
 					OnlySchedulable:      true,
 					NewChannelPolicy:     "manual", // Safe default: zero unexpected upstream spend until opted in

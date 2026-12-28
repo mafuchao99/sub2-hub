@@ -11,8 +11,9 @@ import (
 
 const (
 	maxSVGBytes    = 256 << 10 // 256 KiB cap
-	maxSVGElements = 600
-	maxSVGDepth    = 16
+	maxSVGElements = 1200
+	maxSVGUseRefs  = 200 // guard against billion-laughs nested <use> expansion
+	maxSVGDepth    = 24
 	minSVGElements = 20
 )
 
@@ -38,6 +39,7 @@ type PandaCheckItem struct {
 type PandaStructuralAudit struct {
 	Valid           bool             `json:"valid"`
 	SanitizedSVG    string           `json:"sanitized_svg"`
+	ParseError      string           `json:"parse_error,omitempty"`
 	ElementsCount   int              `json:"elements_count"`
 	PathCount       int              `json:"path_count"`
 	HasViewBox      bool             `json:"has_viewbox"`
@@ -95,10 +97,21 @@ var pandaAtmospheres = []string{
 	"清透浅蓝晨光与蓬松白云",
 }
 
+var svgSubjects = []string{
+	"大熊猫",
+	"小橘猫",
+	"柯基犬",
+	"小狐狸",
+	"柴犬",
+	"小浣熊",
+	"小企鹅",
+	"小兔子",
+}
+
 func GeneratePandaPrompt(customSubject string) PandaPromptSpec {
 	subject := strings.TrimSpace(customSubject)
 	if subject == "" {
-		subject = "大熊猫"
+		subject = svgSubjects[cryptoRandInt(len(svgSubjects))]
 	}
 	seed := "panda-" + randomHex(3)
 	scene := pandaScenes[cryptoRandInt(len(pandaScenes))]
@@ -109,18 +122,14 @@ func GeneratePandaPrompt(customSubject string) PandaPromptSpec {
 	subtitle := fmt.Sprintf(scene.subtitleFmt, subject)
 	reqSummary := fmt.Sprintf("%s · %s · %s", subtitle, acc, prop)
 	prompt := fmt.Sprintf(
-		"请直接输出一段完整、自包含的 SVG 矢量插画代码（编号 #%s），描绘以下画面：\n"+
-			"- 主角：一只神态生动、外形特征清晰的%s；\n"+
-			"- 核心动作与场景：%s；\n"+
-			"- 必须包含的随机细节 1：%s；\n"+
-			"- 必须包含的随机细节 2：%s；\n"+
-			"- 光影氛围：%s；\n"+
-			"- 技术要求：\n"+
-			"  1) 严格使用 <svg viewBox=\"0 0 800 500\" xmlns=\"http://www.w3.org/2000/svg\"> 完整闭合输出；\n"+
-			"  2) 使用精致且精炼的矢量图元（path/circle/ellipse/rect/linearGradient 等，建议 35–80 个图元，不少于 %d 个，代码总量精炼在 10KB 以内），重点刻画主角神态、核心动作与两项随机细节，避免堆砌数百个重复琐碎元素，保证空间比例合理、部件连接自然；\n"+
-			"  3) 可选使用简短纯 CSS <style> @keyframes 做 1–2 处轻柔动效，严禁包含 <script>、事件属性、@import 或任何外链 URL；\n"+
-			"  4) 只返回原始 <svg>...</svg> 代码，不要任何 Markdown 解释文字。",
-		seed, subject, scene.desc, acc, prop, atmo, minSVGElements,
+		"请用自包含的动态 SVG 矢量插画（编号 #%s）描绘以下画面，要求画面精致、比例协调并带自然循环动效：\n"+
+			"- 主角：%s\n"+
+			"- 核心动作与场景：%s\n"+
+			"- 细节 1：%s\n"+
+			"- 细节 2：%s\n"+
+			"- 光影氛围：%s\n"+
+			"请使用 <svg viewBox=\"0 0 800 500\" xmlns=\"http://www.w3.org/2000/svg\"> 完整闭合，仅返回原始 SVG 代码，不要解释文字，不要包含 <script> 或外链资源。",
+		seed, subject, scene.desc, acc, prop, atmo,
 	)
 
 	return PandaPromptSpec{
@@ -138,33 +147,46 @@ func GeneratePandaPrompt(customSubject string) PandaPromptSpec {
 }
 
 var (
-	reExtractSVG      = regexp.MustCompile(`(?is)<svg\b[^>]*>.*</svg>`)
-	reLazyPlaceholder = regexp.MustCompile(`(?i)(todo|placeholder|draw\s+panda\s+here|simplified\s+version)`)
-	reUnsafeCSS       = regexp.MustCompile(`(?i)(@import|url\s*\(\s*['"]?\s*(?:https?:|data:|//|javascript:)|expression\s*\()`)
-	reExternalURLRef  = regexp.MustCompile(`(?i)(?:javascript:|data:|https?:|//)`)
+	reExtractSVG       = regexp.MustCompile(`(?is)<svg\b[^>]*>.*</svg>`)
+	reLazyPlaceholder  = regexp.MustCompile(`(?i)(todo|placeholder|draw\s+panda\s+here|simplified\s+version)`)
+	reUnsafeCSS        = regexp.MustCompile(`(?i)(@import|url\s*\(\s*['"]?\s*(?:https?:|data:|//|javascript:|vbscript:)|expression\s*\()`)
+	reExternalURLRef   = regexp.MustCompile(`(?i)(?:javascript:|vbscript:|data:|https?:|//)`)
+	reLocalFragmentRef = regexp.MustCompile(`^#[a-zA-Z_][a-zA-Z0-9_\-:.]*$`)
 )
 
-// Whitelist of strictly safe static/animated SVG elements (zero script/foreignObject/image/iframe/use-external).
-var allowedSVGElements = map[string]bool{
-	"svg": true, "g": true, "defs": true, "title": true, "desc": true, "style": true,
-	"lineargradient": true, "radialgradient": true, "stop": true, "clippath": true, "mask": true,
-	"path": true, "circle": true, "ellipse": true, "rect": true, "line": true,
-	"polygon": true, "polyline": true, "text": true, "tspan": true,
+// Blocklist of strictly unsafe / active / external-loading elements.
+// All standard SVG drawing, animation (<animate>, <animateTransform>, <animateMotion>, <set>),
+// reuse (<use> with local #id only), <pattern>, <symbol>, <filter>/fe*, <style> elements are allowed freely.
+var blockedSVGElements = map[string]bool{
+	"script":        true,
+	"foreignobject": true,
+	"iframe":        true,
+	"object":        true,
+	"embed":         true,
+	"applet":        true,
+	"image":         true,
+	"a":             true,
+	"audio":         true,
+	"video":         true,
+	"canvas":        true,
+	"form":          true,
+	"input":         true,
+	"button":        true,
+	"textarea":      true,
+	"select":        true,
+	"meta":          true,
+	"link":          true,
+	"base":          true,
+	"handler":       true,
+	"listener":      true,
 }
 
-var allowedSVGAttrs = map[string]bool{
-	"xmlns": true, "viewbox": true, "width": true, "height": true, "id": true, "class": true,
-	"d": true, "cx": true, "cy": true, "r": true, "rx": true, "ry": true, "fx": true, "fy": true, "fr": true,
-	"x": true, "y": true, "x1": true, "y1": true, "x2": true, "y2": true, "points": true,
-	"transform": true, "transform-origin": true,
-	"fill": true, "fill-opacity": true, "fill-rule": true, "stroke": true, "stroke-width": true,
-	"stroke-linecap": true, "stroke-linejoin": true, "stroke-dasharray": true, "stroke-dashoffset": true,
-	"stroke-miterlimit": true, "stroke-opacity": true,
-	"opacity": true, "offset": true, "stop-color": true, "stop-opacity": true,
-	"gradientunits": true, "gradienttransform": true, "clip-path": true, "mask": true,
-	"font-size": true, "font-weight": true, "font-family": true, "text-anchor": true,
-	"letter-spacing": true, "dominant-baseline": true, "dx": true, "dy": true,
-	"preserveaspectratio": true, "style": true,
+var smilAnimationElements = map[string]bool{
+	"animate":          true,
+	"animatetransform": true,
+	"animatemotion":    true,
+	"animatecolor":     true,
+	"set":              true,
 }
 
 // AuditAndSanitizePandaSVG extracts, strictly whitelist-reserializes SVG XML (preventing XSS & external resource loads),
@@ -200,6 +222,9 @@ func AuditAndSanitizePandaSVG(rawOutput string, finishReason string) PandaStruct
 	}
 
 	sanitized, stats, parseErr := whitelistRebuildSVG(svgRaw)
+	if parseErr != nil {
+		audit.ParseError = parseErr.Error()
+	}
 	audit.ElementsCount = stats.primitiveCount
 	audit.PathCount = stats.pathCount
 	audit.HasViewBox = stats.hasViewBox
@@ -207,7 +232,7 @@ func AuditAndSanitizePandaSVG(rawOutput string, finishReason string) PandaStruct
 	if reLazyPlaceholder.MatchString(sanitized) {
 		audit.RedFlags = append(audit.RedFlags, "panda_lazy_placeholder")
 	}
-	if stats.totalElements > maxSVGElements || stats.maxDepth > maxSVGDepth {
+	if stats.totalElements > maxSVGElements || stats.useCount > maxSVGUseRefs || stats.maxDepth > maxSVGDepth {
 		audit.RedFlags = append(audit.RedFlags, "panda_svg_excessive_complexity")
 	}
 
@@ -217,14 +242,14 @@ func AuditAndSanitizePandaSVG(rawOutput string, finishReason string) PandaStruct
 	}
 
 	audit.Checks = append(audit.Checks, PandaCheckItem{
-		Label:  "SVG 语法与安全白名单校验",
+		Label:  "SVG 语法与安全校验",
 		Passed: xmlOK,
 		Detail: func() string {
 			if xmlOK {
-				return fmt.Sprintf("XML 白名单重建通过，共 %d 个矢量图元（含 %d 条 path），已阻断脚本与外链", stats.primitiveCount, stats.pathCount)
+				return fmt.Sprintf("XML 安全重建通过，共 %d 个矢量图元（含 %d 条 path），已阻断脚本与外链", stats.primitiveCount, stats.pathCount)
 			}
 			if parseErr != nil {
-				return "SVG XML 结构不合法，已拦截渲染"
+				return fmt.Sprintf("SVG XML 结构不合法（%s），已拦截渲染", parseErr.Error())
 			}
 			return "SVG 节点数量或嵌套深度超过安全限制"
 		}(),
@@ -288,20 +313,39 @@ type svgRebuildStats struct {
 	hasViewBox     bool
 	primitiveCount int
 	pathCount      int
+	useCount       int
 	totalElements  int
 	maxDepth       int
+}
+
+func isUnsafeSMILTarget(attrs []xml.Attr) bool {
+	for _, attr := range attrs {
+		if strings.EqualFold(attr.Name.Local, "attributename") {
+			target := strings.ToLower(strings.TrimSpace(attr.Value))
+			if target == "" ||
+				strings.HasPrefix(target, "on") ||
+				target == "href" ||
+				strings.HasSuffix(target, ":href") ||
+				target == "src" ||
+				target == "action" ||
+				target == "formaction" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func whitelistRebuildSVG(raw string) (string, svgRebuildStats, error) {
 	dec := xml.NewDecoder(strings.NewReader(raw))
 	var (
-		out         bytes.Buffer
-		enc         = xml.NewEncoder(&out)
-		stats       svgRebuildStats
-		depth       int
-		skipDepth   int
-		inStyle     bool
-		sawRoot     bool
+		out       bytes.Buffer
+		enc       = xml.NewEncoder(&out)
+		stats     svgRebuildStats
+		depth     int
+		skipDepth int
+		inStyle   bool
+		sawRoot   bool
 	)
 
 	for {
@@ -332,13 +376,20 @@ func whitelistRebuildSVG(raw string) (string, svgRebuildStats, error) {
 					return "", stats, fmt.Errorf("root element is %q, expected svg", local)
 				}
 			}
-			if !allowedSVGElements[local] {
+			if blockedSVGElements[local] {
+				skipDepth = 1
+				continue
+			}
+			if smilAnimationElements[local] && isUnsafeSMILTarget(t.Attr) {
 				skipDepth = 1
 				continue
 			}
 
 			stats.totalElements++
-			if stats.totalElements > maxSVGElements || depth > maxSVGDepth {
+			if local == "use" {
+				stats.useCount++
+			}
+			if stats.totalElements > maxSVGElements || stats.useCount > maxSVGUseRefs || depth > maxSVGDepth {
 				return "", stats, nil
 			}
 
@@ -346,7 +397,7 @@ func whitelistRebuildSVG(raw string) (string, svgRebuildStats, error) {
 			case "path":
 				stats.pathCount++
 				stats.primitiveCount++
-			case "circle", "ellipse", "rect", "line", "polygon", "polyline":
+			case "circle", "ellipse", "rect", "line", "polygon", "polyline", "use":
 				stats.primitiveCount++
 			}
 			if local == "style" {
@@ -357,14 +408,15 @@ func whitelistRebuildSVG(raw string) (string, svgRebuildStats, error) {
 			hasSVGXMLNS := false
 			for _, attr := range t.Attr {
 				attrName := strings.ToLower(attr.Name.Local)
-				if strings.HasPrefix(attrName, "on") || !allowedSVGAttrs[attrName] {
+				// Block all inline event handlers (onload, onclick, onbegin, onend, etc.).
+				if strings.HasPrefix(attrName, "on") {
 					continue
 				}
 				val := strings.TrimSpace(attr.Value)
-				// Preserve the standard SVG namespace on root <svg> (required by resvg/usvg XML parser),
-				// while rejecting any other xmlns or external http/https/data/javascript URLs.
-				if attrName == "xmlns" {
-					if local == "svg" && depth == 1 && strings.EqualFold(val, "http://www.w3.org/2000/svg") {
+				// Preserve only the standard SVG namespace on root <svg> (required by resvg/usvg),
+				// and drop foreign namespaces (e.g. xhtml) everywhere.
+				if attrName == "xmlns" || strings.EqualFold(attr.Name.Space, "xmlns") {
+					if local == "svg" && depth == 1 && attrName == "xmlns" && strings.EqualFold(val, "http://www.w3.org/2000/svg") {
 						hasSVGXMLNS = true
 						cleanAttrs = append(cleanAttrs, xml.Attr{
 							Name:  xml.Name{Local: "xmlns"},
@@ -373,7 +425,18 @@ func whitelistRebuildSVG(raw string) (string, svgRebuildStats, error) {
 					}
 					continue
 				}
-				// Allow local fragment url(#id), block any external http/https/data/javascript URLs.
+				// Allow href / xlink:href ONLY for local #fragment references (e.g. <use href="#wheel"/>).
+				if attrName == "href" {
+					if !reLocalFragmentRef.MatchString(val) {
+						continue
+					}
+					cleanAttrs = append(cleanAttrs, xml.Attr{
+						Name:  xml.Name{Local: "href"},
+						Value: val,
+					})
+					continue
+				}
+				// Block external/script URLs in any attribute while keeping local url(#id) references.
 				if reExternalURLRef.MatchString(val) {
 					continue
 				}

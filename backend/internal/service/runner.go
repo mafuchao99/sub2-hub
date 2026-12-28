@@ -389,6 +389,7 @@ func (r *ProbeRunner) runPandaProbe(
 		scrubbedErr := scrubErrorText(callErr.Error())
 		run.Verdict = "infra_error"
 		run.ErrorMessage = scrubbedErr
+		var partialRaw, partialFinish string
 		if resp != nil {
 			run.HTTPStatus = resp.HTTPStatus
 			run.ResponseModel = resp.ResponseModel
@@ -397,6 +398,8 @@ func (r *ProbeRunner) runPandaProbe(
 			run.ReasoningTokens = resp.ReasoningTokens
 			run.TtftMs = resp.HeaderMs
 			run.TotalMs = resp.TotalMs
+			partialRaw = capArtifactText(resp.OutputText, 256<<10)
+			partialFinish = resp.FinishReason
 		}
 		snap, _ := json.Marshal(map[string]any{
 			"panda": map[string]any{
@@ -407,7 +410,23 @@ func (r *ProbeRunner) runPandaProbe(
 			},
 		})
 		run.SnapshotJSON = string(snap)
-		if err := r.db.WithContext(ctx).Create(run).Error; err != nil {
+		err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Create(run).Error; err != nil {
+				return err
+			}
+			artifact := &model.ProbeArtifact{
+				RunUID:       runUID,
+				ChannelID:    ch.ID,
+				Suite:        "panda",
+				Prompt:       spec.Prompt,
+				RawOutput:    partialRaw,
+				FinishReason: partialFinish,
+				AuditError:   scrubbedErr,
+				CreatedAt:    now,
+			}
+			return tx.Create(artifact).Error
+		})
+		if err != nil {
 			return nil, fmt.Errorf("persist panda infra_error run: %w", err)
 		}
 		return run, nil
@@ -579,7 +598,22 @@ func (r *ProbeRunner) runPandaProbe(
 		if err := tx.Create(run).Error; err != nil {
 			return err
 		}
-		// Only persist sanitized SVG into public gallery table when XML whitelist audit passed!
+		// Always persist complete raw graphic probe output & prompt for post-mortem analysis,
+		// regardless of whether the SVG passed structural/visual validation.
+		artifact := &model.ProbeArtifact{
+			RunUID:       runUID,
+			ChannelID:    ch.ID,
+			Suite:        "panda",
+			Prompt:       spec.Prompt,
+			RawOutput:    capArtifactText(resp.OutputText, 256<<10),
+			FinishReason: resp.FinishReason,
+			AuditError:   audit.ParseError,
+			CreatedAt:    now,
+		}
+		if err := tx.Create(artifact).Error; err != nil {
+			return err
+		}
+		// Only persist sanitized SVG into public gallery table when XML audit passed!
 		if audit.Valid && audit.SanitizedSVG != "" {
 			art := &model.PandaArtwork{
 				RunUID:           runUID,
@@ -776,6 +810,21 @@ func scrubErrorText(raw string) string {
 		s = string(runes[:500]) + "..."
 	}
 	return s
+}
+
+func capArtifactText(raw string, maxBytes int) string {
+	if maxBytes <= 0 || len(raw) <= maxBytes {
+		return raw
+	}
+	// Truncate cleanly on a UTF-8 rune boundary.
+	b := []byte(raw[:maxBytes])
+	for len(b) > 0 && (b[len(b)-1]&0xC0) == 0x80 {
+		b = b[:len(b)-1]
+	}
+	if len(b) > 0 && b[len(b)-1] >= 0xC0 {
+		b = b[:len(b)-1]
+	}
+	return string(b) + "\n<!-- truncated: exceeded 256 KiB capture cap -->"
 }
 
 func passWord(ok bool) string {

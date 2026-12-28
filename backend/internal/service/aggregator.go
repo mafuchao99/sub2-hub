@@ -700,13 +700,13 @@ func summarizePublicRun(r model.ProbeRun) string {
 	switch r.Verdict {
 	case "pass":
 		if snap.Panda.JudgeUsed {
-			return "熊猫动态 SVG 结构与独立视觉裁判双重通过"
+			return "动态 SVG 结构与独立视觉裁判双重通过"
 		}
-		return "熊猫动态 SVG 结构与思考链核验通过（未启用视觉裁判）"
+		return "动态 SVG 结构与思考链核验通过（未启用视觉裁判）"
 	case "infra_error":
 		return "本次创作探测遭遇网络或裁判超时"
 	default:
-		return "熊猫 SVG 创作未达结构或视觉评分标准"
+		return "动态 SVG 创作未达结构或视觉评分标准"
 	}
 }
 
@@ -753,16 +753,16 @@ func formatPandaScheduleDesc(p model.Sub2GroupPolicy) string {
 		return "自动定时探测已暂停（保留历史作品样本）"
 	}
 	if !p.EnablePandaProbe {
-		return "已暂停熊猫创作核验"
+		return "已暂停 SVG 创作核验"
 	}
 	cadence := fmt.Sprintf("每 %d 分钟", p.PandaIntervalMinutes)
 	if p.PandaIntervalMinutes >= 60 && p.PandaIntervalMinutes%60 == 0 {
 		cadence = fmt.Sprintf("每 %d 小时", p.PandaIntervalMinutes/60)
 	}
 	if p.ScheduleMode == "fixed_times" {
-		return fmt.Sprintf("按定时点（最短间隔 %s）生成动态熊猫创作样本", cadence)
+		return fmt.Sprintf("按定时点（最短间隔 %s）生成动态 SVG 创作样本", cadence)
 	}
-	return fmt.Sprintf("%s生成动态熊猫创作样本", cadence)
+	return fmt.Sprintf("%s生成动态 SVG 创作样本", cadence)
 }
 
 func reverseRuns(runs []model.ProbeRun) {

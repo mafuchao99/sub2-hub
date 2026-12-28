@@ -422,3 +422,56 @@ func TestOverviewExcludesRemovedGroupsAndChannelsAndExposesSub2Status(t *testing
 	assert.Equal(t, int64(103), resp.Groups[0].Channels[1].Sub2AccountID)
 	assert.Contains(t, resp.Groups[0].Channels[1].SkipReason, "非 apikey")
 }
+
+func TestAdminRunArtworkReturnsRawCaptureWithoutSanitizedArtwork(t *testing.T) {
+	cfg := &config.Config{
+		DatabaseDriver:        "sqlite",
+		DatabaseDSN:           ":memory:",
+		AdminToken:            "test-admin-token-123456",
+		EmbedSecret:           "test-embed-secret-123456",
+		EncryptionKey:         "test-enc-key-1234567890",
+		AllowedFrameAncestors: "'self'",
+		Location:              time.UTC,
+	}
+	gdb, err := db.Open(cfg)
+	require.NoError(t, err)
+
+	cipher := crypto.NewCipher(cfg.EncryptionKey)
+	agg := service.NewAggregatorService(gdb, time.UTC)
+	pubH := NewPublicHandler(agg)
+	admH := NewAdminHandler(cfg, gdb, cipher, nil, nil, nil, agg)
+	router := NewRouter(cfg, pubH, admH, nil)
+
+	require.NoError(t, gdb.Create(&model.ProbeArtifact{
+		RunUID:       "pr_failed_svg_raw",
+		ChannelID:    1,
+		Suite:        "panda",
+		Prompt:       "draw an animated panda",
+		RawOutput:    "<svg viewBox=\"0 0 800 500\"><path d=\"M0 0\"",
+		FinishReason: "max_output_tokens",
+		AuditError:   "XML syntax error: unexpected EOF",
+		CreatedAt:    time.Now().UTC(),
+	}).Error)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/admin/runs/pr_failed_svg_raw/artwork", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var resp struct {
+		RunUID       string `json:"runUid"`
+		SanitizedSVG string `json:"sanitizedSvg"`
+		Prompt       string `json:"prompt"`
+		RawOutput    string `json:"rawOutput"`
+		FinishReason string `json:"finishReason"`
+		AuditError   string `json:"auditError"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	assert.Equal(t, "pr_failed_svg_raw", resp.RunUID)
+	assert.Empty(t, resp.SanitizedSVG)
+	assert.Equal(t, "draw an animated panda", resp.Prompt)
+	assert.Contains(t, resp.RawOutput, `<svg viewBox="0 0 800 500">`)
+	assert.Equal(t, "max_output_tokens", resp.FinishReason)
+	assert.Contains(t, resp.AuditError, "unexpected EOF")
+}

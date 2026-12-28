@@ -39,11 +39,11 @@ function formatCadenceLabel(cfg: GroupProbeConfig, enabled = true): string {
 
 function formatPandaCadence(cfg: GroupProbeConfig, enabled = true): string {
   if (!enabled) return '自动定时探测已暂停（保留历史作品样本）'
-  if (!cfg.enablePandaProbe) return '已暂停熊猫创作核验'
+  if (!cfg.enablePandaProbe) return '已暂停 SVG 创作核验'
   if (cfg.pandaIntervalMinutes >= 60 && cfg.pandaIntervalMinutes % 60 === 0) {
-    return `每 ${cfg.pandaIntervalMinutes / 60} 小时生成 1 份动态熊猫创作样本`
+    return `每 ${cfg.pandaIntervalMinutes / 60} 小时生成 1 份动态 SVG 创作样本`
   }
-  return `每 ${cfg.pandaIntervalMinutes} 分钟生成 1 份动态熊猫创作样本`
+  return `每 ${cfg.pandaIntervalMinutes} 分钟生成 1 份动态 SVG 创作样本`
 }
 
 export function computePublicVirtualLines(

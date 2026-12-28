@@ -413,7 +413,7 @@ export function AdminConsolePage({
                   点对点探测流水与作品快照
                 </h2>
                 <p className='text-muted-copy mt-0.5 text-xs'>
-                  每条记录精确对应单个 sub2api 上游账号，点击任意一行查看动态糖果题或熊猫 SVG 作品与视觉裁判详情。
+                  每条记录精确对应单个 sub2api 上游账号，点击任意一行查看动态糖果题或 SVG 创作与视觉裁判详情。
                 </p>
               </div>
               <div className='flex flex-wrap items-center gap-2'>
@@ -422,7 +422,7 @@ export function AdminConsolePage({
                     [
                       { v: 'all', label: '全部套件' },
                       { v: 'candy', label: '糖果答题' },
-                      { v: 'panda', label: '熊猫 SVG' },
+                      { v: 'panda', label: 'SVG 创作' },
                     ] as const
                   ).map((opt) => (
                     <button
@@ -507,7 +507,7 @@ export function AdminConsolePage({
                             {isPanda ? (
                               <span className='inline-flex items-center gap-1 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300'>
                                 <Palette className='h-3 w-3' />
-                                熊猫 SVG{run.hasArtwork ? ' · 有图' : ''}
+                                SVG 创作{run.hasArtwork ? ' · 有记录' : ''}
                               </span>
                             ) : (
                               <span className='inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300'>
@@ -721,7 +721,7 @@ export function AdminConsolePage({
               <div className='flex items-center justify-between'>
                 <div>
                   <div className='text-sm font-semibold'>
-                    方案 A · 独立视觉裁判配置（熊猫 SVG 渲染 PNG 自动验图）
+                    方案 A · 独立视觉裁判配置（动态 SVG 渲染 PNG 自动验图）
                   </div>
                   <p className='text-muted-copy mt-0.5 text-[11px]'>
                     请填写独立官方视觉模型 Key（绝不与被测上游共用），用于核验随机命题的主角、场景与配饰细节。

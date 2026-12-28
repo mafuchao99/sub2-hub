@@ -222,7 +222,7 @@ export function ProbeConfigModal({
                   分组定时自动探测总开关（{groupEnabled ? '运行中' : '已暂停'}）
                 </div>
                 <div className='text-muted-copy mt-0.5 text-[11px]'>
-                  关闭后停止本分组后续自动定时调度与排队任务（已在途的单个请求仍可能完成），保留历史展示并支持手动点「测糖果 / 测熊猫」。
+                  关闭后停止本分组后续自动定时调度与排队任务（已在途的单个请求仍可能完成），保留历史展示并支持手动点「测糖果 / 测 SVG」。
                 </div>
               </div>
             </div>
@@ -477,12 +477,12 @@ export function ProbeConfigModal({
             )}
           </div>
 
-          {/* 3.5 熊猫 SVG 创作独立频率与防作弊自定义主题 */}
+          {/* 3.5 动态 SVG 创作独立频率与防作弊自定义主题 */}
           <div className='space-y-2.5 rounded-xl border p-3.5'>
             <div className='flex items-center justify-between'>
               <div className='flex items-center gap-1.5 font-semibold'>
                 <Palette className='h-3.5 w-3.5 text-indigo-500' />
-                熊猫动态 SVG 创作核验（方案 A · resvg + 独立视觉裁判）
+                动态 SVG 创作核验（方案 A · resvg + 独立视觉裁判）
               </div>
               <input
                 type='checkbox'
@@ -519,7 +519,7 @@ export function ProbeConfigModal({
                 </div>
                 {draft.scheduleMode === 'fixed_times' && (
                   <p className='text-muted-copy text-[11px]'>
-                    当前为「指定时间点」模式：熊猫创作也会遵守上方时间点，并满足最短间隔要求。
+                    当前为「指定时间点」模式：SVG 创作也会遵守上方时间点，并满足最短间隔要求。
                   </p>
                 )}
                 <div className='space-y-1'>
@@ -556,15 +556,15 @@ export function ProbeConfigModal({
                 </div>
                 <div>
                   <label className='text-muted-copy mb-1 block text-[11px]'>
-                    创作主角主题（默认“大熊猫”，可随时更换防针对）
+                    创作主角主题（留空则自动随机主角，也可手动固定）
                   </label>
                   <input
                     type='text'
-                    value={draft.pandaCustomTheme ?? '大熊猫'}
+                    value={draft.pandaCustomTheme ?? ''}
                     onChange={(e) =>
                       setDraft({ ...draft, pandaCustomTheme: e.target.value })
                     }
-                    placeholder='大熊猫 / 橘猫 / 宇航员'
+                    placeholder='留空随机（大熊猫 / 小橘猫 / 柯基犬 / 小狐狸 / 小企鹅等）'
                     className='bg-surface w-full rounded-lg border px-2.5 py-1.5 text-xs outline-none focus:border-indigo-500'
                   />
                 </div>

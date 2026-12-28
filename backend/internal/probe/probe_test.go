@@ -176,6 +176,43 @@ func TestAuditAndSanitizePandaSVG(t *testing.T) {
 	assert.Contains(t, auditInjected.SanitizedSVG, `xmlns="http://www.w3.org/2000/svg"`)
 	assert.NotContains(t, auditInjected.SanitizedSVG, "xhtml")
 
+	// Native SMIL animations (<animate>, <animateTransform>), <defs>, <pattern>, <filter>, and local <use href="#...">
+	// must be preserved freely, while external <use href="https://..."> and SMIL targeting href/on* are blocked.
+	var smil strings.Builder
+	smil.WriteString(`<svg viewBox="0 0 800 500" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">`)
+	smil.WriteString(`<defs>`)
+	smil.WriteString(`<filter id="softShadow"><feGaussianBlur stdDeviation="3"/></filter>`)
+	smil.WriteString(`<pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse"><circle cx="5" cy="5" r="2" fill="#ccc"/></pattern>`)
+	smil.WriteString(`<path id="spoke" d="M-50 0H50"/>`)
+	smil.WriteString(`<g id="wheel"><use href="#spoke"/><use xlink:href="#spoke" transform="rotate(45)"/>`)
+	smil.WriteString(`<animateTransform attributeName="transform" type="rotate" from="0" to="360" dur="1s" repeatCount="indefinite" onbegin="alert(1)"/>`)
+	smil.WriteString(`<animate attributeName="href" to="https://evil.example/x.svg" dur="1s"/>`)
+	smil.WriteString(`</g>`)
+	smil.WriteString(`</defs>`)
+	smil.WriteString(`<rect width="800" height="500" fill="url(#dots)" filter="url(#softShadow)"/>`)
+	smil.WriteString(`<use href="https://evil.example/bad.svg#p"/>`)
+	smil.WriteString(`<a href="javascript:alert(1)"><circle cx="10" cy="10" r="5"/></a>`)
+	for i := 0; i < 20; i++ {
+		smil.WriteString(`<path d="M 10 20 Q 50 80 120 40 T 240 90 Z" fill="#222"><animate attributeName="opacity" values="0.8;1;0.8" dur="2s" repeatCount="indefinite"/></path>`)
+	}
+	smil.WriteString(`<use href="#wheel" transform="translate(200 350)"/>`)
+	smil.WriteString(`<use href="#wheel" transform="translate(550 350)"/>`)
+	smil.WriteString(`</svg>`)
+
+	smilAudit := AuditAndSanitizePandaSVG(smil.String(), "completed")
+	assert.True(t, smilAudit.Valid)
+	assert.Contains(t, smilAudit.SanitizedSVG, `<animateTransform `)
+	assert.Contains(t, smilAudit.SanitizedSVG, `<animate `)
+	assert.Contains(t, smilAudit.SanitizedSVG, `href="#wheel"`)
+	assert.Contains(t, smilAudit.SanitizedSVG, `href="#spoke"`)
+	assert.Contains(t, smilAudit.SanitizedSVG, `<feGaussianBlur `)
+	assert.Contains(t, smilAudit.SanitizedSVG, `<pattern `)
+	smilLower := strings.ToLower(smilAudit.SanitizedSVG)
+	assert.NotContains(t, smilLower, "evil.example")
+	assert.NotContains(t, smilLower, "onbegin")
+	assert.NotContains(t, smilLower, "javascript:")
+	assert.NotContains(t, smilLower, `attributename="href"`)
+
 	// Tiny lazy SVG must fail complexity baseline
 	tiny := `<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="10"/></svg>`
 	tinyAudit := AuditAndSanitizePandaSVG(tiny, "stop")
@@ -505,6 +542,7 @@ func TestOpenAIClientErrorDetailsAndElapsedTiming(t *testing.T) {
 		require.Error(t, err)
 		require.NotNil(t, resp)
 		assert.Equal(t, "gpt-6.3-astra", resp.ResponseModel)
+		assert.Equal(t, `<svg viewBox="0 0 800 500">`, resp.OutputText)
 		assert.Contains(t, err.Error(), "timeout=150ms")
 		assert.Contains(t, err.Error(), "events=2")
 		assert.Contains(t, err.Error(), "text_chars=27")

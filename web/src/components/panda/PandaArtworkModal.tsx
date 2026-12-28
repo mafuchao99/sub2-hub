@@ -34,7 +34,7 @@ export function PandaArtworkModal({ sample, onClose }: PandaArtworkModalProps) {
           <div className='space-y-1'>
             <div className='flex flex-wrap items-center gap-2'>
               <h3 className='text-base font-semibold'>
-                熊猫 SVG 创作完整作品 · {sample.title}
+                动态 SVG 创作完整作品 · {sample.title}
               </h3>
               <span className='rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400'>
                 {sample.passed ? '核验通过' : '核验未通过'} · {sample.score} 分

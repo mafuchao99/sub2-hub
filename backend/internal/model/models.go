@@ -178,6 +178,21 @@ type PandaArtwork struct {
 	CreatedAt        time.Time `gorm:"index:idx_artwork_group_created;index" json:"created_at"`
 }
 
+// ProbeArtifact stores complete raw diagnostic payloads for graphic (panda) probes
+// (prompt, raw upstream output including partial stream output on timeout, finish_reason, and audit error)
+// for admin inspection and post-mortem analysis without polluting the public gallery or overview payloads.
+type ProbeArtifact struct {
+	ID           uint      `gorm:"primaryKey" json:"id"`
+	RunUID       string    `gorm:"size:64;uniqueIndex;not null" json:"run_uid"`
+	ChannelID    uint      `gorm:"index;not null" json:"channel_id"`
+	Suite        string    `gorm:"size:24;not null" json:"suite"`
+	Prompt       string    `gorm:"type:text;not null" json:"prompt"`
+	RawOutput    string    `gorm:"type:text;not null" json:"raw_output"`
+	FinishReason string    `gorm:"size:64" json:"finish_reason"`
+	AuditError   string    `gorm:"type:text" json:"audit_error"`
+	CreatedAt    time.Time `gorm:"index" json:"created_at"`
+}
+
 // VisionJudgeConfig stores the independent official vision judge settings (Plan A).
 // Kept completely separate from probed upstream pools so judge integrity can never be compromised.
 type VisionJudgeConfig struct {

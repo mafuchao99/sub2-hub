@@ -860,6 +860,9 @@ func (s *Scheduler) pruneOldRecords(ctx context.Context) {
 	if res := s.db.WithContext(ctx).Where("created_at < ?", cutoff).Delete(&model.PandaArtwork{}); res.Error != nil {
 		log.Printf("[scheduler] prune panda_artworks error: %v", res.Error)
 	}
+	if res := s.db.WithContext(ctx).Where("created_at < ?", cutoff).Delete(&model.ProbeArtifact{}); res.Error != nil {
+		log.Printf("[scheduler] prune probe_artifacts error: %v", res.Error)
+	}
 }
 
 func IsCandyDue(policy model.Sub2GroupPolicy, nowLocal time.Time) bool {

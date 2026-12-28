@@ -2,8 +2,11 @@ import {
   AlertTriangle,
   Brain,
   Candy,
+  Check,
   CheckCircle2,
   Code2,
+  Copy,
+  FileText,
   Loader2,
   Palette,
   X,
@@ -33,7 +36,7 @@ const RED_FLAG_LABELS: Record<string, string> = {
   candy_json_invalid: '糖果题未返回严格整数 JSON',
   candy_extra_keys: '糖果题返回了预期之外的多余键',
   panda_svg_missing: '未输出完整闭合的 SVG 代码',
-  panda_svg_too_simple: '熊猫 SVG 矢量复杂度过低（疑似敷衍/降智）',
+  panda_svg_too_simple: 'SVG 矢量复杂度过低（疑似敷衍/降智）',
   panda_svg_xml_invalid: 'SVG XML 结构不合法',
   panda_svg_no_viewbox: '缺失 viewBox 坐标系声明',
   panda_visual_failed: '独立视觉裁判未通过（主体或随机配饰未命中）',
@@ -50,11 +53,17 @@ export function ProbeSnapshotDrawer({
   const [artworkLoading, setArtworkLoading] = useState(false)
   const [artworkError, setArtworkError] = useState('')
   const [showSvgCode, setShowSvgCode] = useState(false)
+  const [showRawOutput, setShowRawOutput] = useState(false)
+  const [showPrompt, setShowPrompt] = useState(false)
+  const [copiedRaw, setCopiedRaw] = useState(false)
   const artworkCacheRef = useRef<Map<string, RunArtworkDTO>>(new Map())
 
   useEffect(() => {
     setArtworkError('')
     setShowSvgCode(false)
+    setShowRawOutput(false)
+    setShowPrompt(false)
+    setCopiedRaw(false)
     if (!run || run.suite !== 'panda' || !onFetchArtwork) {
       setArtwork(null)
       setArtworkLoading(false)
@@ -124,7 +133,7 @@ export function ProbeSnapshotDrawer({
               </h3>
               <StatusBadge status={run.verdict} />
               <span className='bg-muted-surface text-muted-copy rounded px-1.5 py-0.5 font-mono text-[10px]'>
-                {isPanda ? '熊猫创作' : '糖果答题'}
+                {isPanda ? 'SVG 创作' : '糖果答题'}
               </span>
               {run.httpStatus > 0 && (
                 <span
@@ -314,13 +323,13 @@ export function ProbeSnapshotDrawer({
             </div>
           )}
 
-          {/* 熊猫 SVG + 视觉裁判快照 */}
+          {/* 动态 SVG + 视觉裁判快照 */}
           {isPanda && (
             <div className='rounded-xl border p-4 space-y-3.5'>
               <div className='flex items-center justify-between'>
                 <div className='flex items-center gap-2 text-sm font-semibold'>
                   <Palette className='h-4 w-4 text-indigo-500' />
-                  熊猫动态 SVG 创作与视觉裁判快照
+                  动态 SVG 创作与视觉裁判快照
                   {pandaSnap?.seed && (
                     <span className='bg-muted-surface text-muted-copy rounded px-1.5 py-0.5 font-mono text-[11px] font-normal'>
                       {pandaSnap.seed}
@@ -342,14 +351,14 @@ export function ProbeSnapshotDrawer({
               ) : artwork?.sanitizedSvg ? (
                 <div className='space-y-2.5'>
                   <PandaArtworkCanvas
-                    title={artwork.title || pandaSnap?.sceneTitle || '熊猫创作'}
+                    title={artwork.title || pandaSnap?.sceneTitle || 'SVG 创作'}
                     subtitle={
                       artwork.subtitle || pandaSnap?.sceneSubtitle || ''
                     }
                     sanitizedSvg={artwork.sanitizedSvg}
                     interactive={false}
                   />
-                  <div className='flex items-center justify-between text-[11px]'>
+                  <div className='flex flex-wrap items-center justify-between gap-2 text-[11px]'>
                     <span className='text-muted-copy'>
                       矢量图元：{artwork.svgElementsCount} 个 · 隔离沙箱渲染（sandbox=&quot;&quot;）
                     </span>
@@ -359,7 +368,7 @@ export function ProbeSnapshotDrawer({
                       className='hover:bg-muted-surface inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium'
                     >
                       <Code2 className='h-3 w-3 text-indigo-500' />
-                      {showSvgCode ? '收起 SVG 源码' : '展开 SVG 源码'}
+                      {showSvgCode ? '收起清洗后 SVG' : '展开清洗后 SVG'}
                     </button>
                   </div>
                   {showSvgCode && (
@@ -375,6 +384,93 @@ export function ProbeSnapshotDrawer({
               ) : (
                 <div className='bg-muted-surface/40 text-muted-copy rounded-lg border px-3 py-2.5 text-xs'>
                   本次创作未保存可渲染的 SVG 作品（可能因上游请求失败、XML 校验未通过或图元不足被拦截）。
+                </div>
+              )}
+
+              {(artwork?.rawOutput || artwork?.prompt || artwork?.auditError) && (
+                <div className='bg-muted-surface/35 space-y-2.5 rounded-lg border p-3'>
+                  <div className='flex flex-wrap items-center justify-between gap-2 text-[11px]'>
+                    <span className='text-muted-copy inline-flex items-center gap-1.5 font-medium'>
+                      <FileText className='h-3.5 w-3.5 text-sky-500' />
+                      完整留存原始记录
+                      {artwork.finishReason && (
+                        <span className='bg-muted-surface rounded px-1.5 py-0.5 font-mono text-[10px]'>
+                          finish: {artwork.finishReason}
+                        </span>
+                      )}
+                      {artwork.rawOutput && (
+                        <span className='font-mono text-[10px]'>
+                          {artwork.rawOutput.length} chars
+                        </span>
+                      )}
+                    </span>
+                    <div className='flex flex-wrap items-center gap-1.5'>
+                      {artwork.prompt && (
+                        <button
+                          type='button'
+                          onClick={() => setShowPrompt((v) => !v)}
+                          className='hover:bg-muted-surface inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium'
+                        >
+                          {showPrompt ? '收起提示词' : '查看提示词'}
+                        </button>
+                      )}
+                      {artwork.rawOutput && (
+                        <>
+                          <button
+                            type='button'
+                            onClick={() => setShowRawOutput((v) => !v)}
+                            className='hover:bg-muted-surface inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium'
+                          >
+                            <Code2 className='h-3 w-3 text-sky-500' />
+                            {showRawOutput ? '收起原始返回' : '展开原始返回'}
+                          </button>
+                          <button
+                            type='button'
+                            onClick={() => {
+                              navigator.clipboard
+                                ?.writeText(artwork.rawOutput || '')
+                                .then(() => {
+                                  setCopiedRaw(true)
+                                  window.setTimeout(
+                                    () => setCopiedRaw(false),
+                                    1800
+                                  )
+                                })
+                                .catch(() => {})
+                            }}
+                            className='hover:bg-muted-surface inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium'
+                          >
+                            {copiedRaw ? (
+                              <>
+                                <Check className='h-3 w-3 text-emerald-500' />
+                                已复制
+                              </>
+                            ) : (
+                              <>
+                                <Copy className='h-3 w-3' />
+                                复制原始输出
+                              </>
+                            )}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  {artwork.auditError && (
+                    <div className='rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 font-mono text-[11px] text-amber-800 dark:text-amber-300'>
+                      解析 / 审计详情：{artwork.auditError}
+                    </div>
+                  )}
+                  {showPrompt && artwork.prompt && (
+                    <pre className='bg-muted-surface/70 max-h-48 overflow-auto whitespace-pre-wrap rounded-lg border p-2.5 font-mono text-[11px] leading-relaxed'>
+                      {artwork.prompt}
+                    </pre>
+                  )}
+                  {showRawOutput && artwork.rawOutput && (
+                    <pre className='bg-muted-surface/70 max-h-64 overflow-auto rounded-lg border p-2.5 font-mono text-[11px] leading-relaxed'>
+                      {artwork.rawOutput}
+                    </pre>
+                  )}
                 </div>
               )}
 

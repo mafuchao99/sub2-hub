@@ -143,7 +143,7 @@ export function EmbedLineQualityPage({
         )}
       </header>
 
-      {/* Hero 双列观测区：左「满血综合指数曲线」，右「糖果答题 + 熊猫创作」 */}
+      {/* Hero 双列观测区：左「满血综合指数曲线」，右「糖果答题 + SVG 创作」 */}
       <section className='grid gap-4 lg:grid-cols-2'>
         <div className='bg-card-surface flex flex-col justify-between rounded-2xl border p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]'>
           <div>
@@ -248,7 +248,7 @@ export function EmbedLineQualityPage({
           </div>
         </div>
 
-        {/* 右侧堆叠双卡：糖果答题 + 熊猫创作 */}
+        {/* 右侧堆叠双卡：糖果答题 + SVG 创作 */}
         <div className='flex flex-col justify-between gap-3'>
           <div className='grid flex-1 gap-3'>
             <div
@@ -324,7 +324,7 @@ export function EmbedLineQualityPage({
                 </div>
                 <div>
                   <div className='flex items-center gap-2'>
-                    <span className='text-sm font-semibold'>熊猫创作</span>
+                    <span className='text-sm font-semibold'>SVG 创作</span>
                     <span className='bg-muted-surface text-muted-copy rounded border px-1.5 py-0.5 font-mono text-[10px]'>
                       SVG + 视觉裁判
                     </span>
@@ -413,7 +413,7 @@ export function EmbedLineQualityPage({
               )}
             >
               <Palette className='h-3.5 w-3.5 text-indigo-500' />
-              熊猫创作
+              SVG 创作
             </button>
           </div>
 
@@ -564,18 +564,18 @@ export function EmbedLineQualityPage({
         </div>
       </section>
 
-      {/* 02 创作样本室（熊猫随机命题 SVG + 方案 A 独立视觉裁判验收） */}
+      {/* 02 创作样本室（随机命题动态 SVG + 方案 A 独立视觉裁判验收） */}
       <section id='panda-gallery' className='space-y-3 border-t pt-6'>
         <div className='flex flex-wrap items-center justify-between gap-2'>
           <div className='flex items-center gap-2'>
             <span className='text-muted-copy font-mono text-xs'>02</span>
             <h2 className='text-sm font-semibold'>创作样本室</h2>
             <span className='text-muted-copy hidden text-xs sm:inline'>
-              · 动态随机命题熊猫 SVG + 独立视觉裁判验收，彻底防静态图作弊
+              · 随机命题动态 SVG + 独立视觉裁判验收，彻底防静态图作弊
             </span>
           </div>
           <span className='text-muted-copy font-mono text-xs'>
-            熊猫 SVG · {activeModel.model}
+            动态 SVG · {activeModel.model}
           </span>
         </div>
 
@@ -697,14 +697,14 @@ export function EmbedLineQualityPage({
           </div>
         ) : (
           <div className='bg-card-surface text-muted-copy rounded-2xl border p-8 text-center text-xs'>
-            尚无熊猫 SVG 创作样本，开启分组「熊猫创作核验」或在管理后台触发一次创作测试后将在此展示。
+            尚无动态 SVG 创作样本，开启分组「动态 SVG 创作核验」或在管理后台触发一次创作测试后将在此展示。
           </div>
         )}
       </section>
 
       <footer className='text-muted-copy flex flex-col items-start justify-between gap-2 border-t pt-4 text-[11px] sm:flex-row sm:items-center'>
         <span>
-          检测声明：本页专注于模型防降智与满血能力核验（动态糖果推理 + 随机命题熊猫 SVG 视觉裁判），服务连通性与延迟请查看「性能健康」。
+          检测声明：本页专注于模型防降智与满血能力核验（动态糖果推理 + 随机命题动态 SVG 视觉裁判），服务连通性与延迟请查看「性能健康」。
         </span>
         <span className='shrink-0 font-mono'>Powered by sub2-hub</span>
       </footer>

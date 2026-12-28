@@ -1408,3 +1408,65 @@ func TestSyncMarksDeletedGroupsAndChannelsAsRemoved(t *testing.T) {
 	assert.False(t, chDel.Sub2Schedulable)
 	assert.Contains(t, ChannelSkipReason(p1, chDel), "删除或移出")
 }
+
+func TestSelectSVGPromptSelectionModes(t *testing.T) {
+	gdb, err := db.Open(&config.Config{
+		DatabaseDriver: "sqlite",
+		DatabaseDSN:    ":memory:",
+	})
+	require.NoError(t, err)
+
+	// Replace seeded defaults with 3 deterministic prompts (1 disabled)
+	require.NoError(t, gdb.Where("1 = 1").Delete(&model.SVGPrompt{}).Error)
+	p1 := model.SVGPrompt{Title: "P1", Content: "prompt-1", Enabled: true, SortOrder: 10}
+	p2 := model.SVGPrompt{Title: "P2", Content: "prompt-2", Enabled: false, SortOrder: 20}
+	p3 := model.SVGPrompt{Title: "P3", Content: "prompt-3", Enabled: true, SortOrder: 30}
+	p4 := model.SVGPrompt{Title: "P4", Content: "prompt-4", Enabled: true, SortOrder: 40}
+	require.NoError(t, gdb.Create(&p1).Error)
+	require.NoError(t, gdb.Create(&p2).Error)
+	require.NoError(t, gdb.Create(&p3).Error)
+	require.NoError(t, gdb.Create(&p4).Error)
+
+	runner := NewProbeRunner(gdb, nil, nil, nil, nil, nil, 2)
+
+	// 1. Fixed mode
+	require.NoError(t, gdb.Model(&model.SVGPromptConfig{}).Where("1 = 1").Updates(map[string]any{
+		"selection_mode":  "fixed",
+		"fixed_prompt_id": p3.ID,
+	}).Error)
+	for i := 0; i < 4; i++ {
+		spec, selErr := runner.selectSVGPrompt(context.Background())
+		require.NoError(t, selErr)
+		assert.Equal(t, "prompt-3", spec.Prompt)
+	}
+
+	// 2. Sequential mode (skips disabled p2, cycles p1 -> p3 -> p4 -> p1)
+	require.NoError(t, gdb.Model(&model.SVGPromptConfig{}).Where("1 = 1").Updates(map[string]any{
+		"selection_mode":    "sequential",
+		"sequential_cursor": 0,
+	}).Error)
+	gotSeq := make([]string, 0, 4)
+	for i := 0; i < 4; i++ {
+		spec, selErr := runner.selectSVGPrompt(context.Background())
+		require.NoError(t, selErr)
+		gotSeq = append(gotSeq, spec.Prompt)
+	}
+	assert.Equal(t, []string{"prompt-1", "prompt-3", "prompt-4", "prompt-1"}, gotSeq)
+
+	// 3. Random subset mode (only p1 and p4)
+	subsetJSON, _ := json.Marshal([]uint{p1.ID, p2.ID, p4.ID})
+	require.NoError(t, gdb.Model(&model.SVGPromptConfig{}).Where("1 = 1").Updates(map[string]any{
+		"selection_mode":           "random_subset",
+		"selected_prompt_ids_json": string(subsetJSON),
+	}).Error)
+	for i := 0; i < 12; i++ {
+		spec, selErr := runner.selectSVGPrompt(context.Background())
+		require.NoError(t, selErr)
+		assert.Contains(t, []string{"prompt-1", "prompt-4"}, spec.Prompt)
+	}
+
+	// 4. All disabled -> ErrProbeSkipped (0 spend)
+	require.NoError(t, gdb.Model(&model.SVGPrompt{}).Where("1 = 1").Update("enabled", false).Error)
+	_, selErr := runner.selectSVGPrompt(context.Background())
+	require.ErrorIs(t, selErr, ErrProbeSkipped)
+}

@@ -206,4 +206,80 @@ export const hubApi = {
       token
     )
   },
+
+  getSvgPrompts(token: string) {
+    return requestJson<import('@/types/monitor').SVGPromptsOverviewDTO>(
+      '/api/admin/svg-prompts',
+      { method: 'GET' },
+      token
+    )
+  },
+
+  createSvgPrompt(
+    token: string,
+    payload: { title?: string; content: string; enabled?: boolean }
+  ) {
+    return requestJson<import('@/types/monitor').SVGPromptsOverviewDTO>(
+      '/api/admin/svg-prompts',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token
+    )
+  },
+
+  updateSvgPrompt(
+    token: string,
+    id: number,
+    payload: {
+      title?: string
+      content?: string
+      enabled?: boolean
+      sortOrder?: number
+    }
+  ) {
+    return requestJson<import('@/types/monitor').SVGPromptsOverviewDTO>(
+      `/api/admin/svg-prompts/${id}`,
+      { method: 'PUT', body: JSON.stringify(payload) },
+      token
+    )
+  },
+
+  deleteSvgPrompt(token: string, id: number) {
+    return requestJson<import('@/types/monitor').SVGPromptsOverviewDTO>(
+      `/api/admin/svg-prompts/${id}`,
+      { method: 'DELETE' },
+      token
+    )
+  },
+
+  updateSvgPromptConfig(
+    token: string,
+    payload: {
+      selectionMode?: import('@/types/monitor').SVGPromptSelectionMode
+      selectedPromptIds?: number[]
+      fixedPromptId?: number
+      resetCursor?: boolean
+    }
+  ) {
+    return requestJson<import('@/types/monitor').SVGPromptsOverviewDTO>(
+      '/api/admin/svg-prompts/config',
+      { method: 'PUT', body: JSON.stringify(payload) },
+      token
+    )
+  },
+
+  reorderSvgPrompts(token: string, ids: number[]) {
+    return requestJson<import('@/types/monitor').SVGPromptsOverviewDTO>(
+      '/api/admin/svg-prompts/reorder',
+      { method: 'POST', body: JSON.stringify({ ids }) },
+      token
+    )
+  },
+
+  resetDefaultSvgPrompts(token: string) {
+    return requestJson<import('@/types/monitor').SVGPromptsOverviewDTO>(
+      '/api/admin/svg-prompts/reset-defaults',
+      { method: 'POST' },
+      token
+    )
+  },
 }

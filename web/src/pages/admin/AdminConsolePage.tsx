@@ -10,6 +10,7 @@ import {
   Palette,
   RefreshCw,
   Server,
+  Sparkles,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { ScorePill, StatusBadge } from '@/components/ui/status-badge'
@@ -20,6 +21,8 @@ import type {
   ProbeRunRecord,
   PublicVirtualLineSummary,
   RunArtworkDTO,
+  SVGPromptSelectionMode,
+  SVGPromptsOverviewDTO,
   Sub2Group,
   Sub2SourceConfig,
   VirtualLineConfig,
@@ -28,11 +31,13 @@ import type {
 import { GroupsManagementPanel } from './GroupsManagementPanel'
 import { ProbeConfigModal } from './ProbeConfigModal'
 import { ProbeSnapshotDrawer } from './ProbeSnapshotDrawer'
+import { SvgPromptsPanel } from './SvgPromptsPanel'
 import { VirtualLinesPanel } from './VirtualLinesPanel'
 
 type AdminTab =
   | 'groups'
   | 'virtual-lines'
+  | 'svg-prompts'
   | 'runs'
   | 'sources'
   | 'error-logs'
@@ -44,9 +49,32 @@ interface AdminConsolePageProps {
   probeRuns: ProbeRunRecord[]
   sources: Sub2SourceConfig[]
   visionJudge: VisionJudgeConfigDTO
+  svgPrompts: SVGPromptsOverviewDTO
   errorLogs: MockSub2ErrorLog[]
   probingTarget: { channelId: number; suite: 'candy' | 'panda' } | null
   isLiveBackend: boolean
+  onCreateSvgPrompt: (payload: {
+    title?: string
+    content: string
+    enabled?: boolean
+  }) => Promise<void>
+  onUpdateSvgPrompt: (
+    id: number,
+    payload: {
+      title?: string
+      content?: string
+      enabled?: boolean
+    }
+  ) => Promise<void>
+  onDeleteSvgPrompt: (id: number) => Promise<void>
+  onUpdateSvgPromptConfig: (payload: {
+    selectionMode?: SVGPromptSelectionMode
+    selectedPromptIds?: number[]
+    fixedPromptId?: number
+    resetCursor?: boolean
+  }) => Promise<void>
+  onReorderSvgPrompts: (ids: number[]) => Promise<void>
+  onResetDefaultSvgPrompts: () => Promise<void>
   onFetchRunArtwork?: (
     runUid: string,
     signal?: AbortSignal
@@ -104,6 +132,7 @@ const NAV_ITEMS: {
 }[] = [
   { id: 'groups', label: '分组与上游渠道', icon: Server },
   { id: 'virtual-lines', label: '企业线路聚合', icon: Layers },
+  { id: 'svg-prompts', label: 'SVG 提示词库', icon: Sparkles },
   { id: 'runs', label: '探测流水与作品快照', icon: Activity },
   { id: 'sources', label: 'Sub2 只读源 & 视觉裁判', icon: Database },
   { id: 'error-logs', label: '错误日志分析', badge: 'Phase 2', icon: FileWarning },
@@ -116,9 +145,16 @@ export function AdminConsolePage({
   probeRuns,
   sources,
   visionJudge,
+  svgPrompts,
   errorLogs,
   probingTarget,
   isLiveBackend,
+  onCreateSvgPrompt,
+  onUpdateSvgPrompt,
+  onDeleteSvgPrompt,
+  onUpdateSvgPromptConfig,
+  onReorderSvgPrompts,
+  onResetDefaultSvgPrompts,
   onFetchRunArtwork,
   onSaveSource,
   onSyncSource,
@@ -400,6 +436,20 @@ export function AdminConsolePage({
             onToggleChannelProbe={onToggleChannelProbe}
             onUpdateChannelWeight={onUpdateChannelWeight}
             onSwitchToEmbedPreview={onSwitchToEmbedPreview}
+            onNotify={showToast}
+          />
+        )}
+
+        {/* Tab 2.5: 自定义 SVG 提示词库与抽取规则 */}
+        {activeTab === 'svg-prompts' && (
+          <SvgPromptsPanel
+            data={svgPrompts}
+            onCreatePrompt={onCreateSvgPrompt}
+            onUpdatePrompt={onUpdateSvgPrompt}
+            onDeletePrompt={onDeleteSvgPrompt}
+            onUpdateConfig={onUpdateSvgPromptConfig}
+            onReorderPrompts={onReorderSvgPrompts}
+            onResetDefaults={onResetDefaultSvgPrompts}
             onNotify={showToast}
           />
         )}

@@ -17,6 +17,7 @@ import (
 
 	"sub2-hub/internal/config"
 	"sub2-hub/internal/crypto"
+	"sub2-hub/internal/db"
 	"sub2-hub/internal/model"
 	"sub2-hub/internal/probe"
 	"sub2-hub/internal/service"
@@ -330,6 +331,7 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 	}
 
 	judgeDTO := h.getVisionJudgeDTO(ctx)
+	svgPromptsDTO := h.getSVGPromptsDTO(ctx)
 
 	c.JSON(http.StatusOK, gin.H{
 		"sources":         sourceDTOs,
@@ -338,6 +340,7 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 		"publicSummaries": publicSummaries,
 		"probeRuns":       runDTOs,
 		"visionJudge":     judgeDTO,
+		"svgPrompts":      svgPromptsDTO,
 	})
 }
 
@@ -855,6 +858,385 @@ func (h *AdminHandler) PatchVirtualLine(c *gin.Context) {
 
 func (h *AdminHandler) GetVisionJudge(c *gin.Context) {
 	c.JSON(http.StatusOK, h.getVisionJudgeDTO(c.Request.Context()))
+}
+
+func (h *AdminHandler) getSVGPromptsDTO(ctx context.Context) gin.H {
+	var items []model.SVGPrompt
+	_ = h.db.WithContext(ctx).Order("sort_order ASC, id ASC").Find(&items).Error
+
+	var cfg model.SVGPromptConfig
+	if err := h.db.WithContext(ctx).Order("id ASC").First(&cfg).Error; err != nil {
+		cfg = model.SVGPromptConfig{
+			SelectionMode:         "random_all",
+			SelectedPromptIDsJSON: "[]",
+		}
+	}
+	var selectedIDs []uint
+	_ = json.Unmarshal([]byte(cfg.SelectedPromptIDsJSON), &selectedIDs)
+	if selectedIDs == nil {
+		selectedIDs = []uint{}
+	}
+	mode := strings.TrimSpace(cfg.SelectionMode)
+	if mode == "" {
+		mode = "random_all"
+	}
+
+	itemDTOs := make([]gin.H, 0, len(items))
+	for _, p := range items {
+		itemDTOs = append(itemDTOs, gin.H{
+			"id":        p.ID,
+			"title":     p.Title,
+			"content":   p.Content,
+			"enabled":   p.Enabled,
+			"sortOrder": p.SortOrder,
+			"createdAt": p.CreatedAt,
+			"updatedAt": p.UpdatedAt,
+		})
+	}
+
+	return gin.H{
+		"config": gin.H{
+			"selectionMode":     mode,
+			"selectedPromptIds": selectedIDs,
+			"fixedPromptId":     cfg.FixedPromptID,
+			"sequentialCursor":  cfg.SequentialCursor,
+		},
+		"items": itemDTOs,
+	}
+}
+
+func (h *AdminHandler) ensureSVGPromptConfig(ctx context.Context) (*model.SVGPromptConfig, error) {
+	var cfg model.SVGPromptConfig
+	err := h.db.WithContext(ctx).Order("id ASC").First(&cfg).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		cfg = model.SVGPromptConfig{
+			SelectionMode:         "random_all",
+			SelectedPromptIDsJSON: "[]",
+			FixedPromptID:         0,
+			SequentialCursor:      0,
+			SeededDefaults:        true,
+			UpdatedAt:             time.Now().UTC(),
+		}
+		if createErr := h.db.WithContext(ctx).Create(&cfg).Error; createErr != nil {
+			return nil, createErr
+		}
+		return &cfg, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func derivePromptTitle(title, content string) string {
+	t := strings.TrimSpace(title)
+	if t != "" {
+		runes := []rune(t)
+		if len(runes) > 60 {
+			return string(runes[:60])
+		}
+		return t
+	}
+	clean := strings.TrimSpace(content)
+	clean = strings.TrimPrefix(clean, "用 SVG 画一只正在")
+	clean = strings.TrimPrefix(clean, "用 SVG 画一头正在")
+	clean = strings.TrimPrefix(clean, "用 SVG 画")
+	clean = strings.TrimRight(clean, "。！？.!?")
+	clean = strings.TrimSpace(clean)
+	if clean == "" {
+		clean = strings.TrimSpace(content)
+	}
+	runes := []rune(clean)
+	if len(runes) > 28 {
+		return string(runes[:28]) + "…"
+	}
+	return clean
+}
+
+func (h *AdminHandler) GetSVGPrompts(c *gin.Context) {
+	c.JSON(http.StatusOK, h.getSVGPromptsDTO(c.Request.Context()))
+}
+
+func (h *AdminHandler) CreateSVGPrompt(c *gin.Context) {
+	var req struct {
+		Title   string `json:"title"`
+		Content string `json:"content" binding:"required"`
+		Enabled *bool  `json:"enabled"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	content := strings.TrimSpace(req.Content)
+	if content == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "提示词内容不能为空"})
+		return
+	}
+	if len([]rune(content)) > 2000 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "单条提示词最多 2000 字符"})
+		return
+	}
+
+	ctx := c.Request.Context()
+	if _, err := h.ensureSVGPromptConfig(ctx); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	var maxOrder int
+	_ = h.db.WithContext(ctx).Model(&model.SVGPrompt{}).Select("COALESCE(MAX(sort_order), 0)").Scan(&maxOrder).Error
+
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	now := time.Now().UTC()
+	p := model.SVGPrompt{
+		Title:     derivePromptTitle(req.Title, content),
+		Content:   content,
+		Enabled:   enabled,
+		SortOrder: maxOrder + 10,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := h.db.WithContext(ctx).Create(&p).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, h.getSVGPromptsDTO(ctx))
+}
+
+func (h *AdminHandler) UpdateSVGPrompt(c *gin.Context) {
+	id, err := parseUintParam(c, "id")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid prompt id"})
+		return
+	}
+	ctx := c.Request.Context()
+	var p model.SVGPrompt
+	if err := h.db.WithContext(ctx).First(&p, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "prompt not found"})
+		return
+	}
+
+	var req struct {
+		Title     *string `json:"title"`
+		Content   *string `json:"content"`
+		Enabled   *bool   `json:"enabled"`
+		SortOrder *int    `json:"sortOrder"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	updates := map[string]any{"updated_at": time.Now().UTC()}
+	nextContent := p.Content
+	if req.Content != nil {
+		content := strings.TrimSpace(*req.Content)
+		if content == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "提示词内容不能为空"})
+			return
+		}
+		if len([]rune(content)) > 2000 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "单条提示词最多 2000 字符"})
+			return
+		}
+		nextContent = content
+		updates["content"] = content
+	}
+	if req.Title != nil {
+		updates["title"] = derivePromptTitle(*req.Title, nextContent)
+	}
+	if req.Enabled != nil {
+		updates["enabled"] = *req.Enabled
+	}
+	if req.SortOrder != nil {
+		updates["sort_order"] = *req.SortOrder
+	}
+
+	if err := h.db.WithContext(ctx).Model(&p).Updates(updates).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, h.getSVGPromptsDTO(ctx))
+}
+
+func (h *AdminHandler) DeleteSVGPrompt(c *gin.Context) {
+	id, err := parseUintParam(c, "id")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid prompt id"})
+		return
+	}
+	ctx := c.Request.Context()
+	if err := h.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Delete(&model.SVGPrompt{}, id).Error; err != nil {
+			return err
+		}
+		var cfg model.SVGPromptConfig
+		if err := tx.Order("id ASC").First(&cfg).Error; err == nil {
+			var selected []uint
+			_ = json.Unmarshal([]byte(cfg.SelectedPromptIDsJSON), &selected)
+			filtered := make([]uint, 0, len(selected))
+			changed := false
+			for _, sid := range selected {
+				if sid == id {
+					changed = true
+					continue
+				}
+				filtered = append(filtered, sid)
+			}
+			updates := map[string]any{}
+			if changed {
+				b, _ := json.Marshal(filtered)
+				updates["selected_prompt_ids_json"] = string(b)
+			}
+			if cfg.FixedPromptID == id {
+				updates["fixed_prompt_id"] = uint(0)
+			}
+			if len(updates) > 0 {
+				updates["updated_at"] = time.Now().UTC()
+				if err := tx.Model(&cfg).Updates(updates).Error; err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, h.getSVGPromptsDTO(ctx))
+}
+
+func (h *AdminHandler) UpdateSVGPromptConfig(c *gin.Context) {
+	var req struct {
+		SelectionMode     *string `json:"selectionMode"`
+		SelectedPromptIDs []uint  `json:"selectedPromptIds"`
+		FixedPromptID     *uint   `json:"fixedPromptId"`
+		ResetCursor       bool    `json:"resetCursor"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	ctx := c.Request.Context()
+	cfg, err := h.ensureSVGPromptConfig(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	updates := map[string]any{"updated_at": time.Now().UTC()}
+	if req.SelectionMode != nil {
+		mode := strings.ToLower(strings.TrimSpace(*req.SelectionMode))
+		switch mode {
+		case "random_all", "sequential", "random_subset", "fixed":
+			updates["selection_mode"] = mode
+		default:
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid selectionMode (expected random_all, sequential, random_subset, or fixed)"})
+			return
+		}
+	}
+	if req.SelectedPromptIDs != nil {
+		seen := make(map[uint]bool, len(req.SelectedPromptIDs))
+		deduped := make([]uint, 0, len(req.SelectedPromptIDs))
+		for _, pid := range req.SelectedPromptIDs {
+			if pid == 0 || seen[pid] {
+				continue
+			}
+			seen[pid] = true
+			deduped = append(deduped, pid)
+		}
+		b, _ := json.Marshal(deduped)
+		updates["selected_prompt_ids_json"] = string(b)
+	}
+	if req.FixedPromptID != nil {
+		updates["fixed_prompt_id"] = *req.FixedPromptID
+	}
+	if req.ResetCursor {
+		updates["sequential_cursor"] = 0
+	}
+
+	if err := h.db.WithContext(ctx).Model(cfg).Updates(updates).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, h.getSVGPromptsDTO(ctx))
+}
+
+func (h *AdminHandler) ReorderSVGPrompts(c *gin.Context) {
+	var req struct {
+		IDs []uint `json:"ids" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	ctx := c.Request.Context()
+	now := time.Now().UTC()
+	if err := h.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for idx, id := range req.IDs {
+			if id == 0 {
+				continue
+			}
+			if err := tx.Model(&model.SVGPrompt{}).Where("id = ?", id).Updates(map[string]any{
+				"sort_order": (idx + 1) * 10,
+				"updated_at": now,
+			}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, h.getSVGPromptsDTO(ctx))
+}
+
+func (h *AdminHandler) ResetDefaultSVGPrompts(c *gin.Context) {
+	ctx := c.Request.Context()
+	if _, err := h.ensureSVGPromptConfig(ctx); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	var existing []model.SVGPrompt
+	_ = h.db.WithContext(ctx).Find(&existing).Error
+	existsByContent := make(map[string]bool, len(existing))
+	maxOrder := 0
+	for _, p := range existing {
+		existsByContent[strings.TrimSpace(p.Content)] = true
+		if p.SortOrder > maxOrder {
+			maxOrder = p.SortOrder
+		}
+	}
+	now := time.Now().UTC()
+	if err := h.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for _, item := range db.DefaultSVGPromptSeeds {
+			if existsByContent[strings.TrimSpace(item.Content)] {
+				continue
+			}
+			maxOrder += 10
+			p := model.SVGPrompt{
+				Title:     item.Title,
+				Content:   item.Content,
+				Enabled:   true,
+				SortOrder: maxOrder,
+				CreatedAt: now,
+				UpdatedAt: now,
+			}
+			if err := tx.Create(&p).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, h.getSVGPromptsDTO(ctx))
 }
 
 func (h *AdminHandler) UpdateVisionJudge(c *gin.Context) {

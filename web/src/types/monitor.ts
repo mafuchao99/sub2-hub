@@ -334,6 +334,34 @@ export interface VisionJudgeConfigDTO {
   timeoutSec: number
 }
 
+export type SVGPromptSelectionMode =
+  | 'random_all'
+  | 'sequential'
+  | 'random_subset'
+  | 'fixed'
+
+export interface SVGPromptItem {
+  id: number
+  title: string
+  content: string
+  enabled: boolean
+  sortOrder: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface SVGPromptConfigDTO {
+  selectionMode: SVGPromptSelectionMode
+  selectedPromptIds: number[]
+  fixedPromptId: number
+  sequentialCursor: number
+}
+
+export interface SVGPromptsOverviewDTO {
+  config: SVGPromptConfigDTO
+  items: SVGPromptItem[]
+}
+
 export interface MockSub2ErrorLog {
   id: number
   createdAt: string

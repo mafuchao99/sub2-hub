@@ -92,18 +92,34 @@ func (j *HTTPVisionJudge) Evaluate(
 	}
 
 	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
-	judgePrompt := fmt.Sprintf(
-		"你是严格的 AI 生成矢量插画评审官。请观察这张由被测模型编写 SVG 渲染出的图片，对照以下本次随机出题要求逐项核验：\n"+
-			"1. 主角（has_subject）：画面中是否清晰可辨地画出了「%s」？\n"+
-			"2. 核心场景（has_scene）：是否体现了「%s」？\n"+
-			"3. 随机细节 1（has_accessory）：是否包含「%s」？\n"+
-			"4. 随机细节 2（has_prop_item）：是否包含「%s」？\n"+
-			"5. 构图连贯性（coherent_composition）：主体、动作与背景是否空间协调（不是散乱几何图形、空白或鬼画符）？\n"+
-			"6. 综合视觉评分（visual_score）：0-100 整数（85+ 为优秀完整，70-84 为清晰可辨，60 以下为涂鸦/崩坏/跑题）。\n"+
-			"请严格只输出 JSON，不要附带其他文字：\n"+
-			"{\"has_subject\":bool,\"has_scene\":bool,\"has_accessory\":bool,\"has_prop_item\":bool,\"coherent_composition\":bool,\"visual_score\":int,\"reason\":\"一句话中文评价\"}",
-		spec.Subject, spec.SceneDesc, spec.Accessory, spec.PropItem,
-	)
+	hasExtraDetails := strings.TrimSpace(spec.Accessory) != "" || strings.TrimSpace(spec.PropItem) != ""
+	var judgePrompt string
+	if hasExtraDetails {
+		judgePrompt = fmt.Sprintf(
+			"你是严格的 AI 生成矢量插画评审官。请观察这张由被测模型编写 SVG 渲染出的图片，对照以下本次随机出题要求逐项核验：\n"+
+				"1. 主角（has_subject）：画面中是否清晰可辨地画出了「%s」？\n"+
+				"2. 核心场景（has_scene）：是否体现了「%s」？\n"+
+				"3. 随机细节 1（has_accessory）：是否包含「%s」？\n"+
+				"4. 随机细节 2（has_prop_item）：是否包含「%s」？\n"+
+				"5. 构图连贯性（coherent_composition）：主体、动作与背景是否空间协调（不是散乱几何图形、空白或鬼画符）？\n"+
+				"6. 综合视觉评分（visual_score）：0-100 整数（85+ 为优秀完整，70-84 为清晰可辨，60 以下为涂鸦/崩坏/跑题）。\n"+
+				"请严格只输出 JSON，不要附带其他文字：\n"+
+				"{\"has_subject\":bool,\"has_scene\":bool,\"has_accessory\":bool,\"has_prop_item\":bool,\"coherent_composition\":bool,\"visual_score\":int,\"reason\":\"一句话中文评价\"}",
+			spec.Subject, spec.SceneDesc, spec.Accessory, spec.PropItem,
+		)
+	} else {
+		judgePrompt = fmt.Sprintf(
+			"你是严格的 AI 生成矢量插画评审官。请观察这张由被测模型编写 SVG 渲染出的图片，对照以下创作命题逐项核验：\n"+
+				"命题：「%s」\n"+
+				"1. 主体识别（has_subject）：画面中是否清晰可辨地画出了命题中的核心主角？\n"+
+				"2. 动作与场景（has_scene）：画面是否准确体现了命题中的动作、载具或场景？\n"+
+				"3. 构图连贯性（coherent_composition）：主体与载具/场景是否结构合理、比例协调（不是散乱几何图形、空白或涂鸦）？\n"+
+				"4. 综合视觉评分（visual_score）：0-100 整数（85+ 为优秀完整，70-84 为清晰可辨，60 以下为涂鸦/崩坏/跑题）。\n"+
+				"请严格只输出 JSON，不要附带其他文字：\n"+
+				"{\"has_subject\":bool,\"has_scene\":bool,\"has_accessory\":true,\"has_prop_item\":true,\"coherent_composition\":bool,\"visual_score\":int,\"reason\":\"一句话中文评价\"}",
+			spec.Prompt,
+		)
+	}
 
 	payload := map[string]any{
 		"model":       settings.Model,
@@ -176,13 +192,19 @@ func (j *HTTPVisionJudge) Evaluate(
 		verdict.Reason = string([]rune(verdict.Reason)[:120])
 	}
 
-	// Pass rule: Subject + Scene + Coherent + BOTH randomized anti-cheat details + visual_score >= minScore.
-	verdict.Passed = verdict.HasSubject &&
-		verdict.HasScene &&
-		verdict.CoherentComposition &&
-		verdict.HasAccessory &&
-		verdict.HasPropItem &&
-		verdict.VisualScore >= minScore
+	if hasExtraDetails {
+		verdict.Passed = verdict.HasSubject &&
+			verdict.HasScene &&
+			verdict.CoherentComposition &&
+			verdict.HasAccessory &&
+			verdict.HasPropItem &&
+			verdict.VisualScore >= minScore
+	} else {
+		verdict.Passed = verdict.HasSubject &&
+			verdict.HasScene &&
+			verdict.CoherentComposition &&
+			verdict.VisualScore >= minScore
+	}
 
 	return &verdict, nil
 }

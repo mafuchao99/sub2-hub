@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"regexp"
 	"strings"
 	"sync"
@@ -40,6 +41,7 @@ type ProbeRunner struct {
 	sem chan struct{} // shared concurrency cap across BOTH scheduled and manual probes
 
 	mu        sync.Mutex
+	promptMu  sync.Mutex
 	inFlight  map[string]struct{} // keyed by "sourceID:sub2AccountID" so the same real key is never probed concurrently
 	stateLock map[uint]*sync.Mutex
 }
@@ -342,6 +344,96 @@ func (r *ProbeRunner) isAutoProbeStillEnabled(ctx context.Context, sourceID, pol
 	return ChannelSkipReason(p, ch) == ""
 }
 
+func (r *ProbeRunner) selectSVGPrompt(ctx context.Context) (probe.PandaPromptSpec, error) {
+	r.promptMu.Lock()
+	defer r.promptMu.Unlock()
+
+	var enabled []model.SVGPrompt
+	if err := r.db.WithContext(ctx).
+		Where("enabled = ?", true).
+		Order("sort_order ASC, id ASC").
+		Find(&enabled).Error; err != nil {
+		return probe.PandaPromptSpec{}, fmt.Errorf("load svg prompts: %w", err)
+	}
+	if len(enabled) == 0 {
+		return probe.PandaPromptSpec{}, fmt.Errorf("%w: SVG 提示词库为空或已全部停用，请在「SVG 提示词库」中启用至少一条提示词", ErrProbeSkipped)
+	}
+
+	var cfg model.SVGPromptConfig
+	if err := r.db.WithContext(ctx).Order("id ASC").First(&cfg).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return probe.PandaPromptSpec{}, fmt.Errorf("load svg prompt config: %w", err)
+		}
+		cfg.SelectionMode = "random_all"
+	}
+
+	pickRandom := func(list []model.SVGPrompt) model.SVGPrompt {
+		if len(list) == 1 {
+			return list[0]
+		}
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(list))))
+		if err != nil {
+			return list[0]
+		}
+		return list[int(n.Int64())]
+	}
+
+	var chosen model.SVGPrompt
+	switch cfg.SelectionMode {
+	case "fixed":
+		found := false
+		if cfg.FixedPromptID > 0 {
+			for _, p := range enabled {
+				if p.ID == cfg.FixedPromptID {
+					chosen = p
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			chosen = enabled[0]
+		}
+
+	case "random_subset":
+		var selectedIDs []uint
+		_ = json.Unmarshal([]byte(cfg.SelectedPromptIDsJSON), &selectedIDs)
+		selectedSet := make(map[uint]bool, len(selectedIDs))
+		for _, id := range selectedIDs {
+			selectedSet[id] = true
+		}
+		subset := make([]model.SVGPrompt, 0, len(selectedIDs))
+		for _, p := range enabled {
+			if selectedSet[p.ID] {
+				subset = append(subset, p)
+			}
+		}
+		if len(subset) > 0 {
+			chosen = pickRandom(subset)
+		} else {
+			chosen = pickRandom(enabled)
+		}
+
+	case "sequential":
+		idx := cfg.SequentialCursor
+		if idx < 0 {
+			idx = 0
+		}
+		chosen = enabled[idx%len(enabled)]
+		nextCursor := (idx + 1) % len(enabled)
+		if cfg.ID > 0 {
+			_ = r.db.WithContext(ctx).Model(&model.SVGPromptConfig{}).
+				Where("id = ?", cfg.ID).
+				Update("sequential_cursor", nextCursor).Error
+		}
+
+	default: // "random_all"
+		chosen = pickRandom(enabled)
+	}
+
+	return probe.BuildCustomSVGPromptSpec(chosen.ID, chosen.Title, chosen.Content), nil
+}
+
 func (r *ProbeRunner) runPandaProbe(
 	ctx context.Context,
 	runUID string,
@@ -352,7 +444,10 @@ func (r *ProbeRunner) runPandaProbe(
 	manual bool,
 	preOutboundCheck func(context.Context) bool,
 ) (*model.ProbeRun, error) {
-	spec := probe.GeneratePandaPrompt(policy.PandaCustomTheme)
+	spec, err := r.selectSVGPrompt(ctx)
+	if err != nil {
+		return nil, err
+	}
 	resp, callErr := r.openai.Do(ctx, probe.OpenAIRequest{
 		BaseURL:         cred.BaseURL,
 		APIKey:          cred.APIKey,
@@ -360,7 +455,7 @@ func (r *ProbeRunner) runPandaProbe(
 		APIMode:         policy.APIMode,
 		Model:           effectiveModel,
 		ReasoningEffort: policy.ReasoningEffort,
-		SystemPrompt:    "你是一位精通矢量几何构图与编辑美学插画的前端工程师。严格只输出纯净、自包含的 <svg>...</svg> 代码，禁止包含 <script>、事件属性、@import 或外链资源。",
+		SystemPrompt:    "你是一位精通 SVG 矢量插画与动画的前端工程师。严格只输出完整闭合的 <svg viewBox=\"0 0 800 500\" xmlns=\"http://www.w3.org/2000/svg\">...</svg> 代码，不要附带 Markdown 或解释文字，禁止包含 <script> 或外链资源。",
 		UserPrompt:      spec.Prompt,
 		MaxOutputTokens: 0,
 	})
@@ -410,7 +505,7 @@ func (r *ProbeRunner) runPandaProbe(
 			},
 		})
 		run.SnapshotJSON = string(snap)
-		err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			if err := tx.Create(run).Error; err != nil {
 				return err
 			}
@@ -594,7 +689,7 @@ func (r *ProbeRunner) runPandaProbe(
 	run.SnapshotJSON = string(snap)
 	checksBytes, _ := json.Marshal(checks)
 
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(run).Error; err != nil {
 			return err
 		}

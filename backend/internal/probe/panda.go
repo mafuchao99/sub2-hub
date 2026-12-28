@@ -18,6 +18,7 @@ const (
 )
 
 type PandaPromptSpec struct {
+	PromptID      uint   `json:"prompt_id,omitempty"`
 	Seed          string `json:"seed"`
 	Subject       string `json:"subject"`
 	SceneTitle    string `json:"scene_title"`
@@ -143,6 +144,30 @@ func GeneratePandaPrompt(customSubject string) PandaPromptSpec {
 		Atmosphere:    atmo,
 		RequiredProps: reqSummary,
 		Prompt:        prompt,
+	}
+}
+
+// BuildCustomSVGPromptSpec wraps a user-configured SVG prompt verbatim into a PandaPromptSpec.
+func BuildCustomSVGPromptSpec(promptID uint, title, content string) PandaPromptSpec {
+	cleanContent := strings.TrimSpace(content)
+	cleanTitle := strings.TrimSpace(title)
+	if cleanTitle == "" {
+		runes := []rune(cleanContent)
+		if len(runes) > 24 {
+			cleanTitle = string(runes[:24]) + "…"
+		} else {
+			cleanTitle = cleanContent
+		}
+	}
+	return PandaPromptSpec{
+		PromptID:      promptID,
+		Seed:          "svg-" + randomHex(3),
+		Subject:       cleanTitle,
+		SceneTitle:    cleanTitle,
+		SceneSubtitle: cleanContent,
+		SceneDesc:     cleanContent,
+		RequiredProps: cleanContent,
+		Prompt:        cleanContent,
 	}
 }
 

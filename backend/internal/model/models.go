@@ -193,6 +193,29 @@ type ProbeArtifact struct {
 	CreatedAt    time.Time `gorm:"index" json:"created_at"`
 }
 
+// SVGPrompt stores a customizable SVG creation probe prompt that admins can add, edit, disable, or delete.
+type SVGPrompt struct {
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	Title     string    `gorm:"size:120" json:"title"`
+	Content   string    `gorm:"type:text;not null" json:"content"`
+	Enabled   bool      `gorm:"not null" json:"enabled"`
+	SortOrder int       `gorm:"not null;default:0" json:"sort_order"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// SVGPromptConfig stores the global selection rule for choosing prompts from SVGPrompt.
+// SelectionMode: "random_all" | "sequential" | "random_subset" | "fixed"
+type SVGPromptConfig struct {
+	ID                    uint      `gorm:"primaryKey" json:"id"`
+	SelectionMode         string    `gorm:"size:32;not null" json:"selection_mode"`
+	SelectedPromptIDsJSON string    `gorm:"type:text;not null" json:"-"`
+	FixedPromptID         uint      `gorm:"not null;default:0" json:"fixed_prompt_id"`
+	SequentialCursor      int       `gorm:"not null;default:0" json:"sequential_cursor"`
+	SeededDefaults        bool      `gorm:"not null;default:false" json:"seeded_defaults"`
+	UpdatedAt             time.Time `json:"updated_at"`
+}
+
 // VisionJudgeConfig stores the independent official vision judge settings (Plan A).
 // Kept completely separate from probed upstream pools so judge integrity can never be compromised.
 type VisionJudgeConfig struct {

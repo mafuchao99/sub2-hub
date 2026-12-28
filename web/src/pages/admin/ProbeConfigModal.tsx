@@ -554,19 +554,8 @@ export function ProbeConfigModal({
                     ))}
                   </div>
                 </div>
-                <div>
-                  <label className='text-muted-copy mb-1 block text-[11px]'>
-                    创作主角主题（留空则自动随机主角，也可手动固定）
-                  </label>
-                  <input
-                    type='text'
-                    value={draft.pandaCustomTheme ?? ''}
-                    onChange={(e) =>
-                      setDraft({ ...draft, pandaCustomTheme: e.target.value })
-                    }
-                    placeholder='留空随机（大熊猫 / 小橘猫 / 柯基犬 / 小狐狸 / 小企鹅等）'
-                    className='bg-surface w-full rounded-lg border px-2.5 py-1.5 text-xs outline-none focus:border-indigo-500'
-                  />
+                <div className='bg-muted-surface/60 text-muted-copy rounded-lg border px-3 py-2 text-[11px]'>
+                  SVG 探测提示词列表与抽取规则（完全随机 / 顺序轮换 / 指定范围随机 / 固定单条）统一在左侧菜单「SVG 提示词库」中维护。
                 </div>
               </div>
             )}

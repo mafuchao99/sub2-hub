@@ -48,6 +48,13 @@ func NewRouter(
 		admin.PATCH("/virtual-lines/:id", adminHandler.PatchVirtualLine)
 		admin.GET("/vision-judge", adminHandler.GetVisionJudge)
 		admin.PUT("/vision-judge", adminHandler.UpdateVisionJudge)
+		admin.GET("/svg-prompts", adminHandler.GetSVGPrompts)
+		admin.POST("/svg-prompts", adminHandler.CreateSVGPrompt)
+		admin.PUT("/svg-prompts/config", adminHandler.UpdateSVGPromptConfig)
+		admin.POST("/svg-prompts/reorder", adminHandler.ReorderSVGPrompts)
+		admin.POST("/svg-prompts/reset-defaults", adminHandler.ResetDefaultSVGPrompts)
+		admin.PUT("/svg-prompts/:id", adminHandler.UpdateSVGPrompt)
+		admin.DELETE("/svg-prompts/:id", adminHandler.DeleteSVGPrompt)
 		admin.GET("/runs/:uid/artwork", adminHandler.GetRunArtwork)
 		admin.POST("/embed-token", adminHandler.IssueEmbedToken)
 	}

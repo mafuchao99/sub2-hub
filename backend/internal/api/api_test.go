@@ -475,3 +475,98 @@ func TestAdminRunArtworkReturnsRawCaptureWithoutSanitizedArtwork(t *testing.T) {
 	assert.Equal(t, "max_output_tokens", resp.FinishReason)
 	assert.Contains(t, resp.AuditError, "unexpected EOF")
 }
+
+func TestAdminSVGPromptsCRUDAndSelectionConfig(t *testing.T) {
+	cfg := &config.Config{
+		DatabaseDriver:        "sqlite",
+		DatabaseDSN:           ":memory:",
+		AdminToken:            "test-admin-token-123456",
+		EmbedSecret:           "test-embed-secret-123456",
+		EncryptionKey:         "test-enc-key-1234567890",
+		AllowedFrameAncestors: "'self'",
+		Location:              time.UTC,
+	}
+	gdb, err := db.Open(cfg)
+	require.NoError(t, err)
+
+	cipher := crypto.NewCipher(cfg.EncryptionKey)
+	agg := service.NewAggregatorService(gdb, time.UTC)
+	pubH := NewPublicHandler(agg)
+	admH := NewAdminHandler(cfg, gdb, cipher, nil, nil, nil, agg)
+	router := NewRouter(cfg, pubH, admH, nil)
+
+	type promptRespDTO struct {
+		Config struct {
+			SelectionMode     string `json:"selectionMode"`
+			SelectedPromptIDs []uint `json:"selectedPromptIds"`
+			FixedPromptID     uint   `json:"fixedPromptId"`
+			SequentialCursor  int    `json:"sequentialCursor"`
+		} `json:"config"`
+		Items []struct {
+			ID      uint   `json:"id"`
+			Title   string `json:"title"`
+			Content string `json:"content"`
+			Enabled bool   `json:"enabled"`
+		} `json:"items"`
+	}
+
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		var req *http.Request
+		if body != "" {
+			req = httptest.NewRequest(method, path, bytes.NewBufferString(body))
+			req.Header.Set("Content-Type", "application/json")
+		} else {
+			req = httptest.NewRequest(method, path, nil)
+		}
+		req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Default 10 prompts are seeded on initial DB open
+	w := doReq(http.MethodGet, "/api/admin/svg-prompts", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	var listResp promptRespDTO
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &listResp))
+	assert.Len(t, listResp.Items, 10)
+	assert.Equal(t, "random_all", listResp.Config.SelectionMode)
+	assert.Equal(t, "用 SVG 画一只正在骑自行车的鹈鹕。", listResp.Items[0].Content)
+
+	// 2. Create custom prompt
+	w = doReq(http.MethodPost, "/api/admin/svg-prompts", `{"title":"冲浪柴犬","content":"用 SVG 画一只正在冲浪的柴犬。"}`)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &listResp))
+	assert.Len(t, listResp.Items, 11)
+	customID := listResp.Items[10].ID
+	assert.Equal(t, "冲浪柴犬", listResp.Items[10].Title)
+
+	// 3. Configure random_subset and fixed modes, then delete the prompt and verify references are cleaned
+	w = doReq(http.MethodPut, "/api/admin/svg-prompts/config", fmt.Sprintf(`{"selectionMode":"random_subset","selectedPromptIds":[%d,%d],"fixedPromptId":%d}`, listResp.Items[0].ID, customID, customID))
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &listResp))
+	assert.Equal(t, "random_subset", listResp.Config.SelectionMode)
+	assert.Len(t, listResp.Config.SelectedPromptIDs, 2)
+	assert.Equal(t, customID, listResp.Config.FixedPromptID)
+
+	// 4. Disable and delete custom prompt
+	w = doReq(http.MethodPut, fmt.Sprintf("/api/admin/svg-prompts/%d", customID), `{"enabled":false}`)
+	require.Equal(t, http.StatusOK, w.Code)
+	w = doReq(http.MethodDelete, fmt.Sprintf("/api/admin/svg-prompts/%d", customID), "")
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &listResp))
+	assert.Len(t, listResp.Items, 10)
+	assert.Equal(t, uint(0), listResp.Config.FixedPromptID, "deleting fixed prompt must clear fixedPromptId")
+	assert.Len(t, listResp.Config.SelectedPromptIDs, 1, "deleting subset prompt must prune selectedPromptIds")
+
+	// 5. Deleting all default prompts must NOT resurrect them on re-seeding
+	for _, item := range listResp.Items {
+		w = doReq(http.MethodDelete, fmt.Sprintf("/api/admin/svg-prompts/%d", item.ID), "")
+		require.Equal(t, http.StatusOK, w.Code)
+	}
+	require.NoError(t, db.SeedDefaultSVGPrompts(gdb))
+	w = doReq(http.MethodGet, "/api/admin/svg-prompts", "")
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &listResp))
+	assert.Empty(t, listResp.Items, "deleted default prompts must stay deleted across restarts")
+}

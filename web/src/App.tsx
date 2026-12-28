@@ -31,11 +31,23 @@ import type {
   GroupProbeConfig,
   ProbeRunRecord,
   PublicVirtualLineSummary,
+  SVGPromptSelectionMode,
+  SVGPromptsOverviewDTO,
   Sub2Group,
   Sub2SourceConfig,
   VirtualLineConfig,
   VisionJudgeConfigDTO,
 } from '@/types/monitor'
+
+const DEFAULT_SVG_PROMPTS_OVERVIEW: SVGPromptsOverviewDTO = {
+  config: {
+    selectionMode: 'random_all',
+    selectedPromptIds: [],
+    fixedPromptId: 0,
+    sequentialCursor: 0,
+  },
+  items: [],
+}
 
 type ViewMode = 'embed' | 'admin'
 
@@ -180,6 +192,9 @@ export function App() {
   )
   const [visionJudge, setVisionJudge] =
     useState<VisionJudgeConfigDTO>(INITIAL_VISION_JUDGE)
+  const [svgPrompts, setSvgPrompts] = useState<SVGPromptsOverviewDTO>(
+    DEFAULT_SVG_PROMPTS_OVERVIEW
+  )
   const [groups, setGroups] = useState<Sub2Group[]>(
     allowDemoFallback ? INITIAL_SUB2_GROUPS : []
   )
@@ -363,6 +378,9 @@ export function App() {
       }
       if (data.visionJudge) {
         setVisionJudge(data.visionJudge as VisionJudgeConfigDTO)
+      }
+      if (data.svgPrompts) {
+        setSvgPrompts(data.svgPrompts as SVGPromptsOverviewDTO)
       }
       return true
     } catch (err) {
@@ -944,9 +962,122 @@ export function App() {
           probeRuns={probeRuns}
           sources={sources}
           visionJudge={visionJudge}
+          svgPrompts={svgPrompts}
           errorLogs={MOCK_SUB2_ERROR_LOGS}
           probingTarget={probingTarget}
           isLiveBackend={isLiveBackend}
+          onCreateSvgPrompt={async (payload) => {
+            if (isLiveBackend && adminToken) {
+              const next = await hubApi.createSvgPrompt(adminToken, payload)
+              setSvgPrompts(next)
+              return
+            }
+            const now = new Date().toISOString()
+            setSvgPrompts((prev) => {
+              const maxId = prev.items.reduce((m, p) => Math.max(m, p.id), 0)
+              return {
+                ...prev,
+                items: [
+                  ...prev.items,
+                  {
+                    id: maxId + 1,
+                    title: payload.title || payload.content.slice(0, 20),
+                    content: payload.content,
+                    enabled: payload.enabled ?? true,
+                    sortOrder: (prev.items.length + 1) * 10,
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                ],
+              }
+            })
+          }}
+          onUpdateSvgPrompt={async (id, payload) => {
+            if (isLiveBackend && adminToken) {
+              const next = await hubApi.updateSvgPrompt(adminToken, id, payload)
+              setSvgPrompts(next)
+              return
+            }
+            setSvgPrompts((prev) => ({
+              ...prev,
+              items: prev.items.map((item) =>
+                item.id === id ? { ...item, ...payload } : item
+              ),
+            }))
+          }}
+          onDeleteSvgPrompt={async (id) => {
+            if (isLiveBackend && adminToken) {
+              const next = await hubApi.deleteSvgPrompt(adminToken, id)
+              setSvgPrompts(next)
+              return
+            }
+            setSvgPrompts((prev) => ({
+              config: {
+                ...prev.config,
+                selectedPromptIds: prev.config.selectedPromptIds.filter(
+                  (pid) => pid !== id
+                ),
+                fixedPromptId:
+                  prev.config.fixedPromptId === id
+                    ? 0
+                    : prev.config.fixedPromptId,
+              },
+              items: prev.items.filter((item) => item.id !== id),
+            }))
+          }}
+          onUpdateSvgPromptConfig={async (payload: {
+            selectionMode?: SVGPromptSelectionMode
+            selectedPromptIds?: number[]
+            fixedPromptId?: number
+            resetCursor?: boolean
+          }) => {
+            if (isLiveBackend && adminToken) {
+              const next = await hubApi.updateSvgPromptConfig(
+                adminToken,
+                payload
+              )
+              setSvgPrompts(next)
+              return
+            }
+            setSvgPrompts((prev) => ({
+              ...prev,
+              config: {
+                ...prev.config,
+                selectionMode:
+                  payload.selectionMode ?? prev.config.selectionMode,
+                selectedPromptIds:
+                  payload.selectedPromptIds ?? prev.config.selectedPromptIds,
+                fixedPromptId:
+                  payload.fixedPromptId ?? prev.config.fixedPromptId,
+                sequentialCursor: payload.resetCursor
+                  ? 0
+                  : prev.config.sequentialCursor,
+              },
+            }))
+          }}
+          onReorderSvgPrompts={async (ids) => {
+            if (isLiveBackend && adminToken) {
+              const next = await hubApi.reorderSvgPrompts(adminToken, ids)
+              setSvgPrompts(next)
+              return
+            }
+            setSvgPrompts((prev) => {
+              const byId = new Map(prev.items.map((p) => [p.id, p]))
+              const ordered = ids
+                .map((id, idx) => {
+                  const found = byId.get(id)
+                  return found ? { ...found, sortOrder: (idx + 1) * 10 } : null
+                })
+                .filter((x): x is NonNullable<typeof x> => x !== null)
+              return { ...prev, items: ordered }
+            })
+          }}
+          onResetDefaultSvgPrompts={async () => {
+            if (isLiveBackend && adminToken) {
+              const next = await hubApi.resetDefaultSvgPrompts(adminToken)
+              setSvgPrompts(next)
+            }
+          }}
           onFetchRunArtwork={handleFetchRunArtwork}
           onSaveSource={async (payload) => {
             await hubApi.upsertSource(adminToken, payload)

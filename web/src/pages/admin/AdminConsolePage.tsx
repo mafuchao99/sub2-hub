@@ -45,7 +45,7 @@ interface AdminConsolePageProps {
   sources: Sub2SourceConfig[]
   visionJudge: VisionJudgeConfigDTO
   errorLogs: MockSub2ErrorLog[]
-  probingChannelId: number | null
+  probingTarget: { channelId: number; suite: 'candy' | 'panda' } | null
   isLiveBackend: boolean
   onFetchRunArtwork?: (
     runUid: string,
@@ -117,7 +117,7 @@ export function AdminConsolePage({
   sources,
   visionJudge,
   errorLogs,
-  probingChannelId,
+  probingTarget,
   isLiveBackend,
   onFetchRunArtwork,
   onSaveSource,
@@ -315,7 +315,7 @@ export function AdminConsolePage({
                     key={line.slug}
                     type='button'
                     onClick={() => setActiveTab('virtual-lines')}
-                    className='bg-muted-surface/60 hover:bg-muted-surface w-full rounded-lg px-2.5 py-2 text-left text-xs transition-colors'
+                    className='bg-muted-surface/60 hover:bg-muted-surface w-full rounded-lg border border-transparent px-2.5 py-2 text-left text-xs hover:border-slate-300/80 hover:shadow-2xs dark:hover:border-slate-700'
                   >
                     <div className='flex items-center justify-between gap-1'>
                       <span className='truncate font-medium'>{line.name}</span>
@@ -349,7 +349,7 @@ export function AdminConsolePage({
             <button
               type='button'
               onClick={onSwitchToEmbedPreview}
-              className='hover:bg-muted-surface mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-lg border py-1.5 text-xs font-medium transition-colors'
+              className='bg-card-surface mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-lg border py-1.5 text-xs font-medium shadow-2xs hover:border-emerald-400/70 hover:bg-emerald-50 hover:text-emerald-700 hover:shadow-xs dark:hover:border-emerald-500/50 dark:hover:bg-emerald-500/15 dark:hover:text-emerald-300'
             >
               <Eye className='h-3.5 w-3.5' />
               预览用户嵌入视角
@@ -373,7 +373,7 @@ export function AdminConsolePage({
             groups={groups}
             sources={sources}
             probeRuns={probeRuns}
-            probingChannelId={probingChannelId}
+            probingTarget={probingTarget}
             isLiveBackend={isLiveBackend}
             syncing={syncing}
             onSyncFromSub2={handleSyncFromSub2}
@@ -417,7 +417,7 @@ export function AdminConsolePage({
                 </p>
               </div>
               <div className='flex flex-wrap items-center gap-2'>
-                <div className='bg-muted-surface inline-flex rounded-lg border p-0.5 text-xs'>
+                <div className='bg-muted-surface inline-flex gap-0.5 rounded-xl border p-1 text-xs'>
                   {(
                     [
                       { v: 'all', label: '全部套件' },
@@ -430,17 +430,17 @@ export function AdminConsolePage({
                       type='button'
                       onClick={() => setSuiteFilter(opt.v)}
                       className={cn(
-                        'rounded-md px-2.5 py-1 font-medium',
+                        'rounded-lg px-2.5 py-1 font-medium',
                         suiteFilter === opt.v
-                          ? 'bg-card-surface shadow-2xs'
-                          : 'text-muted-copy'
+                          ? 'bg-card-surface text-foreground shadow-xs ring-1 ring-slate-900/5 dark:ring-white/10'
+                          : 'text-muted-copy hover:bg-white/75 hover:text-foreground hover:shadow-2xs dark:hover:bg-slate-800/80'
                       )}
                     >
                       {opt.label}
                     </button>
                   ))}
                 </div>
-                <div className='bg-muted-surface inline-flex rounded-lg border p-0.5 text-xs'>
+                <div className='bg-muted-surface inline-flex gap-0.5 rounded-xl border p-1 text-xs'>
                   {[
                     { v: 'all', label: '全部' },
                     { v: 'pass', label: '通过' },
@@ -453,10 +453,10 @@ export function AdminConsolePage({
                       type='button'
                       onClick={() => setVerdictFilter(opt.v)}
                       className={cn(
-                        'rounded-md px-2.5 py-1 font-medium',
+                        'rounded-lg px-2.5 py-1 font-medium',
                         verdictFilter === opt.v
-                          ? 'bg-card-surface shadow-2xs'
-                          : 'text-muted-copy'
+                          ? 'bg-card-surface text-foreground shadow-xs ring-1 ring-slate-900/5 dark:ring-white/10'
+                          : 'text-muted-copy hover:bg-white/75 hover:text-foreground hover:shadow-2xs dark:hover:bg-slate-800/80'
                       )}
                     >
                       {opt.label}
@@ -498,7 +498,7 @@ export function AdminConsolePage({
                         <tr
                           key={run.id}
                           onClick={() => setSelectedRun(run)}
-                          className='hover:bg-muted-surface/50 cursor-pointer transition-colors'
+                          className='group cursor-pointer transition-colors hover:bg-sky-50/60 dark:hover:bg-sky-500/[0.06]'
                         >
                           <td className='text-muted-copy px-4 py-3 whitespace-nowrap tabular-nums'>
                             {formatDateTime(run.createdAt)}
@@ -579,7 +579,7 @@ export function AdminConsolePage({
                                 : '0 ms'}
                           </td>
                           <td className='px-4 py-3 text-right whitespace-nowrap'>
-                            <span className='font-medium text-sky-600 dark:text-sky-400'>
+                            <span className='inline-flex items-center gap-0.5 font-medium text-sky-600 transition-transform group-hover:translate-x-0.5 group-hover:text-sky-700 dark:text-sky-400 dark:group-hover:text-sky-300'>
                               {isPanda ? '查看 SVG →' : '查看详情 →'}
                             </span>
                           </td>
@@ -626,7 +626,7 @@ export function AdminConsolePage({
                     type='button'
                     onClick={() => handleSyncFromSub2(src.id)}
                     disabled={syncing}
-                    className='hover:bg-muted-surface inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium'
+                    className='bg-card-surface inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium shadow-2xs hover:border-emerald-400/70 hover:bg-emerald-50 hover:text-emerald-700 hover:shadow-xs disabled:opacity-50 dark:hover:border-emerald-500/50 dark:hover:bg-emerald-500/15 dark:hover:text-emerald-300'
                   >
                     <RefreshCw
                       className={cn('h-3.5 w-3.5', syncing && 'animate-spin')}

@@ -193,7 +193,10 @@ export function App() {
     type: 'ok' | 'err'
     text: string
   } | null>(null)
-  const [probingChannelId, setProbingChannelId] = useState<number | null>(null)
+  const [probingTarget, setProbingTarget] = useState<{
+    channelId: number
+    suite: 'candy' | 'panda'
+  } | null>(null)
   const adminTokenRef = useRef(adminToken)
   adminTokenRef.current = adminToken
   const publicReqSeqRef = useRef(0)
@@ -682,7 +685,7 @@ export function App() {
     const channel = group?.channels.find((ch) => ch.id === channelId)
     if (!group || !channel) return
 
-    setProbingChannelId(channelId)
+    setProbingTarget({ channelId, suite })
     setActionBanner(null)
     try {
       if (isLiveBackend && adminToken) {
@@ -709,7 +712,7 @@ export function App() {
         text: `触发探测失败：${err instanceof Error ? err.message : String(err)}`,
       })
     } finally {
-      setProbingChannelId(null)
+      setProbingTarget(null)
     }
   }
 
@@ -735,7 +738,7 @@ export function App() {
               </div>
             </div>
 
-            <div className='bg-muted-surface inline-flex rounded-xl border p-1'>
+            <div className='bg-muted-surface inline-flex gap-0.5 rounded-xl border p-1'>
               <button
                 type='button'
                 onClick={() => {
@@ -745,10 +748,10 @@ export function App() {
                   }
                 }}
                 className={cn(
-                  'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all',
+                  'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium',
                   viewMode === 'embed'
-                    ? 'bg-card-surface text-foreground shadow-xs'
-                    : 'text-muted-copy hover:text-foreground'
+                    ? 'bg-card-surface text-foreground shadow-xs ring-1 ring-slate-900/5 dark:ring-white/10'
+                    : 'text-muted-copy hover:bg-white/75 hover:text-foreground hover:shadow-2xs dark:hover:bg-slate-800/80'
                 )}
               >
                 <ShieldCheck className='h-3.5 w-3.5 text-emerald-500' />
@@ -763,10 +766,10 @@ export function App() {
                   }
                 }}
                 className={cn(
-                  'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all',
+                  'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium',
                   viewMode === 'admin'
-                    ? 'bg-card-surface text-foreground shadow-xs'
-                    : 'text-muted-copy hover:text-foreground'
+                    ? 'bg-card-surface text-foreground shadow-xs ring-1 ring-slate-900/5 dark:ring-white/10'
+                    : 'text-muted-copy hover:bg-white/75 hover:text-foreground hover:shadow-2xs dark:hover:bg-slate-800/80'
                 )}
               >
                 <LayoutDashboard className='h-3.5 w-3.5 text-sky-500' />
@@ -828,7 +831,7 @@ export function App() {
       )}
 
       {actionBanner && viewMode === 'admin' && (
-        <div className='mx-auto max-w-7xl px-4 pt-3 lg:px-6'>
+        <div className='mx-auto max-w-[1400px] px-4 pt-3 lg:px-6'>
           <div
             className={cn(
               'flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs',
@@ -942,7 +945,7 @@ export function App() {
           sources={sources}
           visionJudge={visionJudge}
           errorLogs={MOCK_SUB2_ERROR_LOGS}
-          probingChannelId={probingChannelId}
+          probingTarget={probingTarget}
           isLiveBackend={isLiveBackend}
           onFetchRunArtwork={handleFetchRunArtwork}
           onSaveSource={async (payload) => {

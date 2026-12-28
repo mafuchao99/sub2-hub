@@ -7,6 +7,7 @@ import {
   Cpu,
   Filter,
   Globe,
+  Loader2,
   Palette,
   Pause,
   Play,
@@ -47,7 +48,7 @@ interface GroupsManagementPanelProps {
   groups: Sub2Group[]
   sources: Sub2SourceConfig[]
   probeRuns: ProbeRunRecord[]
-  probingChannelId: number | null
+  probingTarget: { channelId: number; suite: 'candy' | 'panda' } | null
   isLiveBackend: boolean
   syncing: boolean
   onSyncFromSub2: (sourceId?: number) => void
@@ -73,7 +74,7 @@ export function GroupsManagementPanel({
   groups,
   sources,
   probeRuns,
-  probingChannelId,
+  probingTarget,
   isLiveBackend,
   syncing,
   onSyncFromSub2,
@@ -446,7 +447,7 @@ export function GroupsManagementPanel({
               disabled={syncing}
               onClick={() => onSyncFromSub2(sources[0]?.id)}
               title='从 sub2api-postgres 只读同步最新分组开关状态与上游渠道'
-              className='hover:bg-muted-surface inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50'
+              className='bg-card-surface inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium shadow-2xs hover:border-emerald-400/70 hover:bg-emerald-50 hover:text-emerald-700 hover:shadow-xs disabled:opacity-50 dark:hover:border-emerald-500/50 dark:hover:bg-emerald-500/15 dark:hover:text-emerald-300'
             >
               <RefreshCw
                 className={cn('h-3 w-3', syncing && 'animate-spin')}
@@ -483,7 +484,7 @@ export function GroupsManagementPanel({
               )}
             </div>
 
-            <div className='grid grid-cols-4 gap-1 rounded-lg bg-slate-100/80 p-0.5 text-[11px] dark:bg-slate-900/70'>
+            <div className='grid grid-cols-4 gap-1 rounded-xl border bg-slate-100/80 p-1 text-[11px] dark:bg-slate-900/70'>
               {(
                 [
                   { id: 'all', label: '全部', count: groups.length },
@@ -505,14 +506,14 @@ export function GroupsManagementPanel({
                   type='button'
                   onClick={() => setGroupFilter(tab.id)}
                   className={cn(
-                    'flex flex-col items-center justify-center rounded-md py-1 leading-tight font-medium transition-all',
+                    'flex flex-col items-center justify-center rounded-lg py-1.5 leading-tight font-medium',
                     groupFilter === tab.id
-                      ? 'bg-card-surface text-foreground shadow-2xs'
-                      : 'text-muted-copy hover:text-foreground'
+                      ? 'bg-card-surface text-foreground shadow-xs ring-1 ring-slate-900/5 dark:ring-white/10'
+                      : 'text-muted-copy hover:bg-white/75 hover:text-foreground hover:shadow-2xs dark:hover:bg-slate-800/80'
                   )}
                 >
                   <span>{tab.label}</span>
-                  <span className='text-[10px] opacity-75 tabular-nums'>
+                  <span className='mt-0.5 text-[10px] opacity-75 tabular-nums'>
                     {tab.count}
                   </span>
                 </button>
@@ -539,16 +540,21 @@ export function GroupsManagementPanel({
                       setChannelSearch('')
                     }}
                     className={cn(
-                      'group relative flex w-full flex-col gap-1.5 px-3.5 py-2.5 text-left transition-colors',
+                      'group relative flex w-full flex-col gap-1.5 px-3.5 py-2.5 text-left',
                       selected
-                        ? 'bg-emerald-500/[0.08] dark:bg-emerald-500/[0.12]'
-                        : 'hover:bg-muted-surface/60',
-                      !item.sub2Active && !selected && 'opacity-70'
+                        ? 'bg-emerald-500/[0.09] dark:bg-emerald-500/[0.14]'
+                        : 'hover:bg-slate-100/80 dark:hover:bg-slate-800/50',
+                      !item.sub2Active && !selected && 'opacity-70 hover:opacity-95'
                     )}
                   >
-                    {selected && (
-                      <span className='absolute inset-y-2 left-0 w-1 rounded-r-full bg-emerald-500' />
-                    )}
+                    <span
+                      className={cn(
+                        'absolute inset-y-2 left-0 w-1 rounded-r-full transition-colors',
+                        selected
+                          ? 'bg-emerald-500'
+                          : 'bg-transparent group-hover:bg-slate-300 dark:group-hover:bg-slate-600'
+                      )}
+                    />
 
                     <div className='flex items-center justify-between gap-2'>
                       <div className='flex min-w-0 items-center gap-2'>
@@ -688,10 +694,10 @@ export function GroupsManagementPanel({
                           onToggleGroupEnabled(activeItem.group.id)
                         }
                         className={cn(
-                          'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors',
+                          'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium shadow-2xs hover:shadow-xs',
                           activeItem.group.enabled === false
-                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300'
-                            : 'bg-card-surface hover:bg-muted-surface text-amber-700 dark:text-amber-300'
+                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:border-emerald-500/70 hover:bg-emerald-500/20 dark:text-emerald-300'
+                            : 'bg-card-surface text-amber-700 hover:border-amber-400/70 hover:bg-amber-50 dark:text-amber-300 dark:hover:border-amber-500/50 dark:hover:bg-amber-500/15'
                         )}
                       >
                         {activeItem.group.enabled === false ? (
@@ -710,7 +716,7 @@ export function GroupsManagementPanel({
                     <button
                       type='button'
                       onClick={() => onEditGroup(activeItem.group)}
-                      className='bg-card-surface hover:bg-muted-surface inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium'
+                      className='bg-card-surface inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium shadow-2xs hover:border-sky-400/70 hover:bg-sky-50 hover:text-sky-700 hover:shadow-xs dark:hover:border-sky-500/50 dark:hover:bg-sky-500/15 dark:hover:text-sky-300'
                     >
                       <Settings2 className='h-3.5 w-3.5 text-sky-500' />
                       探测策略
@@ -769,7 +775,7 @@ export function GroupsManagementPanel({
               <div className='bg-card-surface overflow-hidden rounded-2xl border shadow-2xs'>
                 {/* 筛选与搜索工具栏 */}
                 <div className='flex flex-col gap-2.5 border-b px-4 py-3 sm:flex-row sm:items-center sm:justify-between'>
-                  <div className='flex flex-wrap items-center gap-1 rounded-lg bg-slate-100/80 p-0.5 text-xs dark:bg-slate-900/70'>
+                  <div className='flex flex-wrap items-center gap-1 rounded-xl border bg-slate-100/80 p-1 text-xs dark:bg-slate-900/70'>
                     {(
                       [
                         {
@@ -803,10 +809,10 @@ export function GroupsManagementPanel({
                         type='button'
                         onClick={() => setChannelFilter(tab.id)}
                         className={cn(
-                          'inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-all',
+                          'inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium',
                           channelFilter === tab.id
-                            ? 'bg-card-surface text-foreground shadow-2xs'
-                            : 'text-muted-copy hover:text-foreground'
+                            ? 'bg-card-surface text-foreground shadow-xs ring-1 ring-slate-900/5 dark:ring-white/10'
+                            : 'text-muted-copy hover:bg-white/75 hover:text-foreground hover:shadow-2xs dark:hover:bg-slate-800/80'
                         )}
                       >
                         {tab.label}
@@ -851,7 +857,12 @@ export function GroupsManagementPanel({
                       ({ channel, skipReason, category, ruleBlock }) => {
                         const isActive = category === 'active'
                         const isFiltered = category === 'filtered'
-                        const isProbing = probingChannelId === channel.id
+                        const isProbingAny =
+                          probingTarget?.channelId === channel.id
+                        const isProbingCandy =
+                          isProbingAny && probingTarget?.suite === 'candy'
+                        const isProbingPanda =
+                          isProbingAny && probingTarget?.suite === 'panda'
                         const sub2Badge = getSub2ChannelLabel(channel)
 
                         return (
@@ -970,11 +981,11 @@ export function GroupsManagementPanel({
                                 </div>
                               </div>
 
-                              {/* 右：紧凑单行状态/指标与操作 */}
+                              {/* 右：只读指标区 + 可交互操作按钮 */}
                               <div className='flex shrink-0 flex-wrap items-center gap-2 pl-12 xl:flex-nowrap xl:pl-0'>
                                 {isActive ? (
                                   <>
-                                    <div className='bg-muted-surface/60 flex items-center gap-3 rounded-lg border px-2.5 py-1 text-[11px] whitespace-nowrap'>
+                                    <div className='flex items-center gap-3 rounded-lg bg-slate-100/80 px-2.5 py-1.5 text-[11px] whitespace-nowrap select-none dark:bg-slate-800/60'>
                                       <span>
                                         <span className='text-muted-copy'>
                                           分{' '}
@@ -998,85 +1009,115 @@ export function GroupsManagementPanel({
                                         </span>
                                       </span>
                                       <span className='h-3 w-px bg-slate-300/70 dark:bg-slate-700' />
-                                      <span className='font-mono tabular-nums'>
+                                      <span className='text-muted-copy font-mono tabular-nums'>
                                         {channel.avgTtftMs}ms
                                       </span>
                                     </div>
 
-                                    <button
-                                      type='button'
-                                      disabled={isProbing}
-                                      onClick={() =>
-                                        onTriggerChannelProbe(
-                                          activeItem.group.id,
-                                          channel.id,
-                                          'candy'
-                                        )
-                                      }
-                                      className='hover:bg-muted-surface inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium whitespace-nowrap disabled:opacity-50'
-                                    >
-                                      <Candy
+                                    <div className='flex items-center gap-1.5'>
+                                      <button
+                                        type='button'
+                                        disabled={isProbingAny}
+                                        title='立即发起一次糖果动态推理探测'
+                                        onClick={() =>
+                                          onTriggerChannelProbe(
+                                            activeItem.group.id,
+                                            channel.id,
+                                            'candy'
+                                          )
+                                        }
                                         className={cn(
-                                          'h-3 w-3 text-amber-500',
-                                          isProbing && 'animate-spin'
+                                          'bg-card-surface inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap shadow-2xs',
+                                          isProbingCandy
+                                            ? 'border-amber-400/70 bg-amber-50 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300'
+                                            : 'hover:border-amber-400/80 hover:bg-amber-50 hover:text-amber-700 hover:shadow-xs dark:hover:border-amber-500/50 dark:hover:bg-amber-500/15 dark:hover:text-amber-300',
+                                          'disabled:opacity-55'
                                         )}
-                                      />
-                                      {isProbing ? '探测中' : '糖果'}
-                                    </button>
+                                      >
+                                        {isProbingCandy ? (
+                                          <Loader2 className='h-3 w-3 animate-spin text-amber-500' />
+                                        ) : (
+                                          <Candy className='h-3 w-3 text-amber-500' />
+                                        )}
+                                        {isProbingCandy ? '探测中' : '测糖果'}
+                                      </button>
 
-                                    <button
-                                      type='button'
-                                      disabled={isProbing}
-                                      onClick={() =>
-                                        onTriggerChannelProbe(
-                                          activeItem.group.id,
-                                          channel.id,
-                                          'panda'
-                                        )
-                                      }
-                                      className='hover:bg-muted-surface inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium whitespace-nowrap disabled:opacity-50'
-                                    >
-                                      <Palette className='h-3 w-3 text-indigo-500' />
-                                      熊猫
-                                    </button>
+                                      <button
+                                        type='button'
+                                        disabled={isProbingAny}
+                                        title='立即发起一次熊猫动态 SVG 创作探测'
+                                        onClick={() =>
+                                          onTriggerChannelProbe(
+                                            activeItem.group.id,
+                                            channel.id,
+                                            'panda'
+                                          )
+                                        }
+                                        className={cn(
+                                          'bg-card-surface inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap shadow-2xs',
+                                          isProbingPanda
+                                            ? 'border-indigo-400/70 bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300'
+                                            : 'hover:border-indigo-400/80 hover:bg-indigo-50 hover:text-indigo-700 hover:shadow-xs dark:hover:border-indigo-500/50 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-300',
+                                          'disabled:opacity-55'
+                                        )}
+                                      >
+                                        {isProbingPanda ? (
+                                          <Loader2 className='h-3 w-3 animate-spin text-indigo-500' />
+                                        ) : (
+                                          <Palette className='h-3 w-3 text-indigo-500' />
+                                        )}
+                                        {isProbingPanda ? '探测中' : '测熊猫'}
+                                      </button>
 
-                                    <button
-                                      type='button'
-                                      title='仅影响 sub2-hub 对外企业线路汇总分，绝不修改 sub2api 数据库'
-                                      onClick={() =>
-                                        onToggleChannelExcludePublic(
-                                          activeItem.group.id,
-                                          channel.id
-                                        )
-                                      }
-                                      className={cn(
-                                        'inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors',
-                                        channel.excludedFromPublic
-                                          ? 'border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300'
-                                          : 'hover:bg-muted-surface text-muted-copy hover:text-foreground'
-                                      )}
-                                    >
-                                      {channel.excludedFromPublic ? (
-                                        <>
-                                          <ShieldCheck className='h-3 w-3' />
-                                          恢复汇总
-                                        </>
-                                      ) : (
-                                        <>
-                                          <ShieldAlert className='h-3 w-3 text-amber-500' />
-                                          排除汇总
-                                        </>
-                                      )}
-                                    </button>
+                                      <button
+                                        type='button'
+                                        title='仅影响 sub2-hub 对外企业线路汇总分，绝不修改 sub2api 数据库'
+                                        onClick={() =>
+                                          onToggleChannelExcludePublic(
+                                            activeItem.group.id,
+                                            channel.id
+                                          )
+                                        }
+                                        className={cn(
+                                          'inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap shadow-2xs hover:shadow-xs',
+                                          channel.excludedFromPublic
+                                            ? 'border-violet-500/40 bg-violet-500/10 text-violet-700 hover:border-violet-500/70 hover:bg-violet-500/20 dark:text-violet-300'
+                                            : 'bg-card-surface text-muted-copy hover:border-amber-400/80 hover:bg-amber-50 hover:text-amber-700 dark:hover:border-amber-500/50 dark:hover:bg-amber-500/15 dark:hover:text-amber-300'
+                                        )}
+                                      >
+                                        {channel.excludedFromPublic ? (
+                                          <>
+                                            <ShieldCheck className='h-3 w-3' />
+                                            恢复汇总
+                                          </>
+                                        ) : (
+                                          <>
+                                            <ShieldAlert className='h-3 w-3 text-amber-500' />
+                                            排除汇总
+                                          </>
+                                        )}
+                                      </button>
+                                    </div>
                                   </>
                                 ) : isFiltered ? (
                                   <span className='rounded-full border border-slate-300/60 bg-slate-500/8 px-2.5 py-0.5 text-[11px] whitespace-nowrap text-slate-500 dark:border-slate-700 dark:text-slate-400'>
                                     {ruleBlock ?? skipReason}
                                   </span>
                                 ) : (
-                                  <span className='text-muted-copy rounded-full border border-dashed px-2.5 py-0.5 text-[11px] whitespace-nowrap'>
-                                    未开启探测 · 0 消耗
-                                  </span>
+                                  <button
+                                    type='button'
+                                    title='点击立即开启此渠道探测'
+                                    onClick={() =>
+                                      onToggleChannelProbe(
+                                        activeItem.group.id,
+                                        channel.id
+                                      )
+                                    }
+                                    className='bg-card-surface text-muted-copy inline-flex items-center gap-1 rounded-lg border border-dashed px-2.5 py-1 text-[11px] font-medium whitespace-nowrap hover:border-solid hover:border-emerald-500/60 hover:bg-emerald-50 hover:text-emerald-700 hover:shadow-2xs dark:hover:bg-emerald-500/15 dark:hover:text-emerald-300'
+                                  >
+                                    <Play className='h-3 w-3 text-emerald-500' />
+                                    开启探测
+                                  </button>
                                 )}
                               </div>
                             </div>

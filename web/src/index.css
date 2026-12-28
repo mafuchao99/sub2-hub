@@ -2,6 +2,14 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+@theme inline {
+  --color-surface: rgb(var(--background));
+  --color-card-surface: rgb(var(--card));
+  --color-muted-surface: rgb(var(--muted));
+  --color-foreground: rgb(var(--foreground));
+  --color-muted-copy: rgb(var(--muted-foreground));
+}
+
 @layer base {
   :root {
     --background: 248 250 252;
@@ -27,6 +35,42 @@
     border-color: rgb(var(--border));
   }
 
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  [role="switch"]:not(:disabled),
+  select:not(:disabled),
+  summary,
+  a[href],
+  input[type="checkbox"]:not(:disabled),
+  input[type="radio"]:not(:disabled),
+  input[type="range"]:not(:disabled) {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  select:disabled,
+  input:disabled {
+    cursor: not-allowed;
+  }
+
+  button:not(:disabled) {
+    transition-property: color, background-color, border-color, box-shadow, transform, opacity;
+    transition-duration: 150ms;
+    transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+  }
+
+  button:not(:disabled):active {
+    transform: scale(0.98);
+  }
+
+  button:focus-visible,
+  select:focus-visible,
+  input:focus-visible,
+  a:focus-visible {
+    outline: 2px solid rgba(16, 185, 129, 0.45);
+    outline-offset: 1px;
+  }
+
   body {
     background-color: rgb(var(--background));
     color: rgb(var(--foreground));
@@ -41,22 +85,6 @@
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
-}
-
-.bg-surface {
-  background-color: rgb(var(--background));
-}
-
-.bg-card-surface {
-  background-color: rgb(var(--card));
-}
-
-.bg-muted-surface {
-  background-color: rgb(var(--muted));
-}
-
-.text-muted-copy {
-  color: rgb(var(--muted-foreground));
 }
 
 /* Custom sleek scrollbars */

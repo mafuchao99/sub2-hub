@@ -355,10 +355,10 @@ export function ProbeConfigModal({
                   type='button'
                   onClick={() => setDraft({ ...draft, scheduleMode: tab.id })}
                   className={cn(
-                    'rounded-md py-1.5 text-xs font-medium transition-all',
+                    'rounded-md py-1.5 text-xs font-medium',
                     draft.scheduleMode === tab.id
-                      ? 'bg-card-surface text-foreground shadow-xs'
-                      : 'text-muted-copy hover:text-foreground'
+                      ? 'bg-card-surface text-foreground shadow-xs ring-1 ring-slate-900/5 dark:ring-white/10'
+                      : 'text-muted-copy hover:bg-white/75 hover:text-foreground hover:shadow-2xs dark:hover:bg-slate-800/80'
                   )}
                 >
                   {tab.label}
@@ -543,10 +543,10 @@ export function ProbeConfigModal({
                           setDraft({ ...draft, pandaSampleMode: opt.id })
                         }
                         className={cn(
-                          'rounded-md py-1.5 text-xs font-medium transition-all',
+                          'rounded-md py-1.5 text-xs font-medium',
                           (draft.pandaSampleMode ?? 'rotate') === opt.id
-                            ? 'bg-card-surface text-foreground shadow-xs'
-                            : 'text-muted-copy hover:text-foreground'
+                            ? 'bg-card-surface text-foreground shadow-xs ring-1 ring-slate-900/5 dark:ring-white/10'
+                            : 'text-muted-copy hover:bg-white/75 hover:text-foreground hover:shadow-2xs dark:hover:bg-slate-800/80'
                         )}
                       >
                         {opt.label}

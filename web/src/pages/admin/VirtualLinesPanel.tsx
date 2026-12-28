@@ -153,10 +153,10 @@ export function VirtualLinesPanel({
               type='button'
               onClick={() => setShowCreateForm((v) => !v)}
               className={cn(
-                'inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors',
+                'inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium shadow-2xs hover:shadow-xs',
                 showCreateForm
-                  ? 'bg-muted-surface text-foreground'
-                  : 'bg-card-surface hover:bg-muted-surface'
+                  ? 'bg-muted-surface text-foreground hover:border-slate-300 dark:hover:border-slate-600'
+                  : 'bg-card-surface hover:border-emerald-400/70 hover:bg-emerald-50 hover:text-emerald-700 dark:hover:border-emerald-500/50 dark:hover:bg-emerald-500/15 dark:hover:text-emerald-300'
               )}
             >
               {showCreateForm ? (
@@ -418,10 +418,10 @@ export function VirtualLinesPanel({
                     type='button'
                     onClick={() => onToggleVirtualLinePublic(line.id)}
                     className={cn(
-                      'inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium transition-colors',
+                      'inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium shadow-2xs hover:shadow-xs',
                       line.visibleToPublic
-                        ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300'
-                        : 'hover:bg-muted-surface text-muted-copy'
+                        ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 hover:border-emerald-500/65 hover:bg-emerald-500/20 dark:text-emerald-300'
+                        : 'bg-card-surface text-muted-copy hover:border-slate-400/70 hover:bg-muted-surface hover:text-foreground'
                     )}
                   >
                     {line.visibleToPublic ? (
@@ -563,10 +563,10 @@ export function VirtualLinesPanel({
                                     )
                                   }
                                   className={cn(
-                                    'inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors',
+                                    'inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium shadow-2xs hover:shadow-xs',
                                     channel.excludedFromPublic
-                                      ? 'border-violet-500/40 bg-violet-500/10 text-violet-700 hover:bg-violet-500/15 dark:text-violet-300'
-                                      : 'hover:bg-muted-surface text-muted-copy hover:text-foreground'
+                                      ? 'border-violet-500/40 bg-violet-500/10 text-violet-700 hover:border-violet-500/70 hover:bg-violet-500/20 dark:text-violet-300'
+                                      : 'bg-card-surface text-muted-copy hover:border-amber-400/80 hover:bg-amber-50 hover:text-amber-700 dark:hover:border-amber-500/50 dark:hover:bg-amber-500/15 dark:hover:text-amber-300'
                                   )}
                                 >
                                   {channel.excludedFromPublic ? (
@@ -597,13 +597,13 @@ export function VirtualLinesPanel({
                   <button
                     type='button'
                     onClick={() => toggleInactiveDrawer(line.id)}
-                    className='text-muted-copy hover:text-foreground flex w-full items-center justify-between px-5 py-2.5 text-xs transition-colors'
+                    className='group text-muted-copy hover:text-foreground flex w-full items-center justify-between px-5 py-2.5 text-xs hover:bg-slate-100/80 dark:hover:bg-slate-800/50'
                   >
                     <span className='inline-flex items-center gap-1.5 font-medium'>
                       {isInactiveExpanded ? (
                         <ChevronDown className='h-3.5 w-3.5' />
                       ) : (
-                        <ChevronRight className='h-3.5 w-3.5' />
+                        <ChevronRight className='h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5' />
                       )}
                       未参与聚合的组内渠道（{inactiveItems.length}）
                       <span className='text-muted-copy font-normal'>
@@ -611,7 +611,7 @@ export function VirtualLinesPanel({
                         {filteredItems.length} 个 sub2 停用/过滤
                       </span>
                     </span>
-                    <span className='text-[11px]'>
+                    <span className='bg-card-surface group-hover:border-slate-300 dark:group-hover:border-slate-600 rounded-md border px-2 py-0.5 text-[11px] font-medium shadow-2xs'>
                       {isInactiveExpanded ? '收起' : '展开管理'}
                     </span>
                   </button>
@@ -619,7 +619,7 @@ export function VirtualLinesPanel({
                   {isInactiveExpanded && (
                     <div className='border-t px-5 py-3'>
                       <div className='mb-2.5 flex items-center justify-between gap-2'>
-                        <div className='inline-flex rounded-lg bg-slate-200/70 p-0.5 text-[11px] dark:bg-slate-800/80'>
+                        <div className='inline-flex gap-0.5 rounded-xl border bg-slate-200/70 p-1 text-[11px] dark:bg-slate-800/80'>
                           <button
                             type='button'
                             onClick={() =>
@@ -629,10 +629,10 @@ export function VirtualLinesPanel({
                               }))
                             }
                             className={cn(
-                              'rounded-md px-2.5 py-1 font-medium transition-all',
+                              'rounded-lg px-2.5 py-1 font-medium',
                               currentInactiveFilter === 'standby'
-                                ? 'bg-card-surface text-foreground shadow-2xs'
-                                : 'text-muted-copy hover:text-foreground'
+                                ? 'bg-card-surface text-foreground shadow-xs ring-1 ring-slate-900/5 dark:ring-white/10'
+                                : 'text-muted-copy hover:bg-white/75 hover:text-foreground hover:shadow-2xs dark:hover:bg-slate-700/80'
                             )}
                           >
                             仅看可开启 ({standbyItems.length})
@@ -646,10 +646,10 @@ export function VirtualLinesPanel({
                               }))
                             }
                             className={cn(
-                              'rounded-md px-2.5 py-1 font-medium transition-all',
+                              'rounded-lg px-2.5 py-1 font-medium',
                               currentInactiveFilter === 'all'
-                                ? 'bg-card-surface text-foreground shadow-2xs'
-                                : 'text-muted-copy hover:text-foreground'
+                                ? 'bg-card-surface text-foreground shadow-xs ring-1 ring-slate-900/5 dark:ring-white/10'
+                                : 'text-muted-copy hover:bg-white/75 hover:text-foreground hover:shadow-2xs dark:hover:bg-slate-700/80'
                             )}
                           >
                             全部未参与 ({inactiveItems.length})
@@ -712,7 +712,7 @@ export function VirtualLinesPanel({
                                             channel.id
                                           )
                                         }
-                                        className='rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-300'
+                                        className='rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-700 shadow-2xs hover:border-emerald-500/70 hover:bg-emerald-500/20 hover:shadow-xs dark:text-emerald-300'
                                       >
                                         开启探测并加入聚合
                                       </button>

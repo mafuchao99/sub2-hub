@@ -129,10 +129,10 @@ export function EmbedLineQualityPage({
                 type='button'
                 onClick={() => setSelectedSlug(line.slug)}
                 className={cn(
-                  'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all',
+                  'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium',
                   line.slug === activeLine.slug
-                    ? 'bg-card-surface text-foreground shadow-xs'
-                    : 'text-muted-copy hover:text-foreground'
+                    ? 'bg-card-surface text-foreground shadow-xs ring-1 ring-slate-900/5 dark:ring-white/10'
+                    : 'text-muted-copy hover:bg-white/75 hover:text-foreground hover:shadow-2xs dark:hover:bg-slate-800/80'
                 )}
               >
                 <Layers className='h-3.5 w-3.5 text-emerald-500' />
@@ -388,15 +388,15 @@ export function EmbedLineQualityPage({
         </div>
 
         <div className='flex flex-wrap items-center justify-between gap-3'>
-          <div className='bg-muted-surface inline-flex rounded-xl border p-1'>
+          <div className='bg-muted-surface inline-flex gap-0.5 rounded-xl border p-1'>
             <button
               type='button'
               onClick={() => setActiveSuite('candy')}
               className={cn(
-                'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-all',
+                'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium',
                 activeSuite === 'candy'
-                  ? 'bg-card-surface text-foreground shadow-xs'
-                  : 'text-muted-copy hover:text-foreground'
+                  ? 'bg-card-surface text-foreground shadow-xs ring-1 ring-slate-900/5 dark:ring-white/10'
+                  : 'text-muted-copy hover:bg-white/75 hover:text-foreground hover:shadow-2xs dark:hover:bg-slate-800/80'
               )}
             >
               <Candy className='h-3.5 w-3.5 text-amber-500' />
@@ -406,10 +406,10 @@ export function EmbedLineQualityPage({
               type='button'
               onClick={() => setActiveSuite('panda')}
               className={cn(
-                'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-all',
+                'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium',
                 activeSuite === 'panda'
-                  ? 'bg-card-surface text-foreground shadow-xs'
-                  : 'text-muted-copy hover:text-foreground'
+                  ? 'bg-card-surface text-foreground shadow-xs ring-1 ring-slate-900/5 dark:ring-white/10'
+                  : 'text-muted-copy hover:bg-white/75 hover:text-foreground hover:shadow-2xs dark:hover:bg-slate-800/80'
               )}
             >
               <Palette className='h-3.5 w-3.5 text-indigo-500' />

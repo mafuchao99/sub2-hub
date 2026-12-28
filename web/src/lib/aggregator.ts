@@ -24,7 +24,8 @@ function formatFullTimestamp(iso: string): string {
   return `${y}/${m}/${day} ${hh}:${mm}:${ss}`
 }
 
-function formatCadenceLabel(cfg: GroupProbeConfig): string {
+function formatCadenceLabel(cfg: GroupProbeConfig, enabled = true): string {
+  if (!enabled) return '自动定时探测已暂停（保留历史与手动抽检）'
   if (cfg.scheduleMode === 'interval') {
     return cfg.intervalMinutes >= 60 && cfg.intervalMinutes % 60 === 0
       ? `每 ${cfg.intervalMinutes / 60} 小时自动执行`
@@ -36,7 +37,8 @@ function formatCadenceLabel(cfg: GroupProbeConfig): string {
   return `每日定时 ${cfg.fixedTimes.join(' / ')} 自动执行`
 }
 
-function formatPandaCadence(cfg: GroupProbeConfig): string {
+function formatPandaCadence(cfg: GroupProbeConfig, enabled = true): string {
+  if (!enabled) return '自动定时探测已暂停（保留历史作品样本）'
   if (!cfg.enablePandaProbe) return '已暂停熊猫创作核验'
   if (cfg.pandaIntervalMinutes >= 60 && cfg.pandaIntervalMinutes % 60 === 0) {
     return `每 ${cfg.pandaIntervalMinutes / 60} 小时生成 1 份动态熊猫创作样本`
@@ -245,8 +247,11 @@ function aggregateGroupModel(
     logicPassRate: candyPassRate,
     pandaPassRate,
     avgReasoningTokens,
-    scheduleSummary: formatCadenceLabel(group.probeConfig),
-    pandaScheduleSummary: formatPandaCadence(group.probeConfig),
+    scheduleSummary: formatCadenceLabel(group.probeConfig, group.enabled ?? true),
+    pandaScheduleSummary: formatPandaCadence(
+      group.probeConfig,
+      group.enabled ?? true
+    ),
     lastCheckedAt,
     lastCheckedFullTime,
     qualityTrend24,

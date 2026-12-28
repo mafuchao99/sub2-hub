@@ -8,7 +8,7 @@ import {
   ShieldCheck,
   Sun,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { computePublicVirtualLines } from '@/lib/aggregator'
 import {
   getStoredAdminToken,
@@ -52,6 +52,8 @@ function mapBackendProbeRun(raw: Record<string, unknown>): ProbeRunRecord {
     groupName: String(raw.groupName ?? ''),
     baseUrl: String(raw.baseUrl ?? ''),
     suite: (raw.suite === 'panda' ? 'panda' : 'candy') as 'candy' | 'panda',
+    hasArtwork:
+      typeof raw.hasArtwork === 'boolean' ? raw.hasArtwork : undefined,
     model: String(raw.model ?? ''),
     responseModel: String(raw.responseModel ?? ''),
     apiMode: (raw.apiMode === 'chat_completions'
@@ -116,17 +118,24 @@ function mapBackendProbeRun(raw: Record<string, unknown>): ProbeRunRecord {
           pandaSnapshot: {
             seed: String(panda.seed ?? ''),
             sceneTitle: String(panda.scene_title ?? ''),
+            sceneSubtitle: String(panda.scene_subtitle ?? ''),
             requiredProps: String(panda.required_props ?? ''),
             elementsCount: Number(panda.elements_count ?? 0),
             judgeUsed: Boolean(panda.judge_used),
             judgeModel: String(panda.judge_model ?? ''),
             judgeReason: String(panda.judge_reason ?? ''),
             note: String(panda.note ?? raw.errorMessage ?? ''),
-            checks: Array.isArray(panda.checks) ? panda.checks : [],
+            checks: Array.isArray(panda.checks)
+              ? (panda.checks as ProbeRunRecord['pandaSnapshot'] extends {
+                  checks?: infer C
+                }
+                  ? C
+                  : never)
+              : [],
           },
         }
       : {}),
-  } as ProbeRunRecord
+  }
 }
 
 export function App() {
@@ -160,6 +169,9 @@ export function App() {
   const [livePublicLines, setLivePublicLines] = useState<
     PublicVirtualLineSummary[] | null
   >(null)
+  const [adminPublicSummaries, setAdminPublicSummaries] = useState<
+    PublicVirtualLineSummary[] | null
+  >(null)
 
   const [sources, setSources] = useState<Sub2SourceConfig[]>(
     allowDemoFallback ? INITIAL_SUB2_SOURCES : []
@@ -180,6 +192,21 @@ export function App() {
     text: string
   } | null>(null)
   const [probingChannelId, setProbingChannelId] = useState<number | null>(null)
+  const adminTokenRef = useRef(adminToken)
+  adminTokenRef.current = adminToken
+  const publicReqSeqRef = useRef(0)
+  const publicAbortRef = useRef<AbortController | null>(null)
+  const adminReqSeqRef = useRef(0)
+  const lastAdminLoadedTokenRef = useRef<string>('')
+  const weightTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(
+    new Map()
+  )
+  const weightPendingRef = useRef<Map<number, number>>(new Map())
+  const weightInFlightRef = useRef<Map<number, number>>(new Map())
+  const weightCommittedRef = useRef<Map<number, { weight: number; seq: number }>>(
+    new Map()
+  )
+  const weightNeedsRefreshRef = useRef(false)
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark)
@@ -195,32 +222,89 @@ export function App() {
     return () => window.removeEventListener('message', onMessage)
   }, [])
 
-  const loadLivePublic = useCallback(async () => {
-    setPublicLoading(true)
-    setPublicError('')
-    try {
-      const res = await hubApi.getPublicLines(embedToken)
-      setIsLiveBackend(true)
-      setLivePublicLines((res.lines ?? []) as PublicVirtualLineSummary[])
-    } catch (err) {
-      if (allowDemoFallback) {
-        setIsLiveBackend(false)
-      } else {
-        setIsLiveBackend(true)
-        setLivePublicLines([])
-        setPublicError(
-          err instanceof Error ? err.message : '无法加载企业线路观测数据'
-        )
-      }
-    } finally {
-      setPublicLoading(false)
-    }
-  }, [embedToken, allowDemoFallback])
+  const loadLivePublic = useCallback(
+    async (overrideAdminToken?: string) => {
+      const seq = ++publicReqSeqRef.current
+      publicAbortRef.current?.abort()
+      const controller = new AbortController()
+      publicAbortRef.current = controller
 
-  const loadLiveAdmin = useCallback(async (token: string) => {
-    if (!token) return
+      setPublicLoading(true)
+      setPublicError('')
+      try {
+        const res = await hubApi.getPublicLines(embedToken, controller.signal)
+        if (seq !== publicReqSeqRef.current) return
+        setIsLiveBackend(true)
+        setLivePublicLines((res.lines ?? []) as PublicVirtualLineSummary[])
+      } catch (err) {
+        if (controller.signal.aborted || seq !== publicReqSeqRef.current) return
+        const errMsg =
+          err instanceof Error ? err.message : '无法加载企业线路观测数据'
+        const effectiveAdminToken =
+          overrideAdminToken ?? adminTokenRef.current
+        const isMissingEmbedToken =
+          errMsg.trim().toLowerCase() === 'missing embed_token'
+
+        // Issue a short-lived preview token at most ONCE per explicit load when no URL embed_token was provided.
+        if (
+          !embedToken &&
+          isMissingEmbedToken &&
+          effectiveAdminToken &&
+          !initialEmbedded
+        ) {
+          try {
+            const issued = await hubApi.issueEmbedToken(
+              effectiveAdminToken,
+              600,
+              controller.signal
+            )
+            const res = await hubApi.getPublicLines(
+              issued.embedToken,
+              controller.signal
+            )
+            if (seq !== publicReqSeqRef.current) return
+            setIsLiveBackend(true)
+            setLivePublicLines((res.lines ?? []) as PublicVirtualLineSummary[])
+            setPublicError('')
+            return
+          } catch (previewErr) {
+            if (controller.signal.aborted || seq !== publicReqSeqRef.current)
+              return
+            if (!allowDemoFallback) {
+              setIsLiveBackend(true)
+              setLivePublicLines([])
+              setPublicError(
+                previewErr instanceof Error
+                  ? `${errMsg}（管理员预览签发失败：${previewErr.message}）`
+                  : errMsg
+              )
+              return
+            }
+          }
+        }
+        if (allowDemoFallback) {
+          setIsLiveBackend(false)
+        } else {
+          setIsLiveBackend(true)
+          setLivePublicLines([])
+          setPublicError(errMsg)
+        }
+      } finally {
+        if (seq === publicReqSeqRef.current) {
+          setPublicLoading(false)
+        }
+      }
+    },
+    [embedToken, initialEmbedded, allowDemoFallback]
+  )
+
+  const loadLiveAdmin = useCallback(async (token: string): Promise<boolean> => {
+    if (!token) return false
+    const seq = ++adminReqSeqRef.current
     try {
       const data = await hubApi.getAdminOverview(token)
+      if (seq !== adminReqSeqRef.current) return false
+      lastAdminLoadedTokenRef.current = token
       setAdminAuthError('')
       setIsLiveBackend(true)
       if (Array.isArray(data.sources)) {
@@ -230,12 +314,32 @@ export function App() {
         setGroups(
           (data.groups as Sub2Group[]).map((g) => ({
             ...g,
+            enabled: g.enabled ?? true,
             newapiChannelIds: g.newapiChannelIds ?? [],
-            channels: (g.channels ?? []).map((ch) => ({
-              ...ch,
-              timeline24h: ch.timeline24h ?? [],
-              redFlags: ch.redFlags ?? [],
-            })),
+            channels: (g.channels ?? []).map((ch) => {
+              // Preserve local optimistic weight if a drag/PATCH is active or if this GET started before the PATCH committed.
+              const pendingW = weightPendingRef.current.get(ch.id)
+              const inFlightW = weightInFlightRef.current.get(ch.id)
+              const committed = weightCommittedRef.current.get(ch.id)
+              let effectiveWeight = ch.weight
+              if (pendingW !== undefined) {
+                effectiveWeight = pendingW
+              } else if (inFlightW !== undefined) {
+                effectiveWeight = inFlightW
+              } else if (committed !== undefined) {
+                if (seq > committed.seq) {
+                  weightCommittedRef.current.delete(ch.id)
+                } else {
+                  effectiveWeight = committed.weight
+                }
+              }
+              return {
+                ...ch,
+                weight: effectiveWeight,
+                timeline24h: ch.timeline24h ?? [],
+                redFlags: ch.redFlags ?? [],
+              }
+            }),
           }))
         )
       }
@@ -243,7 +347,9 @@ export function App() {
         setVirtualLines(data.virtualLines as VirtualLineConfig[])
       }
       if (Array.isArray(data.publicSummaries)) {
-        setLivePublicLines(data.publicSummaries as PublicVirtualLineSummary[])
+        setAdminPublicSummaries(
+          data.publicSummaries as PublicVirtualLineSummary[]
+        )
       }
       if (Array.isArray(data.probeRuns)) {
         setProbeRuns(
@@ -253,22 +359,45 @@ export function App() {
       if (data.visionJudge) {
         setVisionJudge(data.visionJudge as VisionJudgeConfigDTO)
       }
+      return true
     } catch (err) {
+      if (seq !== adminReqSeqRef.current) return false
       setAdminAuthError(
         err instanceof Error ? err.message : '管理员口令校验失败'
       )
+      return false
     }
   }, [])
 
   useEffect(() => {
     void loadLivePublic()
+    return () => {
+      publicAbortRef.current?.abort()
+      for (const timer of weightTimersRef.current.values()) {
+        clearTimeout(timer)
+      }
+      weightTimersRef.current.clear()
+    }
   }, [loadLivePublic])
 
   useEffect(() => {
-    if (viewMode === 'admin' && isLiveBackend && adminToken) {
+    if (
+      viewMode === 'admin' &&
+      isLiveBackend &&
+      adminToken &&
+      lastAdminLoadedTokenRef.current !== adminToken
+    ) {
       void loadLiveAdmin(adminToken)
     }
   }, [viewMode, isLiveBackend, adminToken, loadLiveAdmin])
+
+  const handleFetchRunArtwork = useCallback(
+    async (runUid: string, signal?: AbortSignal) => {
+      if (!isLiveBackend || !adminToken) return null
+      return hubApi.getRunArtwork(adminToken, runUid, signal)
+    },
+    [isLiveBackend, adminToken]
+  )
 
   const mockPublicSummaries = useMemo(
     () => computePublicVirtualLines(virtualLines, groups),
@@ -279,11 +408,19 @@ export function App() {
     ? (livePublicLines ?? [])
     : mockPublicSummaries
 
+  const adminSidebarSummaries = isLiveBackend
+    ? (adminPublicSummaries ?? livePublicLines ?? [])
+    : mockPublicSummaries
+
   const handleAdminLogin = async () => {
     const trimmed = tokenInput.trim()
     if (!trimmed) return
-    setStoredAdminToken(trimmed)
-    setAdminToken(trimmed)
+    const ok = await loadLiveAdmin(trimmed)
+    if (ok) {
+      setStoredAdminToken(trimmed)
+      setAdminToken(trimmed)
+      void loadLivePublic(trimmed)
+    }
   }
 
   const handleToggleVirtualLinePublic = async (lineId: number) => {
@@ -306,26 +443,28 @@ export function App() {
   }
 
   const handleToggleChannelProbe = async (
-    groupId: number,
+    policyId: number,
     channelId: number
   ) => {
-    const group = groups.find((g) => g.sub2GroupId === groupId)
+    const group = groups.find(
+      (g) => g.id === policyId || g.channels.some((c) => c.id === channelId)
+    )
     const ch = group?.channels.find((c) => c.id === channelId)
-    if (!ch) return
+    if (!group || !ch) return
     const nextVal = !ch.probeEnabled
 
     if (isLiveBackend && adminToken) {
-      // Wait for real backend confirmation; never fabricate fake scores on toggle!
       await hubApi.updateChannel(adminToken, channelId, {
         probeEnabled: nextVal,
       })
       await loadLiveAdmin(adminToken)
+      await loadLivePublic(adminToken)
       return
     }
 
     setGroups((prev) =>
       prev.map((g) =>
-        g.sub2GroupId !== groupId
+        g.id !== group.id
           ? g
           : {
               ...g,
@@ -340,12 +479,14 @@ export function App() {
   }
 
   const handleToggleChannelExcludePublic = async (
-    groupId: number,
+    policyId: number,
     channelId: number
   ) => {
-    const group = groups.find((g) => g.sub2GroupId === groupId)
+    const group = groups.find(
+      (g) => g.id === policyId || g.channels.some((c) => c.id === channelId)
+    )
     const ch = group?.channels.find((c) => c.id === channelId)
-    if (!ch) return
+    if (!group || !ch) return
     const nextVal = !ch.excludedFromPublic
 
     if (isLiveBackend && adminToken) {
@@ -353,12 +494,13 @@ export function App() {
         excludedFromPublic: nextVal,
       })
       await loadLiveAdmin(adminToken)
+      await loadLivePublic(adminToken)
       return
     }
 
     setGroups((prev) =>
       prev.map((g) =>
-        g.sub2GroupId !== groupId
+        g.id !== group.id
           ? g
           : {
               ...g,
@@ -372,14 +514,65 @@ export function App() {
     )
   }
 
+  const flushChannelWeight = useCallback(
+    async (channelId: number) => {
+      if (weightInFlightRef.current.has(channelId)) return
+      try {
+        while (weightPendingRef.current.has(channelId)) {
+          const staleTimer = weightTimersRef.current.get(channelId)
+          if (staleTimer) {
+            clearTimeout(staleTimer)
+            weightTimersRef.current.delete(channelId)
+          }
+          const nextWeight = weightPendingRef.current.get(channelId)!
+          weightPendingRef.current.delete(channelId)
+          weightInFlightRef.current.set(channelId, nextWeight)
+          const token = adminTokenRef.current
+          if (!token) break
+          await hubApi.updateChannel(token, channelId, { weight: nextWeight })
+          weightCommittedRef.current.set(channelId, {
+            weight: nextWeight,
+            seq: ++adminReqSeqRef.current,
+          })
+          weightNeedsRefreshRef.current = true
+        }
+      } catch (err) {
+        setActionBanner({
+          type: 'err',
+          text: `更新渠道权重失败：${err instanceof Error ? err.message : String(err)}`,
+        })
+      } finally {
+        weightInFlightRef.current.delete(channelId)
+        if (weightPendingRef.current.has(channelId)) {
+          void flushChannelWeight(channelId)
+        } else if (
+          weightNeedsRefreshRef.current &&
+          adminTokenRef.current &&
+          weightInFlightRef.current.size === 0 &&
+          weightPendingRef.current.size === 0 &&
+          weightTimersRef.current.size === 0
+        ) {
+          weightNeedsRefreshRef.current = false
+          const token = adminTokenRef.current
+          void loadLiveAdmin(token)
+          void loadLivePublic(token)
+        }
+      }
+    },
+    [loadLiveAdmin, loadLivePublic]
+  )
+
   const handleUpdateChannelWeight = async (
-    groupId: number,
+    policyId: number,
     channelId: number,
     weight: number
   ) => {
+    const targetGroup = groups.find(
+      (g) => g.id === policyId || g.channels.some((c) => c.id === channelId)
+    )
     setGroups((prev) =>
       prev.map((g) =>
-        g.sub2GroupId !== groupId
+        targetGroup && g.id !== targetGroup.id
           ? g
           : {
               ...g,
@@ -390,17 +583,26 @@ export function App() {
       )
     )
     if (isLiveBackend && adminToken) {
-      await hubApi.updateChannel(adminToken, channelId, { weight })
+      weightPendingRef.current.set(channelId, weight)
+      const prevTimer = weightTimersRef.current.get(channelId)
+      if (prevTimer) clearTimeout(prevTimer)
+      const timer = setTimeout(() => {
+        weightTimersRef.current.delete(channelId)
+        void flushChannelWeight(channelId)
+      }, 250)
+      weightTimersRef.current.set(channelId, timer)
     }
   }
 
   const handleUpdateGroupConfig = async (
-    groupId: number,
-    config: GroupProbeConfig
+    policyId: number,
+    config: GroupProbeConfig,
+    enabled?: boolean
   ) => {
-    const group = groups.find((g) => g.sub2GroupId === groupId)
+    const group = groups.find((g) => g.id === policyId)
     if (isLiveBackend && adminToken && group) {
       await hubApi.updateGroupPolicy(adminToken, group.id, {
+        ...(enabled !== undefined ? { enabled } : {}),
         targetModel: config.targetModel,
         apiMode: config.apiMode,
         reasoningEffort: config.reasoningEffort,
@@ -412,25 +614,69 @@ export function App() {
         fixedTimes: config.fixedTimes,
         enablePandaProbe: config.enablePandaProbe,
         pandaIntervalMinutes: config.pandaIntervalMinutes,
+        pandaSampleMode: config.pandaSampleMode ?? 'rotate',
         pandaCustomTheme: config.pandaCustomTheme,
         filterRules: config.filterRules,
       })
       await loadLiveAdmin(adminToken)
+      await loadLivePublic(adminToken)
+      setActionBanner({
+        type: 'ok',
+        text: `${group.displayAlias} 分组策略已保存`,
+      })
       return
     }
     setGroups((prev) =>
       prev.map((g) =>
-        g.sub2GroupId === groupId ? { ...g, probeConfig: config } : g
+        g.id === policyId
+          ? {
+              ...g,
+              ...(enabled !== undefined ? { enabled } : {}),
+              probeConfig: config,
+            }
+          : g
+      )
+    )
+  }
+
+  const handleToggleGroupEnabled = async (policyId: number) => {
+    const group = groups.find((g) => g.id === policyId)
+    if (!group) return
+    const nextEnabled = !(group.enabled ?? true)
+    if (isLiveBackend && adminToken) {
+      try {
+        await hubApi.updateGroupPolicy(adminToken, group.id, {
+          enabled: nextEnabled,
+        })
+        await loadLiveAdmin(adminToken)
+        await loadLivePublic(adminToken)
+        setActionBanner({
+          type: 'ok',
+          text: `${group.displayAlias} 已${nextEnabled ? '恢复自动定时探测' : '暂停自动定时探测（后续调度与排队任务停止，已在途请求不受影响；仍可手动测糖果/测熊猫）'}`,
+        })
+      } catch (err) {
+        setActionBanner({
+          type: 'err',
+          text: `切换分组自动探测状态失败：${err instanceof Error ? err.message : String(err)}`,
+        })
+      }
+      return
+    }
+    setGroups((prev) =>
+      prev.map((g) =>
+        g.id === policyId ? { ...g, enabled: nextEnabled } : g
       )
     )
   }
 
   const handleTriggerChannelProbe = async (
-    groupId: number,
+    policyId: number,
     channelId: number,
     suite: 'candy' | 'panda' = 'candy'
   ) => {
-    const group = groups.find((g) => g.sub2GroupId === groupId)
+    const group = groups.find(
+      (g) => g.id === policyId || g.channels.some((ch) => ch.id === channelId)
+    )
     const channel = group?.channels.find((ch) => ch.id === channelId)
     if (!group || !channel) return
 
@@ -441,9 +687,11 @@ export function App() {
         const res = await hubApi.triggerChannelProbe(
           adminToken,
           channelId,
-          suite
+          suite,
+          true
         )
         await loadLiveAdmin(adminToken)
+        await loadLivePublic(adminToken)
         setActionBanner({
           type: res.verdict === 'pass' ? 'ok' : 'err',
           text: `${channel.name}（${suite === 'panda' ? '熊猫创作' : '糖果答题'}）完成：判定 ${res.verdict} · 得分 ${res.totalScore} · 思考 ${res.reasoningTokens} tok${res.errorMessage ? ` · ${res.errorMessage}` : ''}`,
@@ -451,7 +699,7 @@ export function App() {
         return
       }
       await new Promise((r) => setTimeout(r, 600))
-      const newRun = generateSimulatedChannelProbe(group, channel)
+      const newRun = generateSimulatedChannelProbe(group, channel, suite)
       setProbeRuns((prev) => [newRun, ...prev])
     } catch (err) {
       setActionBanner({
@@ -488,7 +736,12 @@ export function App() {
             <div className='bg-muted-surface inline-flex rounded-xl border p-1'>
               <button
                 type='button'
-                onClick={() => setViewMode('embed')}
+                onClick={() => {
+                  setViewMode('embed')
+                  if (isLiveBackend) {
+                    void loadLivePublic(adminTokenRef.current)
+                  }
+                }}
                 className={cn(
                   'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all',
                   viewMode === 'embed'
@@ -501,7 +754,12 @@ export function App() {
               </button>
               <button
                 type='button'
-                onClick={() => setViewMode('admin')}
+                onClick={() => {
+                  setViewMode('admin')
+                  if (isLiveBackend && adminTokenRef.current) {
+                    void loadLiveAdmin(adminTokenRef.current)
+                  }
+                }}
                 className={cn(
                   'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all',
                   viewMode === 'admin'
@@ -598,9 +856,39 @@ export function App() {
           <div className='mx-auto mt-12 max-w-lg px-4'>
             <div className='bg-card-surface flex items-start gap-3 rounded-2xl border border-rose-500/30 p-5 text-xs'>
               <AlertCircle className='mt-0.5 h-4 w-4 shrink-0 text-rose-500' />
-              <div className='space-y-1'>
+              <div className='space-y-2'>
                 <div className='font-semibold'>无法获取实时观测数据</div>
-                <div className='text-muted-copy'>{publicError}</div>
+                <div className='text-muted-copy font-mono'>{publicError}</div>
+                {publicError.includes('embed_token') && (
+                  <p className='text-muted-copy leading-relaxed'>
+                    当前服务端已开启{' '}
+                    <code className='font-mono'>REQUIRE_EMBED_TOKEN=true</code>{' '}
+                    嵌入鉴权：需通过 new-api 嵌入链接携带{' '}
+                    <code className='font-mono'>embed_token</code>{' '}
+                    访问，或登录管理后台预览；若希望公开访问请在{' '}
+                    <code className='font-mono'>.env</code> 中将{' '}
+                    <code className='font-mono'>REQUIRE_EMBED_TOKEN</code> 设为{' '}
+                    <code className='font-mono'>false</code>。
+                  </p>
+                )}
+                {!simulateEmbedded && (
+                  <div className='flex flex-wrap items-center gap-2 pt-1'>
+                    <button
+                      type='button'
+                      onClick={() => void loadLivePublic(adminToken)}
+                      className='hover:bg-muted-surface rounded-lg border px-3 py-1.5 text-xs font-medium'
+                    >
+                      重新加载
+                    </button>
+                    <button
+                      type='button'
+                      onClick={() => setViewMode('admin')}
+                      className='rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500'
+                    >
+                      前往管理后台登录预览
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -647,13 +935,14 @@ export function App() {
         <AdminConsolePage
           groups={groups}
           virtualLines={virtualLines}
-          publicSummaries={publicSummaries}
+          publicSummaries={adminSidebarSummaries}
           probeRuns={probeRuns}
           sources={sources}
           visionJudge={visionJudge}
           errorLogs={MOCK_SUB2_ERROR_LOGS}
           probingChannelId={probingChannelId}
           isLiveBackend={isLiveBackend}
+          onFetchRunArtwork={handleFetchRunArtwork}
           onSaveSource={async (payload) => {
             await hubApi.upsertSource(adminToken, payload)
             await loadLiveAdmin(adminToken)
@@ -670,7 +959,7 @@ export function App() {
             if (isLiveBackend && adminToken) {
               await hubApi.upsertVirtualLine(adminToken, payload)
               await loadLiveAdmin(adminToken)
-              await loadLivePublic()
+              await loadLivePublic(adminToken)
             }
           }}
           onToggleChannelProbe={handleToggleChannelProbe}
@@ -678,8 +967,14 @@ export function App() {
           onToggleVirtualLinePublic={handleToggleVirtualLinePublic}
           onUpdateChannelWeight={handleUpdateChannelWeight}
           onUpdateGroupConfig={handleUpdateGroupConfig}
+          onToggleGroupEnabled={handleToggleGroupEnabled}
           onTriggerChannelProbe={handleTriggerChannelProbe}
-          onSwitchToEmbedPreview={() => setViewMode('embed')}
+          onSwitchToEmbedPreview={() => {
+            if (isLiveBackend && adminToken) {
+              void loadLivePublic(adminToken)
+            }
+            setViewMode('embed')
+          }}
         />
       )}
     </div>

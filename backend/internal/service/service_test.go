@@ -304,12 +304,1050 @@ func TestSchedulerWindowFailClosedAndFixedTimes(t *testing.T) {
 
 	// Fixed times must not double-fire for same slot
 	fixed := model.Sub2GroupPolicy{
-		ScheduleMode:   "fixed_times",
-		FixedTimesJSON: `["09:00","14:00","20:00"]`,
+		ScheduleMode:         "fixed_times",
+		FixedTimesJSON:       `["09:00","14:00","20:00"]`,
+		EnablePandaProbe:     true,
+		PandaIntervalMinutes: 120,
 	}
 	slotTime := time.Date(2026, 12, 27, 14, 1, 0, 0, loc)
 	assert.True(t, IsCandyDue(fixed, slotTime))
+	assert.True(t, IsPandaDue(fixed, slotTime))
+	// Outside fixed_times slot, panda MUST NOT run!
+	assert.False(t, IsPandaDue(fixed, time.Date(2026, 12, 27, 16, 30, 0, 0, loc)))
+
 	firedAt := time.Date(2026, 12, 27, 14, 0, 30, 0, loc).UTC()
 	fixed.LastCandyScheduledAt = &firedAt
+	fixed.LastPandaScheduledAt = &firedAt
 	assert.False(t, IsCandyDue(fixed, slotTime))
+	assert.False(t, IsPandaDue(fixed, slotTime))
+
+	// Fixed times 1h apart with 120m panda interval: 15:00 slot skipped, 16:00 slot fires
+	hourlyFixed := model.Sub2GroupPolicy{
+		ScheduleMode:         "fixed_times",
+		FixedTimesJSON:       `["14:00","15:00","16:00"]`,
+		EnablePandaProbe:     true,
+		PandaIntervalMinutes: 120,
+		LastPandaScheduledAt: &firedAt,
+	}
+	assert.False(t, IsPandaDue(hourlyFixed, time.Date(2026, 12, 27, 15, 1, 0, 0, loc)))
+	assert.True(t, IsPandaDue(hourlyFixed, time.Date(2026, 12, 27, 16, 1, 0, 0, loc)))
+
+	// Overnight fixed_times 23:59 must fire within 3-minute grace window across midnight (00:00:30 next day)
+	overnightFixed := model.Sub2GroupPolicy{
+		ScheduleMode:         "fixed_times",
+		FixedTimesJSON:       `["23:59"]`,
+		EnablePandaProbe:     true,
+		PandaIntervalMinutes: 120,
+	}
+	afterMidnight := time.Date(2026, 12, 28, 0, 0, 30, 0, loc)
+	assert.True(t, IsCandyDue(overnightFixed, afterMidnight))
+	assert.True(t, IsPandaDue(overnightFixed, afterMidnight))
+	firedAfterMidnight := afterMidnight.UTC()
+	overnightFixed.LastCandyScheduledAt = &firedAfterMidnight
+	overnightFixed.LastPandaScheduledAt = &firedAfterMidnight
+	assert.False(t, IsCandyDue(overnightFixed, time.Date(2026, 12, 28, 0, 1, 0, 0, loc)))
+	assert.False(t, IsPandaDue(overnightFixed, time.Date(2026, 12, 28, 0, 1, 0, 0, loc)))
+	// Past 3-minute window (00:02:30) must NOT fire
+	overnightFixed.LastCandyScheduledAt = nil
+	overnightFixed.LastPandaScheduledAt = nil
+	assert.False(t, IsCandyDue(overnightFixed, time.Date(2026, 12, 28, 0, 2, 30, 0, loc)))
+	assert.False(t, IsPandaDue(overnightFixed, time.Date(2026, 12, 28, 0, 2, 30, 0, loc)))
+
+	// Unknown schedule mode must fail CLOSED for both candy and panda
+	unknown := model.Sub2GroupPolicy{
+		ScheduleMode:         "bogus",
+		EnablePandaProbe:     true,
+		PandaIntervalMinutes: 60,
+	}
+	assert.False(t, IsCandyDue(unknown, slotTime))
+	assert.False(t, IsPandaDue(unknown, slotTime))
+}
+
+func TestSchedulerCandyAndPandaSequentialAndRotation(t *testing.T) {
+	gdb, err := db.Open(&config.Config{
+		DatabaseDriver: "sqlite",
+		DatabaseDSN:    ":memory:",
+	})
+	require.NoError(t, err)
+
+	cipher := crypto.NewCipher("unit-test-key-32-bytes-minimum!!")
+	encDSN, err := cipher.Encrypt("postgres://sub2_ro:secret@sub2api-postgres:5432/sub2api")
+	require.NoError(t, err)
+
+	var totalHits atomic.Int32
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalHits.Add(1)
+		var reqBody map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&reqBody)
+		inputStr, _ := json.Marshal(reqBody)
+
+		outText := buildValidMockSVG()
+		if strings.Contains(string(inputStr), "糖果") {
+			outText = `{"lin":1,"su":2,"gu":3,"total":6}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":       "gpt-6.3-astra",
+			"status":      "completed",
+			"output_text": outText,
+			"usage": map[string]any{
+				"input_tokens":  120,
+				"output_tokens": 300,
+				"output_tokens_details": map[string]any{
+					"reasoning_tokens": 120,
+				},
+			},
+		})
+	}))
+	defer upstreamSrv.Close()
+
+	src := model.Sub2Source{
+		Name:             "sched-sub2",
+		BaseURL:          "http://sub2-bridge:8080",
+		ReadonlyPGDSNEnc: encDSN,
+		Enabled:          true,
+	}
+	require.NoError(t, gdb.Create(&src).Error)
+
+	fakeReader := &fakeSub2Reader{
+		groups: []sub2.GroupMeta{
+			{ID: 10, Name: "group-10", Platform: "openai", Status: "active"},
+		},
+		accounts: []sub2.AccountMeta{
+			{AccountID: 101, GroupID: 10, Name: "ch-1", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURLDisplay: upstreamSrv.URL},
+			{AccountID: 102, GroupID: 10, Name: "ch-2", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURLDisplay: upstreamSrv.URL},
+		},
+		creds: map[int64]*sub2.LiveCredential{
+			101: {AccountID: 101, AccountName: "ch-1", AccountType: "apikey", Platform: "openai", Status: "active", Schedulable: true, BaseURL: upstreamSrv.URL, APIKey: "sk-1"},
+			102: {AccountID: 102, AccountName: "ch-2", AccountType: "apikey", Platform: "openai", Status: "active", Schedulable: true, BaseURL: upstreamSrv.URL, APIKey: "sk-2"},
+		},
+	}
+
+	syncSvc := NewSyncService(gdb, cipher, fakeReader)
+	_, err = syncSvc.SyncSource(context.Background(), src.ID)
+	require.NoError(t, err)
+
+	// Enable both channels; policy defaults to enable_panda_probe=true, panda_sample_mode="rotate"
+	require.NoError(t, gdb.Model(&model.ChannelConfig{}).Where("sub2_group_id = ?", 10).Update("probe_enabled", true).Error)
+
+	runner := NewProbeRunner(gdb, cipher, fakeReader, probe.NewOpenAIClient(15*time.Second), fakeSVGRenderer{}, &fakeVisionJudge{}, 4)
+	loc := time.FixedZone("CST", 8*3600)
+	sched := NewScheduler(gdb, runner, syncSvc, loc, 4, 30)
+	sched.retryDelay = 20 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		sched.Wait()
+	})
+	sched.Start(ctx)
+
+	// Tick 1 at 10:00 CST: both candy (2 channels) and panda (rotate -> 1 channel: ch-1) are due simultaneously!
+	tick1 := time.Date(2026, 12, 28, 10, 0, 0, 0, loc).UTC()
+	var fakeNow atomic.Value
+	fakeNow.Store(tick1)
+	sched.nowFunc = func() time.Time { return fakeNow.Load().(time.Time) }
+	sched.evaluateDueProbes(ctx, tick1)
+
+	require.Eventually(t, func() bool {
+		var candyCnt, pandaCnt int64
+		gdb.Model(&model.ProbeRun{}).Where("suite = ?", "candy").Count(&candyCnt)
+		gdb.Model(&model.ProbeRun{}).Where("suite = ?", "panda").Count(&pandaCnt)
+		return candyCnt == 2 && pandaCnt == 1
+	}, 5*time.Second, 25*time.Millisecond)
+
+	var artCnt int64
+	gdb.Model(&model.PandaArtwork{}).Count(&artCnt)
+	assert.Equal(t, int64(1), artCnt)
+
+	// Verify first panda ran on ch-1 (lowest ID with nil LastPandaProbedAt)
+	var firstPanda model.ProbeRun
+	require.NoError(t, gdb.Where("suite = ?", "panda").First(&firstPanda).Error)
+	assert.Equal(t, int64(101), firstPanda.Sub2AccountID)
+
+	// Tick 2 at 12:00 CST: panda rotates to ch-2!
+	tick2 := time.Date(2026, 12, 28, 12, 0, 0, 0, loc).UTC()
+	fakeNow.Store(tick2)
+	sched.evaluateDueProbes(ctx, tick2)
+
+	require.Eventually(t, func() bool {
+		var pandaCnt int64
+		gdb.Model(&model.ProbeRun{}).Where("suite = ?", "panda").Count(&pandaCnt)
+		return pandaCnt == 2
+	}, 5*time.Second, 25*time.Millisecond)
+
+	var secondPanda model.ProbeRun
+	require.NoError(t, gdb.Where("suite = ?", "panda").Order("id DESC").First(&secondPanda).Error)
+	assert.Equal(t, int64(102), secondPanda.Sub2AccountID)
+
+	// Pause group policy -> next tick must NOT schedule any probes, while aggregator still preserves public data!
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 10).Update("enabled", false).Error)
+	hitsBeforePause := totalHits.Load()
+	sched.evaluateDueProbes(ctx, time.Date(2026, 12, 28, 15, 0, 0, 0, loc).UTC())
+	time.Sleep(60 * time.Millisecond)
+	assert.Equal(t, hitsBeforePause, totalHits.Load())
+
+	// Aggregator preserves public line summary with paused schedule label
+	vl := model.VirtualLine{
+		Slug:                   "paused-test",
+		Name:                   "Paused Test Line",
+		VisibleToPublic:        true,
+		HealthyWeightThreshold: 0.70,
+		HealthyScoreThreshold:  85,
+	}
+	require.NoError(t, gdb.Create(&vl).Error)
+	require.NoError(t, gdb.Create(&model.VirtualLineBinding{VirtualLineID: vl.ID, Sub2GroupID: 10, Weight: 100, IncludeInPublic: true}).Error)
+	agg := NewAggregatorService(gdb, loc)
+	lines, err := agg.BuildPublicLines(context.Background(), false)
+	require.NoError(t, err)
+	require.Len(t, lines, 1)
+	require.Len(t, lines[0].Models, 1)
+	assert.Contains(t, lines[0].Models[0].ScheduleSummary, "已暂停")
+	assert.Len(t, lines[0].Models[0].PandaSamples, 2)
+}
+
+func TestSchedulerInFlightRetrySucceedsAfterLockRelease(t *testing.T) {
+	gdb, err := db.Open(&config.Config{
+		DatabaseDriver: "sqlite",
+		DatabaseDSN:    ":memory:",
+	})
+	require.NoError(t, err)
+
+	cipher := crypto.NewCipher("unit-test-key-32-bytes-minimum!!")
+	encDSN, err := cipher.Encrypt("postgres://sub2_ro:secret@sub2api-postgres:5432/sub2api")
+	require.NoError(t, err)
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":       "gpt-6.3-astra",
+			"status":      "completed",
+			"output_text": buildValidMockSVG(),
+			"usage": map[string]any{
+				"input_tokens":  100,
+				"output_tokens": 200,
+				"output_tokens_details": map[string]any{
+					"reasoning_tokens": 120,
+				},
+			},
+		})
+	}))
+	defer upstreamSrv.Close()
+
+	src := model.Sub2Source{Name: "retry-sub2", ReadonlyPGDSNEnc: encDSN, Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+
+	fakeReader := &fakeSub2Reader{
+		groups:   []sub2.GroupMeta{{ID: 20, Name: "group-20", Platform: "openai", Status: "active"}},
+		accounts: []sub2.AccountMeta{{AccountID: 201, GroupID: 20, Name: "ch-retry", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURLDisplay: upstreamSrv.URL}},
+		creds:    map[int64]*sub2.LiveCredential{201: {AccountID: 201, AccountName: "ch-retry", AccountType: "apikey", Platform: "openai", Status: "active", Schedulable: true, BaseURL: upstreamSrv.URL, APIKey: "sk-r"}},
+	}
+
+	syncSvc := NewSyncService(gdb, cipher, fakeReader)
+	_, err = syncSvc.SyncSource(context.Background(), src.ID)
+	require.NoError(t, err)
+
+	var ch model.ChannelConfig
+	require.NoError(t, gdb.Where("sub2_account_id = ?", 201).First(&ch).Error)
+	require.NoError(t, gdb.Model(&ch).Update("probe_enabled", true).Error)
+
+	runner := NewProbeRunner(gdb, cipher, fakeReader, probe.NewOpenAIClient(15*time.Second), fakeSVGRenderer{}, &fakeVisionJudge{}, 2)
+	sched := NewScheduler(gdb, runner, syncSvc, time.UTC, 2, 30)
+	sched.retryDelay = 25 * time.Millisecond
+
+	retryTriggered := make(chan int, 4)
+	sched.onInFlightRetry = func(_ uint, _ string, attempt int) {
+		retryTriggered <- attempt
+	}
+
+	// Hold the account lock BEFORE enqueueing so the first worker attempt is guaranteed to hit ErrProbeInFlight.
+	require.True(t, runner.acquireAccountLock(src.ID, 201))
+	lockReleased := false
+	t.Cleanup(func() {
+		if !lockReleased {
+			runner.releaseAccountLock(src.ID, 201)
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		sched.Wait()
+	})
+	sched.Start(ctx)
+
+	_, pOK := sched.tryEnqueueSuites(ch.ID, []string{"panda"}, nil, nil)
+	require.True(t, pOK)
+
+	// Wait deterministically until ErrProbeInFlight actually scheduled retry attempt #1!
+	select {
+	case attempt := <-retryTriggered:
+		assert.Equal(t, 1, attempt)
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected in-flight retry to trigger before timeout")
+	}
+
+	// Now release lock so retry #1 succeeds.
+	runner.releaseAccountLock(src.ID, 201)
+	lockReleased = true
+
+	require.Eventually(t, func() bool {
+		var cnt int64
+		gdb.Model(&model.ProbeRun{}).Where("channel_id = ? AND suite = ?", ch.ID, "panda").Count(&cnt)
+		return cnt == 1
+	}, 3*time.Second, 20*time.Millisecond)
+}
+
+func TestSchedulerMultiCooldownNoStarvationAndRotateFallback(t *testing.T) {
+	gdb, err := db.Open(&config.Config{
+		DatabaseDriver: "sqlite",
+		DatabaseDSN:    ":memory:",
+	})
+	require.NoError(t, err)
+
+	cipher := crypto.NewCipher("unit-test-key-32-bytes-minimum!!")
+	encDSN, err := cipher.Encrypt("postgres://sub2_ro:secret@sub2api-postgres:5432/sub2api")
+	require.NoError(t, err)
+
+	var upstreamHits atomic.Int32
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":       "gpt-6.3-astra",
+			"status":      "completed",
+			"output_text": buildValidMockSVG(),
+			"usage": map[string]any{
+				"input_tokens":  100,
+				"output_tokens": 300,
+				"output_tokens_details": map[string]any{
+					"reasoning_tokens": 120,
+				},
+			},
+		})
+	}))
+	defer upstreamSrv.Close()
+
+	src := model.Sub2Source{Name: "cd-sub2", ReadonlyPGDSNEnc: encDSN, Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+
+	future := time.Now().UTC().Add(30 * time.Minute)
+	fakeReader := &fakeSub2Reader{
+		groups: []sub2.GroupMeta{{ID: 30, Name: "group-30", Platform: "openai", Status: "active"}},
+		accounts: []sub2.AccountMeta{
+			{AccountID: 301, GroupID: 30, Name: "A-cooldown", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURLDisplay: upstreamSrv.URL},
+			{AccountID: 302, GroupID: 30, Name: "B-cooldown", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURLDisplay: upstreamSrv.URL},
+			{AccountID: 303, GroupID: 30, Name: "C-healthy", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURLDisplay: upstreamSrv.URL},
+			{AccountID: 304, GroupID: 30, Name: "D-healthy", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURLDisplay: upstreamSrv.URL},
+		},
+		creds: map[int64]*sub2.LiveCredential{
+			301: {AccountID: 301, AccountType: "apikey", Platform: "openai", Status: "active", Schedulable: true, RateLimitResetAt: &future, BaseURL: upstreamSrv.URL, APIKey: "sk-a"},
+			302: {AccountID: 302, AccountType: "apikey", Platform: "openai", Status: "active", Schedulable: true, RateLimitResetAt: &future, BaseURL: upstreamSrv.URL, APIKey: "sk-b"},
+			303: {AccountID: 303, AccountType: "apikey", Platform: "openai", Status: "active", Schedulable: true, BaseURL: upstreamSrv.URL, APIKey: "sk-c"},
+			304: {AccountID: 304, AccountType: "apikey", Platform: "openai", Status: "active", Schedulable: true, BaseURL: upstreamSrv.URL, APIKey: "sk-d"},
+		},
+	}
+
+	syncSvc := NewSyncService(gdb, cipher, fakeReader)
+	_, err = syncSvc.SyncSource(context.Background(), src.ID)
+	require.NoError(t, err)
+	require.NoError(t, gdb.Model(&model.ChannelConfig{}).Where("sub2_group_id = ?", 30).Update("probe_enabled", true).Error)
+
+	loc := time.FixedZone("CST", 8*3600)
+	tick1 := time.Date(2026, 12, 28, 10, 0, 0, 0, loc).UTC()
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 30).Update("last_candy_scheduled_at", tick1).Error)
+
+	runner := NewProbeRunner(gdb, cipher, fakeReader, probe.NewOpenAIClient(15*time.Second), fakeSVGRenderer{}, &fakeVisionJudge{}, 2)
+	sched := NewScheduler(gdb, runner, syncSvc, loc, 2, 30)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		sched.Wait()
+	})
+	sched.Start(ctx)
+
+	// Round 1: A & B are skipped (0 spend), fallback lands on C (1 real Panda call)!
+	var fakeNow atomic.Value
+	fakeNow.Store(tick1)
+	sched.nowFunc = func() time.Time { return fakeNow.Load().(time.Time) }
+	sched.evaluateDueProbes(ctx, tick1)
+	require.Eventually(t, func() bool {
+		var cnt int64
+		gdb.Model(&model.ProbeRun{}).Where("suite = ? AND sub2_account_id = ?", "panda", 303).Count(&cnt)
+		return cnt == 1
+	}, 3*time.Second, 20*time.Millisecond)
+	assert.Equal(t, int32(1), upstreamHits.Load())
+
+	// Round 2: D has never been attempted -> D is picked directly (1 real Panda call)!
+	tick2 := time.Date(2026, 12, 28, 12, 0, 0, 0, loc).UTC()
+	fakeNow.Store(tick2)
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 30).Update("last_candy_scheduled_at", tick2).Error)
+	sched.evaluateDueProbes(ctx, tick2)
+	require.Eventually(t, func() bool {
+		var cnt int64
+		gdb.Model(&model.ProbeRun{}).Where("suite = ? AND sub2_account_id = ?", "panda", 304).Count(&cnt)
+		return cnt == 1
+	}, 3*time.Second, 20*time.Millisecond)
+	assert.Equal(t, int32(2), upstreamHits.Load())
+}
+
+func TestSchedulerQueueFullNoDuplicateProbeAndAllMode(t *testing.T) {
+	gdb, err := db.Open(&config.Config{
+		DatabaseDriver: "sqlite",
+		DatabaseDSN:    ":memory:",
+	})
+	require.NoError(t, err)
+
+	cipher := crypto.NewCipher("unit-test-key-32-bytes-minimum!!")
+	encDSN, err := cipher.Encrypt("postgres://sub2_ro:secret@sub2api-postgres:5432/sub2api")
+	require.NoError(t, err)
+
+	src := model.Sub2Source{Name: "q-sub2", ReadonlyPGDSNEnc: encDSN, Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+
+	fakeReader := &fakeSub2Reader{
+		groups: []sub2.GroupMeta{{ID: 40, Name: "group-40", Platform: "openai", Status: "active"}},
+		accounts: []sub2.AccountMeta{
+			{AccountID: 401, GroupID: 40, Name: "q-1", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true},
+			{AccountID: 402, GroupID: 40, Name: "q-2", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true},
+			{AccountID: 403, GroupID: 40, Name: "q-3", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true},
+		},
+	}
+	syncSvc := NewSyncService(gdb, cipher, fakeReader)
+	_, err = syncSvc.SyncSource(context.Background(), src.ID)
+	require.NoError(t, err)
+	require.NoError(t, gdb.Model(&model.ChannelConfig{}).Where("sub2_group_id = ?", 40).Update("probe_enabled", true).Error)
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 40).Updates(map[string]any{
+		"panda_sample_mode": "all",
+	}).Error)
+
+	runner := NewProbeRunner(gdb, cipher, fakeReader, probe.NewOpenAIClient(5*time.Second), nil, nil, 1)
+	loc := time.FixedZone("CST", 8*3600)
+	sched := NewScheduler(gdb, runner, syncSvc, loc, 1, 30)
+	// Tiny 1-slot buffer with NO workers running so we can deterministically observe partial enqueue + deferred drain.
+	sched.jobs = make(chan probeJob, 1)
+
+	tick1 := time.Date(2026, 12, 28, 10, 0, 0, 0, loc).UTC()
+	sched.evaluateDueProbes(context.Background(), tick1)
+
+	// Exactly 1 job entered the 1-slot queue; other 2 channels deferred, and schedule timestamp advanced so job 1 won't repeat!
+	require.Equal(t, 1, len(sched.jobs))
+	job1 := <-sched.jobs
+	assert.Equal(t, []string{"candy", "panda"}, job1.Suites)
+	sched.releaseQueuedSuites(job1.ChannelID, job1.Suites)
+
+	// Next tick (30s later): ONLY the 2 deferred channels should be targeted, NEVER job1.ChannelID!
+	tick2 := tick1.Add(30 * time.Second)
+	sched.evaluateDueProbes(context.Background(), tick2)
+	require.Equal(t, 1, len(sched.jobs))
+	job2 := <-sched.jobs
+	assert.NotEqual(t, job1.ChannelID, job2.ChannelID)
+	sched.releaseQueuedSuites(job2.ChannelID, job2.Suites)
+
+	// Third tick drains the final 3rd channel
+	tick3 := tick2.Add(30 * time.Second)
+	sched.evaluateDueProbes(context.Background(), tick3)
+	require.Equal(t, 1, len(sched.jobs))
+	job3 := <-sched.jobs
+	assert.NotEqual(t, job1.ChannelID, job3.ChannelID)
+	assert.NotEqual(t, job2.ChannelID, job3.ChannelID)
+	sched.releaseQueuedSuites(job3.ChannelID, job3.Suites)
+
+	// Fourth tick: nothing left deferred, nothing due -> 0 jobs enqueued!
+	sched.evaluateDueProbes(context.Background(), tick3.Add(30*time.Second))
+	assert.Equal(t, 0, len(sched.jobs))
+}
+
+func TestManualProbeGuardrailsAndAggregatorPandaRenormalization(t *testing.T) {
+	gdb, err := db.Open(&config.Config{
+		DatabaseDriver: "sqlite",
+		DatabaseDSN:    ":memory:",
+	})
+	require.NoError(t, err)
+
+	cipher := crypto.NewCipher("unit-test-key-32-bytes-minimum!!")
+	encDSN, err := cipher.Encrypt("postgres://sub2_ro:secret@sub2api-postgres:5432/sub2api")
+	require.NoError(t, err)
+
+	var hits atomic.Int32
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":       "gpt-6.3-astra",
+			"status":      "completed",
+			"output_text": buildValidMockSVG(),
+			"usage": map[string]any{
+				"input_tokens":  100,
+				"output_tokens": 300,
+				"output_tokens_details": map[string]any{
+					"reasoning_tokens": 120,
+				},
+			},
+		})
+	}))
+	defer upstreamSrv.Close()
+
+	src := model.Sub2Source{Name: "m-sub2", ReadonlyPGDSNEnc: encDSN, Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+
+	fakeReader := &fakeSub2Reader{
+		groups: []sub2.GroupMeta{{ID: 50, Name: "group-50", Platform: "openai", Status: "active"}},
+		accounts: []sub2.AccountMeta{
+			{AccountID: 501, GroupID: 50, Name: "disabled-ch", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURLDisplay: upstreamSrv.URL},
+			{AccountID: 502, GroupID: 50, Name: "enabled-ch-1", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURLDisplay: upstreamSrv.URL},
+			{AccountID: 503, GroupID: 50, Name: "enabled-ch-2", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURLDisplay: upstreamSrv.URL},
+		},
+		creds: map[int64]*sub2.LiveCredential{
+			501: {AccountID: 501, AccountType: "apikey", Platform: "openai", Status: "active", Schedulable: true, BaseURL: upstreamSrv.URL, APIKey: "sk-1"},
+			502: {AccountID: 502, AccountType: "apikey", Platform: "openai", Status: "active", Schedulable: true, BaseURL: upstreamSrv.URL, APIKey: "sk-2"},
+			503: {AccountID: 503, AccountType: "apikey", Platform: "openai", Status: "active", Schedulable: true, BaseURL: upstreamSrv.URL, APIKey: "sk-3"},
+		},
+	}
+	syncSvc := NewSyncService(gdb, cipher, fakeReader)
+	_, err = syncSvc.SyncSource(context.Background(), src.ID)
+	require.NoError(t, err)
+
+	var ch501, ch502, ch503 model.ChannelConfig
+	require.NoError(t, gdb.Where("sub2_account_id = ?", 501).First(&ch501).Error)
+	require.NoError(t, gdb.Where("sub2_account_id = ?", 502).First(&ch502).Error)
+	require.NoError(t, gdb.Where("sub2_account_id = ?", 503).First(&ch503).Error)
+
+	// Pause group policy & disable scheduled panda, enable ch502 and ch503, keep ch501 disabled.
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 50).Updates(map[string]any{
+		"enabled":            false,
+		"enable_panda_probe": false,
+	}).Error)
+	require.NoError(t, gdb.Model(&ch502).Update("probe_enabled", true).Error)
+	require.NoError(t, gdb.Model(&ch503).Update("probe_enabled", true).Error)
+
+	runner := NewProbeRunner(gdb, cipher, fakeReader, probe.NewOpenAIClient(15*time.Second), fakeSVGRenderer{}, &fakeVisionJudge{}, 2)
+
+	// F3: manual=true MUST STILL block disabled channel ch501 (0 upstream spend!)
+	_, err = runner.RunChannelProbe(context.Background(), ch501.ID, "panda", true)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrProbeSkipped))
+	assert.Equal(t, int32(0), hits.Load())
+
+	// Manual=true on enabled channel ch502 MUST SUCCEED even though group schedule & auto-panda are paused!
+	run, err := runner.RunChannelProbe(context.Background(), ch502.ID, "panda", true)
+	require.NoError(t, err)
+	assert.Equal(t, "pass", run.Verdict)
+	assert.Equal(t, int32(1), hits.Load())
+
+	// F9: ch503 is healthy on candy but NEVER sampled for panda (and has an infra_error panda run);
+	// breakdown.panda MUST re-normalize across channels with valid panda runs (= 100.0, NOT 50.0)!
+	now := time.Now().UTC()
+	require.NoError(t, gdb.Model(&ch503).Updates(map[string]any{
+		"last_status":     "healthy",
+		"last_score":      95.0,
+		"last_meta_score": 100.0,
+		"last_probed_at":  now,
+	}).Error)
+	require.NoError(t, gdb.Create(&model.ProbeRun{
+		RunUID:         "pr_infra_503",
+		SourceID:       src.ID,
+		Sub2GroupID:    50,
+		ChannelID:      ch503.ID,
+		Sub2AccountID:  503,
+		Suite:          "panda",
+		RequestedModel: "gpt-6.3-astra",
+		Verdict:        "infra_error",
+		PandaScore:     0,
+		RedFlagsJSON:   "[]",
+		SnapshotJSON:   "{}",
+		CreatedAt:      now,
+	}).Error)
+
+	vl := model.VirtualLine{
+		Slug:                   "renorm-line",
+		Name:                   "Renorm Line",
+		VisibleToPublic:        true,
+		HealthyWeightThreshold: 0.5,
+		HealthyScoreThreshold:  85,
+	}
+	require.NoError(t, gdb.Create(&vl).Error)
+	require.NoError(t, gdb.Create(&model.VirtualLineBinding{VirtualLineID: vl.ID, Sub2GroupID: 50, Weight: 100, IncludeInPublic: true}).Error)
+
+	agg := NewAggregatorService(gdb, time.UTC)
+	lines, err := agg.BuildPublicLines(context.Background(), false)
+	require.NoError(t, err)
+	require.Len(t, lines, 1)
+	require.Len(t, lines[0].Models, 1)
+	assert.Equal(t, 100.0, lines[0].Models[0].Breakdown.Panda)
+}
+
+type hookSVGRenderer struct {
+	onRender func()
+}
+
+func (h hookSVGRenderer) RenderPNG(_ context.Context, _ string) ([]byte, error) {
+	if h.onRender != nil {
+		h.onRender()
+	}
+	return []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}, nil
+}
+
+type countingVisionJudge struct {
+	hits atomic.Int32
+}
+
+func (j *countingVisionJudge) Evaluate(_ context.Context, _ probe.VisionJudgeSettings, _ probe.PandaPromptSpec, _ []byte) (*probe.VisionJudgeVerdict, error) {
+	j.hits.Add(1)
+	return &probe.VisionJudgeVerdict{
+		HasSubject: true, HasScene: true, HasAccessory: true, HasPropItem: true, CoherentComposition: true,
+		VisualScore: 92, Reason: "ok", Passed: true,
+	}, nil
+}
+
+func TestPandaPausedBeforeJudgePersistsRunWithoutFallbackDoubleSpend(t *testing.T) {
+	gdb, err := db.Open(&config.Config{DatabaseDriver: "sqlite", DatabaseDSN: ":memory:"})
+	require.NoError(t, err)
+
+	cipher := crypto.NewCipher("unit-test-key-32-bytes-minimum!!")
+	encDSN, err := cipher.Encrypt("postgres://sub2_ro:secret@sub2api-postgres:5432/sub2api")
+	require.NoError(t, err)
+	encJudgeKey, err := cipher.Encrypt("sk-judge-test")
+	require.NoError(t, err)
+	require.NoError(t, gdb.Create(&model.VisionJudgeConfig{
+		Enabled: true, BaseURL: "https://api.openai.com", APIKeyEnc: encJudgeKey,
+		Model: "gpt-4.1-mini", MinScore: 70, TimeoutSec: 30,
+	}).Error)
+
+	var upstreamHits atomic.Int32
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "gpt-6.3-astra", "status": "completed", "output_text": buildValidMockSVG(),
+			"usage": map[string]any{"input_tokens": 100, "output_tokens": 400, "output_tokens_details": map[string]any{"reasoning_tokens": 120}},
+		})
+	}))
+	defer upstreamSrv.Close()
+
+	src := model.Sub2Source{Name: "p101-sub2", ReadonlyPGDSNEnc: encDSN, Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+
+	fakeReader := &fakeSub2Reader{
+		groups: []sub2.GroupMeta{{ID: 60, Name: "group-60", Platform: "openai", Status: "active"}},
+		accounts: []sub2.AccountMeta{
+			{AccountID: 601, GroupID: 60, Name: "A-ch", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURLDisplay: upstreamSrv.URL},
+			{AccountID: 602, GroupID: 60, Name: "B-ch", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURLDisplay: upstreamSrv.URL},
+		},
+		creds: map[int64]*sub2.LiveCredential{
+			601: {AccountID: 601, AccountType: "apikey", Platform: "openai", Status: "active", Schedulable: true, BaseURL: upstreamSrv.URL, APIKey: "sk-a"},
+			602: {AccountID: 602, AccountType: "apikey", Platform: "openai", Status: "active", Schedulable: true, BaseURL: upstreamSrv.URL, APIKey: "sk-b"},
+		},
+	}
+	syncSvc := NewSyncService(gdb, cipher, fakeReader)
+	_, err = syncSvc.SyncSource(context.Background(), src.ID)
+	require.NoError(t, err)
+	require.NoError(t, gdb.Model(&model.ChannelConfig{}).Where("sub2_group_id = ?", 60).Update("probe_enabled", true).Error)
+
+	var chA model.ChannelConfig
+	require.NoError(t, gdb.Where("sub2_account_id = ?", 601).First(&chA).Error)
+
+	judge := &countingVisionJudge{}
+	renderer := hookSVGRenderer{
+		onRender: func() {
+			// Admin disables Channel A mid-flight (after upstream generation, before Vision Judge call)
+			_ = gdb.Model(&model.ChannelConfig{}).Where("id = ?", chA.ID).Update("probe_enabled", false).Error
+		},
+	}
+	runner := NewProbeRunner(gdb, cipher, fakeReader, probe.NewOpenAIClient(15*time.Second), renderer, judge, 2)
+	loc := time.FixedZone("CST", 8*3600)
+	sched := NewScheduler(gdb, runner, syncSvc, loc, 2, 30)
+
+	tick := time.Date(2026, 12, 28, 10, 0, 0, 0, loc).UTC()
+	sched.nowFunc = func() time.Time { return tick }
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 60).Update("last_candy_scheduled_at", tick).Error)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		sched.Wait()
+	})
+	sched.Start(ctx)
+
+	sched.evaluateDueProbes(ctx, tick)
+
+	require.Eventually(t, func() bool {
+		var cnt int64
+		gdb.Model(&model.ProbeRun{}).Where("channel_id = ? AND suite = ?", chA.ID, "panda").Count(&cnt)
+		return cnt == 1
+	}, 3*time.Second, 20*time.Millisecond)
+
+	// Wait briefly to confirm fallback B is NEVER triggered
+	time.Sleep(60 * time.Millisecond)
+	assert.Equal(t, int32(1), upstreamHits.Load(), "must not double-spend by falling back to channel B after A spent upstream tokens")
+	assert.Equal(t, int32(0), judge.hits.Load(), "must skip paid vision judge after channel A was disabled")
+
+	var run model.ProbeRun
+	require.NoError(t, gdb.Where("channel_id = ? AND suite = ?", chA.ID, "panda").First(&run).Error)
+	assert.Equal(t, "infra_error", run.Verdict)
+	assert.Contains(t, run.RedFlagsJSON, "vision_judge_skipped_paused")
+	assert.Equal(t, 400, run.OutputTokens)
+
+	var artCnt int64
+	gdb.Model(&model.PandaArtwork{}).Where("run_uid = ?", run.RunUID).Count(&artCnt)
+	assert.Equal(t, int64(1), artCnt, "sanitized artwork from A must still be persisted")
+}
+
+func TestSchedulerRetryWaitsForFullQueueAndDeferredInvalidation(t *testing.T) {
+	gdb, err := db.Open(&config.Config{DatabaseDriver: "sqlite", DatabaseDSN: ":memory:"})
+	require.NoError(t, err)
+
+	cipher := crypto.NewCipher("unit-test-key-32-bytes-minimum!!")
+	encDSN, err := cipher.Encrypt("postgres://sub2_ro:secret@sub2api-postgres:5432/sub2api")
+	require.NoError(t, err)
+
+	src := model.Sub2Source{Name: "def-sub2", ReadonlyPGDSNEnc: encDSN, Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+
+	fakeReader := &fakeSub2Reader{
+		groups: []sub2.GroupMeta{{ID: 70, Name: "group-70", Platform: "openai", Status: "active"}},
+		accounts: []sub2.AccountMeta{
+			{AccountID: 701, GroupID: 70, Name: "d-1", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true},
+			{AccountID: 702, GroupID: 70, Name: "d-2", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true},
+			{AccountID: 703, GroupID: 70, Name: "d-3", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true},
+		},
+	}
+	syncSvc := NewSyncService(gdb, cipher, fakeReader)
+	_, err = syncSvc.SyncSource(context.Background(), src.ID)
+	require.NoError(t, err)
+	require.NoError(t, gdb.Model(&model.ChannelConfig{}).Where("sub2_group_id = ?", 70).Update("probe_enabled", true).Error)
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 70).Update("panda_sample_mode", "all").Error)
+
+	runner := NewProbeRunner(gdb, cipher, fakeReader, probe.NewOpenAIClient(5*time.Second), nil, nil, 1)
+	loc := time.FixedZone("CST", 8*3600)
+	sched := NewScheduler(gdb, runner, syncSvc, loc, 1, 30)
+	sched.retryDelay = 15 * time.Millisecond
+	sched.jobs = make(chan probeJob, 1)
+
+	// P1-02: scheduleRetry MUST wait for full queue capacity instead of dropping!
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		sched.Wait()
+	})
+	sched.jobs <- probeJob{ChannelID: 999, Suites: []string{"candy"}}
+	sched.qMu.Lock()
+	sched.queued["1:panda"] = struct{}{}
+	sched.qMu.Unlock()
+	sched.scheduleRetry(ctx, 1, []string{"panda"}, 1, nil, nil)
+	time.Sleep(35 * time.Millisecond)
+	// Drain blocking slot -> retry job must immediately enter queue!
+	<-sched.jobs
+	select {
+	case retried := <-sched.jobs:
+		assert.Equal(t, uint(1), retried.ChannelID)
+		assert.Equal(t, []string{"panda"}, retried.Suites)
+		assert.Equal(t, 1, retried.Attempt)
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected retry job to wait for queue capacity and enqueue without dropping")
+	}
+	sched.releaseQueuedSuites(1, []string{"panda"})
+
+	// P1-03: Partial enqueue populates deferredCycle in "all" mode; switching to "rotate" invalidates stale deferred panda channels!
+	tick1 := time.Date(2026, 12, 28, 10, 0, 0, 0, loc).UTC()
+	sched.evaluateDueProbes(ctx, tick1)
+	require.Equal(t, 1, len(sched.jobs))
+	j1 := <-sched.jobs
+	sched.releaseQueuedSuites(j1.ChannelID, j1.Suites)
+
+	// Admin changes policy (panda_sample_mode -> rotate & pauses policy)
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 70).Updates(map[string]any{
+		"panda_sample_mode": "rotate",
+		"enabled":           false,
+		"updated_at":        time.Now().UTC().Add(time.Second),
+	}).Error)
+	// Next tick while paused prunes deferredCycle
+	sched.evaluateDueProbes(ctx, tick1.Add(30*time.Second))
+	assert.Equal(t, 0, len(sched.jobs))
+
+	// Resume outside window (03:00 CST) -> MUST NOT fire stale deferred tasks!
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 70).Updates(map[string]any{
+		"enabled":    true,
+		"updated_at": time.Now().UTC().Add(2 * time.Second),
+	}).Error)
+	sched.evaluateDueProbes(ctx, time.Date(2026, 12, 29, 3, 0, 0, 0, loc).UTC())
+	assert.Equal(t, 0, len(sched.jobs))
+}
+
+func TestAggregatorMultiSourceSameGroupIDDoesNotFlipOnPause(t *testing.T) {
+	gdb, err := db.Open(&config.Config{DatabaseDriver: "sqlite", DatabaseDSN: ":memory:"})
+	require.NoError(t, err)
+
+	src1 := model.Sub2Source{Name: "src-1", Enabled: true}
+	src2 := model.Sub2Source{Name: "src-2", Enabled: true}
+	require.NoError(t, gdb.Create(&src1).Error)
+	require.NoError(t, gdb.Create(&src2).Error)
+
+	p1 := model.Sub2GroupPolicy{
+		SourceID: src1.ID, Sub2GroupID: 10, GroupName: "g10-src1", DisplayAlias: "G10-S1", Platform: "openai",
+		TargetModel: "model-from-src1", APIMode: "responses", ReasoningEffort: "high", ScheduleMode: "interval",
+		IntervalMinutes: 60, WindowStart: "09:00", WindowEnd: "23:00", FixedTimesJSON: "[]",
+		EnablePandaProbe: false, PandaIntervalMinutes: 120, PandaSampleMode: "rotate",
+		OnlyAPIKey: true, OnlySchedulable: true, NewChannelPolicy: "manual", ExcludeKeywordsJSON: "[]", NewAPIChannelIDsJSON: "[]",
+		Enabled: false, // paused!
+	}
+	p2 := model.Sub2GroupPolicy{
+		SourceID: src2.ID, Sub2GroupID: 10, GroupName: "g10-src2", DisplayAlias: "G10-S2", Platform: "openai",
+		TargetModel: "model-from-src2", APIMode: "responses", ReasoningEffort: "high", ScheduleMode: "interval",
+		IntervalMinutes: 60, WindowStart: "09:00", WindowEnd: "23:00", FixedTimesJSON: "[]",
+		EnablePandaProbe: false, PandaIntervalMinutes: 120, PandaSampleMode: "rotate",
+		OnlyAPIKey: true, OnlySchedulable: true, NewChannelPolicy: "manual", ExcludeKeywordsJSON: "[]", NewAPIChannelIDsJSON: "[]",
+		Enabled: true,
+	}
+	require.NoError(t, gdb.Create(&p1).Error)
+	require.NoError(t, gdb.Create(&p2).Error)
+
+	now := time.Now().UTC()
+	require.NoError(t, gdb.Create(&model.ChannelConfig{
+		SourceID: src1.ID, Sub2GroupID: 10, Sub2AccountID: 1, Name: "c1", AccountType: "apikey",
+		Sub2Status: "active", Sub2Schedulable: true, Weight: 50, ProbeEnabled: true,
+		LastStatus: "healthy", LastScore: 95, LastProbedAt: &now, RedFlagsJSON: "[]",
+	}).Error)
+	require.NoError(t, gdb.Create(&model.ChannelConfig{
+		SourceID: src2.ID, Sub2GroupID: 10, Sub2AccountID: 2, Name: "c2", AccountType: "apikey",
+		Sub2Status: "active", Sub2Schedulable: true, Weight: 50, ProbeEnabled: true,
+		LastStatus: "healthy", LastScore: 99, LastProbedAt: &now, RedFlagsJSON: "[]",
+	}).Error)
+
+	vl := model.VirtualLine{Slug: "s10", Name: "Line 10", VisibleToPublic: true, HealthyWeightThreshold: 0.5, HealthyScoreThreshold: 80}
+	require.NoError(t, gdb.Create(&vl).Error)
+	require.NoError(t, gdb.Create(&model.VirtualLineBinding{VirtualLineID: vl.ID, Sub2GroupID: 10, Weight: 100, IncludeInPublic: true}).Error)
+
+	agg := NewAggregatorService(gdb, time.UTC)
+	lines, err := agg.BuildPublicLines(context.Background(), false)
+	require.NoError(t, err)
+	require.Len(t, lines, 1)
+	require.Len(t, lines[0].Models, 1)
+	// Must keep deterministic policy 1 (src-1) even when paused, NEVER silently flip to src-2!
+	assert.Equal(t, "model-from-src1", lines[0].Models[0].Model)
+
+	// Disabling src-1 MUST NOT cause legacy binding (PolicyID==0) to flip over to src-2 either!
+	require.NoError(t, gdb.Model(&src1).Update("enabled", false).Error)
+	agg.InvalidateCache()
+	linesAfterDisable, err := agg.BuildPublicLines(context.Background(), false)
+	require.NoError(t, err)
+	require.Len(t, linesAfterDisable, 1)
+	assert.Empty(t, linesAfterDisable[0].Models, "disabling original source must NOT silently flip legacy binding to another source")
+
+	// Explicit PolicyID binding to p2 unambiguously targets src-2!
+	vl2 := model.VirtualLine{Slug: "s10-src2", Name: "Line 10 Src2", VisibleToPublic: true, HealthyWeightThreshold: 0.5, HealthyScoreThreshold: 80}
+	require.NoError(t, gdb.Create(&vl2).Error)
+	require.NoError(t, gdb.Create(&model.VirtualLineBinding{VirtualLineID: vl2.ID, PolicyID: p2.ID, Sub2GroupID: 10, Weight: 100, IncludeInPublic: true}).Error)
+	agg.InvalidateCache()
+	linesExplicit, err := agg.BuildPublicLines(context.Background(), false)
+	require.NoError(t, err)
+	require.Len(t, linesExplicit, 2)
+	require.Len(t, linesExplicit[1].Models, 1)
+	assert.Equal(t, "model-from-src2", linesExplicit[1].Models[0].Model)
+}
+
+func TestSchedulerQueuedJobAbortsOnConfigChangeWindowExitAndFixedExpiry(t *testing.T) {
+	gdb, err := db.Open(&config.Config{DatabaseDriver: "sqlite", DatabaseDSN: ":memory:"})
+	require.NoError(t, err)
+
+	cipher := crypto.NewCipher("unit-test-key-32-bytes-minimum!!")
+	encDSN, err := cipher.Encrypt("postgres://sub2_ro:secret@sub2api-postgres:5432/sub2api")
+	require.NoError(t, err)
+
+	var upstreamHits atomic.Int32
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "gpt-6.3-astra", "status": "completed", "output_text": buildValidMockSVG(),
+			"usage": map[string]any{"input_tokens": 100, "output_tokens": 200, "output_tokens_details": map[string]any{"reasoning_tokens": 120}},
+		})
+	}))
+	defer upstreamSrv.Close()
+
+	src := model.Sub2Source{Name: "guard-sub2", ReadonlyPGDSNEnc: encDSN, Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+	fakeReader := &fakeSub2Reader{
+		groups: []sub2.GroupMeta{{ID: 80, Name: "group-80", Platform: "openai", Status: "active"}},
+		accounts: []sub2.AccountMeta{
+			{AccountID: 801, GroupID: 80, Name: "g-1", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURLDisplay: upstreamSrv.URL},
+			{AccountID: 802, GroupID: 80, Name: "g-2", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURLDisplay: upstreamSrv.URL},
+		},
+		creds: map[int64]*sub2.LiveCredential{
+			801: {AccountID: 801, AccountType: "apikey", Platform: "openai", Status: "active", Schedulable: true, BaseURL: upstreamSrv.URL, APIKey: "sk-1"},
+			802: {AccountID: 802, AccountType: "apikey", Platform: "openai", Status: "active", Schedulable: true, BaseURL: upstreamSrv.URL, APIKey: "sk-2"},
+		},
+	}
+	syncSvc := NewSyncService(gdb, cipher, fakeReader)
+	_, err = syncSvc.SyncSource(context.Background(), src.ID)
+	require.NoError(t, err)
+	require.NoError(t, gdb.Model(&model.ChannelConfig{}).Where("sub2_group_id = ?", 80).Update("probe_enabled", true).Error)
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 80).Updates(map[string]any{
+		"schedule_mode":     "window",
+		"window_start":      "09:00",
+		"window_end":        "23:00",
+		"panda_sample_mode": "all",
+	}).Error)
+
+	loc := time.FixedZone("CST", 8*3600)
+	runner := NewProbeRunner(gdb, cipher, fakeReader, probe.NewOpenAIClient(5*time.Second), nil, nil, 2)
+
+	// Subcase A: Config changes from panda_sample_mode=all to rotate AFTER jobs are queued -> worker MUST abort queued jobs (0 upstream calls)!
+	schedA := NewScheduler(gdb, runner, syncSvc, loc, 1, 30)
+	t2259 := time.Date(2026, 12, 28, 22, 59, 50, 0, loc).UTC()
+	schedA.nowFunc = func() time.Time { return t2259 }
+	schedA.evaluateDueProbes(context.Background(), t2259)
+	require.Equal(t, 2, len(schedA.jobs))
+
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 80).Update("panda_sample_mode", "rotate").Error)
+	for len(schedA.jobs) > 0 {
+		job := <-schedA.jobs
+		schedA.runJobSafely(context.Background(), 1, job)
+	}
+	assert.Equal(t, int32(0), upstreamHits.Load(), "queued jobs must abort after panda_sample_mode changed")
+
+	// Subcase B: Clock exits window (23:01 CST) AFTER jobs are queued -> worker MUST abort queued jobs (0 upstream calls)!
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 80).Updates(map[string]any{
+		"last_candy_scheduled_at": nil,
+		"last_panda_scheduled_at": nil,
+	}).Error)
+	schedB := NewScheduler(gdb, runner, syncSvc, loc, 1, 30)
+	schedB.nowFunc = func() time.Time { return t2259 }
+	schedB.evaluateDueProbes(context.Background(), t2259)
+	require.Equal(t, 2, len(schedB.jobs))
+
+	t2301 := time.Date(2026, 12, 28, 23, 1, 0, 0, loc).UTC()
+	schedB.nowFunc = func() time.Time { return t2301 }
+	for len(schedB.jobs) > 0 {
+		job := <-schedB.jobs
+		schedB.runJobSafely(context.Background(), 1, job)
+	}
+	assert.Equal(t, int32(0), upstreamHits.Load(), "queued jobs must abort once clock passes window_end")
+
+	// Subcase C: fixed_times deferred entry expires strictly after the 3-minute slot grace window!
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 80).Updates(map[string]any{
+		"schedule_mode":           "fixed_times",
+		"fixed_times_json":        `["14:00"]`,
+		"last_candy_scheduled_at": nil,
+		"last_panda_scheduled_at": nil,
+	}).Error)
+	schedC := NewScheduler(gdb, runner, syncSvc, loc, 1, 30)
+	schedC.jobs = make(chan probeJob, 1) // force 2nd channel into deferredCycle
+	t1400 := time.Date(2026, 12, 28, 14, 0, 30, 0, loc).UTC()
+	schedC.nowFunc = func() time.Time { return t1400 }
+	schedC.evaluateDueProbes(context.Background(), t1400)
+	require.Equal(t, 1, len(schedC.jobs))
+	j := <-schedC.jobs
+	schedC.releaseQueuedSuites(j.ChannelID, j.Suites)
+
+	// At 14:03:05 (past 3-minute slot grace window): deferred entry MUST expire and NOT enqueue!
+	t1403 := time.Date(2026, 12, 28, 14, 3, 5, 0, loc).UTC()
+	schedC.nowFunc = func() time.Time { return t1403 }
+	schedC.evaluateDueProbes(context.Background(), t1403)
+	assert.Equal(t, 0, len(schedC.jobs), "fixed_times deferred cycle must expire after 3-minute slot grace window")
+
+	// Subcase D: Worker passes initial scheduler guard, blocks on runner.sem, and while waiting the clock passes
+	// the 3-minute fixed_times deadline -> RunChannelProbeWithGuard MUST re-verify and abort with 0 upstream calls!
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 80).Updates(map[string]any{
+		"last_candy_scheduled_at": nil,
+		"last_panda_scheduled_at": nil,
+	}).Error)
+	runnerD := NewProbeRunner(gdb, cipher, fakeReader, probe.NewOpenAIClient(5*time.Second), nil, nil, 1)
+	schedD := NewScheduler(gdb, runnerD, syncSvc, loc, 1, 30)
+	var fakeNowD atomic.Value
+	fakeNowD.Store(t1400)
+	schedD.nowFunc = func() time.Time { return fakeNowD.Load().(time.Time) }
+	schedD.evaluateDueProbes(context.Background(), t1400)
+	require.GreaterOrEqual(t, len(schedD.jobs), 1)
+	jobD := <-schedD.jobs
+
+	// Saturate runnerD.sem so runJobSafely passes scheduler.go's initial isJobStillAuthorized and blocks on runnerD.sem
+	runnerD.sem <- struct{}{}
+	doneD := make(chan struct{})
+	go func() {
+		defer close(doneD)
+		schedD.runJobSafely(context.Background(), 1, jobD)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	// Advance clock past 14:03:00 while job is blocked waiting on runnerD.sem, then release semaphore
+	fakeNowD.Store(t1403)
+	<-runnerD.sem
+	<-doneD
+	assert.Equal(t, int32(0), upstreamHits.Load(), "probe blocked on runner.sem past fixed_times grace window must abort before upstream spend")
+
+	// Subcase E: Re-enqueuing a deferred job MUST preserve original ExpiresAt (never extend deadline!)
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 80).Updates(map[string]any{
+		"schedule_mode":           "interval",
+		"interval_minutes":        60,
+		"panda_interval_minutes":  120,
+		"last_candy_scheduled_at": nil,
+		"last_panda_scheduled_at": nil,
+	}).Error)
+	schedE := NewScheduler(gdb, runner, syncSvc, loc, 1, 30)
+	schedE.jobs = make(chan probeJob, 1)
+	tOrig := time.Date(2026, 12, 28, 14, 0, 30, 0, loc).UTC()
+	schedE.nowFunc = func() time.Time { return tOrig }
+	schedE.evaluateDueProbes(context.Background(), tOrig)
+	require.Equal(t, 1, len(schedE.jobs))
+	firstJ := <-schedE.jobs
+	schedE.releaseQueuedSuites(firstJ.ChannelID, firstJ.Suites)
+
+	// Drain deferred 2nd channel at 14:09:30 -> guard expiration MUST remain 14:10:30 (NOT 14:19:30!)
+	tDrain := time.Date(2026, 12, 28, 14, 9, 30, 0, loc).UTC()
+	schedE.nowFunc = func() time.Time { return tDrain }
+	schedE.evaluateDueProbes(context.Background(), tDrain)
+	require.Equal(t, 1, len(schedE.jobs))
+	deferredJ := <-schedE.jobs
+	origExp := tOrig.Add(10 * time.Minute)
+	assert.True(t, deferredJ.Guard.SuiteExpiresAt["candy"].Equal(origExp), "deferred job must preserve original 14:10:30 deadline")
+
+	// Clock crosses 14:11:00 -> running deferredJ must abort with 0 upstream calls!
+	schedE.nowFunc = func() time.Time { return time.Date(2026, 12, 28, 14, 11, 0, 0, loc).UTC() }
+	schedE.runJobSafely(context.Background(), 1, deferredJ)
+	assert.Equal(t, int32(0), upstreamHits.Load(), "deferred job past original 14:10:30 deadline must abort")
+
+	// Subcase F: Clock crossing deadline DURING DB lookup in isJobStillAuthorized MUST still fail closed!
+	var callNum atomic.Int32
+	schedE.nowFunc = func() time.Time {
+		if callNum.Add(1) == 1 {
+			return origExp.Add(-100 * time.Millisecond) // before DB query: not yet expired
+		}
+		return origExp.Add(100 * time.Millisecond) // after DB query: now expired
+	}
+	assert.False(t, schedE.isJobStillAuthorized(context.Background(), deferredJ.Guard, "candy"),
+		"isJobStillAuthorized must re-check clock after DB queries")
+
+	// Subcase G: In a combined [candy, panda] job where Candy's 5m deadline expired at minute 6
+	// while Panda's 10m deadline is still valid, Candy MUST be skipped and Panda MUST still execute (1 upstream call)!
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 80).Updates(map[string]any{
+		"schedule_mode":           "interval",
+		"interval_minutes":        5,
+		"panda_interval_minutes":  120,
+		"panda_sample_mode":       "rotate",
+		"last_candy_scheduled_at": nil,
+		"last_panda_scheduled_at": nil,
+	}).Error)
+	schedG := NewScheduler(gdb, runner, syncSvc, loc, 1, 30)
+	tStartG := time.Date(2026, 12, 28, 15, 0, 0, 0, loc).UTC()
+	schedG.nowFunc = func() time.Time { return tStartG }
+	schedG.evaluateDueProbes(context.Background(), tStartG)
+	var combinedJob *probeJob
+	for len(schedG.jobs) > 0 {
+		j := <-schedG.jobs
+		if len(j.Suites) == 2 {
+			cp := j
+			combinedJob = &cp
+		} else {
+			schedG.releaseQueuedSuites(j.ChannelID, j.Suites)
+		}
+	}
+	require.NotNil(t, combinedJob, "expected a combined [candy, panda] job")
+	// Advance clock to +6m: Candy (5m deadline) is expired, Panda (10m deadline) is still valid!
+	schedG.nowFunc = func() time.Time { return tStartG.Add(6 * time.Minute) }
+	schedG.runJobSafely(context.Background(), 1, *combinedJob)
+	assert.Equal(t, int32(1), upstreamHits.Load(), "expired Candy must NOT discard still-valid Panda in a combined job")
+	var pandaRunsG int64
+	gdb.Model(&model.ProbeRun{}).Where("channel_id = ? AND suite = ?", combinedJob.ChannelID, "panda").Count(&pandaRunsG)
+	assert.Equal(t, int64(1), pandaRunsG)
 }

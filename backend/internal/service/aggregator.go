@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -181,7 +182,7 @@ func (a *AggregatorService) BuildPublicLines(ctx context.Context, includeHidden 
 		return nil, err
 	}
 	var policies []model.Sub2GroupPolicy
-	if err := a.db.WithContext(ctx).Where("enabled = ?", true).Find(&policies).Error; err != nil {
+	if err := a.db.WithContext(ctx).Order("id ASC").Find(&policies).Error; err != nil {
 		return nil, err
 	}
 	var channels []model.ChannelConfig
@@ -189,11 +190,22 @@ func (a *AggregatorService) BuildPublicLines(ctx context.Context, includeHidden 
 		return nil, err
 	}
 
+	policyByID := make(map[uint]model.Sub2GroupPolicy, len(policies))
 	policyByGroup := make(map[int64]model.Sub2GroupPolicy, len(policies))
+	ambiguousGroups := make(map[int64]bool)
 	for _, p := range policies {
-		if enabledSources[p.SourceID] {
-			policyByGroup[p.Sub2GroupID] = p
+		policyByID[p.ID] = p
+		// Assign deterministic lowest-ID owner across ALL sources (even disabled ones) so disabling source A
+		// NEVER silently flips a legacy binding (PolicyID==0) over to source B's same sub2_group_id!
+		if prev, exists := policyByGroup[p.Sub2GroupID]; exists && prev.SourceID != p.SourceID {
+			if !ambiguousGroups[p.Sub2GroupID] {
+				ambiguousGroups[p.Sub2GroupID] = true
+				log.Printf("[aggregator] warning: sub2_group_id=%d exists across multiple sources (legacy owner policy=%d source=%d, skipped policy=%d source=%d)",
+					p.Sub2GroupID, prev.ID, prev.SourceID, p.ID, p.SourceID)
+			}
+			continue
 		}
+		policyByGroup[p.Sub2GroupID] = p
 	}
 	channelsByGroupKey := make(map[string][]model.ChannelConfig)
 	for _, ch := range channels {
@@ -218,8 +230,16 @@ func (a *AggregatorService) BuildPublicLines(ctx context.Context, includeHidden 
 		totalHealthyW := 0
 
 		for _, b := range lineBindings {
-			policy, ok := policyByGroup[b.Sub2GroupID]
-			if !ok {
+			var (
+				policy model.Sub2GroupPolicy
+				ok     bool
+			)
+			if b.PolicyID > 0 {
+				policy, ok = policyByID[b.PolicyID]
+			} else {
+				policy, ok = policyByGroup[b.Sub2GroupID]
+			}
+			if !ok || !enabledSources[policy.SourceID] {
 				continue
 			}
 			groupChannels := channelsByGroupKey[fmt.Sprintf("%d:%d", policy.SourceID, policy.Sub2GroupID)]
@@ -360,7 +380,6 @@ func (a *AggregatorService) buildGroupModelSummary(
 	score := weighted(func(c model.ChannelConfig) float64 { return c.LastScore })
 	meta := weighted(func(c model.ChannelConfig) float64 { return c.LastMetaScore })
 	logic := weighted(func(c model.ChannelConfig) float64 { return c.LastLogicScore })
-	panda := weighted(func(c model.ChannelConfig) float64 { return c.LastPandaScore })
 	avgReasoning := int(weighted(func(c model.ChannelConfig) float64 { return float64(c.AvgReasoningTokens) }))
 	modelMatch := weighted(func(c model.ChannelConfig) float64 { return c.ModelMatchRate })
 
@@ -380,6 +399,49 @@ func (a *AggregatorService) buildGroupModelSummary(
 		Limit(60).
 		Find(&pandaRuns).Error; err != nil {
 		return PublicModelSummaryDTO{}, err
+	}
+
+	// Fetch the single latest valid Panda score per channel via MAX(id) GROUP BY channel_id
+	// so every channel with a valid historical sample is included regardless of channel count or infra_error bursts.
+	var validPandaScores []struct {
+		ChannelID  uint
+		PandaScore float64
+	}
+	latestIDSubquery := a.db.WithContext(ctx).
+		Model(&model.ProbeRun{}).
+		Select("MAX(id)").
+		Where("channel_id IN ? AND suite = ? AND requested_model = ? AND verdict != ?", poolIDs, "panda", policy.TargetModel, "infra_error").
+		Group("channel_id")
+
+	if err := a.db.WithContext(ctx).
+		Model(&model.ProbeRun{}).
+		Select("channel_id, panda_score").
+		Where("id IN (?)", latestIDSubquery).
+		Find(&validPandaScores).Error; err != nil {
+		return PublicModelSummaryDTO{}, err
+	}
+
+	latestValidPandaByCh := make(map[uint]float64, len(validPandaScores))
+	for _, r := range validPandaScores {
+		latestValidPandaByCh[r.ChannelID] = r.PandaScore
+	}
+	panda := 0.0
+	if len(latestValidPandaByCh) > 0 {
+		pandaSum := 0.0
+		pandaWeight := 0.0
+		for _, ch := range pool {
+			if sc, ok := latestValidPandaByCh[ch.ID]; ok {
+				w := float64(ch.Weight)
+				if w <= 0 {
+					w = 1
+				}
+				pandaSum += sc * w
+				pandaWeight += w
+			}
+		}
+		if pandaWeight > 0 {
+			panda = roundFloat1(pandaSum / pandaWeight)
+		}
 	}
 
 	reverseRuns(candyRuns)
@@ -670,6 +732,9 @@ func resolveLineStatus(healthyRatio, score, weightThreshold, scoreThreshold floa
 }
 
 func formatScheduleDesc(p model.Sub2GroupPolicy) string {
+	if !p.Enabled {
+		return "自动定时探测已暂停（保留历史与手动抽检）"
+	}
 	switch p.ScheduleMode {
 	case "interval":
 		if p.IntervalMinutes >= 60 && p.IntervalMinutes%60 == 0 {
@@ -684,13 +749,20 @@ func formatScheduleDesc(p model.Sub2GroupPolicy) string {
 }
 
 func formatPandaScheduleDesc(p model.Sub2GroupPolicy) string {
+	if !p.Enabled {
+		return "自动定时探测已暂停（保留历史作品样本）"
+	}
 	if !p.EnablePandaProbe {
 		return "已暂停熊猫创作核验"
 	}
+	cadence := fmt.Sprintf("每 %d 分钟", p.PandaIntervalMinutes)
 	if p.PandaIntervalMinutes >= 60 && p.PandaIntervalMinutes%60 == 0 {
-		return fmt.Sprintf("每 %d 小时生成 1 份动态熊猫创作样本", p.PandaIntervalMinutes/60)
+		cadence = fmt.Sprintf("每 %d 小时", p.PandaIntervalMinutes/60)
 	}
-	return fmt.Sprintf("每 %d 分钟生成 1 份动态熊猫创作样本", p.PandaIntervalMinutes)
+	if p.ScheduleMode == "fixed_times" {
+		return fmt.Sprintf("按定时点（最短间隔 %s）生成动态熊猫创作样本", cadence)
+	}
+	return fmt.Sprintf("%s生成动态熊猫创作样本", cadence)
 }
 
 func reverseRuns(runs []model.ProbeRun) {

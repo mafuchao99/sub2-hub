@@ -11,6 +11,7 @@ export type UpstreamStatus =
   | 'pending'
 export type LineStatus = 'healthy' | 'degraded' | 'unhealthy'
 export type ScheduleMode = 'interval' | 'window' | 'fixed_times'
+export type PandaSampleMode = 'rotate' | 'all'
 export type AccountType = 'apikey' | 'api_key' | 'upstream' | 'oauth'
 export type NewChannelPolicy = 'auto' | 'manual'
 export type PandaThemeKey = 'coastal' | 'sunset' | 'studio'
@@ -105,6 +106,7 @@ export interface GroupProbeConfig {
   fixedTimes: string[]
   enablePandaProbe: boolean
   pandaIntervalMinutes: number
+  pandaSampleMode?: PandaSampleMode
   pandaCustomTheme?: string
   filterRules: GroupFilterRules
 }
@@ -122,6 +124,7 @@ export interface UpstreamChannel {
   weight: number
   probeEnabled: boolean
   excludedFromPublic: boolean
+  skipReason?: string
   lastStatus: UpstreamStatus
   lastScore: number
   breakdown: ScoreBreakdown
@@ -141,12 +144,14 @@ export interface Sub2Group {
   groupName: string
   displayAlias: string
   platform: 'openai'
+  enabled?: boolean
   probeConfig: GroupProbeConfig
   newapiChannelIds: number[]
   channels: UpstreamChannel[]
 }
 
 export interface VirtualLineGroupBinding {
+  policyId?: number
   sub2GroupId: number
   weight: number
   includeInPublic: boolean
@@ -234,6 +239,38 @@ export interface ToolCallSnapshot {
   note: string
 }
 
+export interface PandaProbeSnapshot {
+  seed?: string
+  sceneTitle?: string
+  sceneSubtitle?: string
+  requiredProps?: string
+  elementsCount?: number
+  judgeUsed?: boolean
+  judgeModel?: string
+  judgeReason?: string
+  note?: string
+  checks?: PandaVerificationCheck[]
+}
+
+export interface RunArtworkDTO {
+  runUid: string
+  model: string
+  title: string
+  subtitle: string
+  requiredProps?: string
+  passed: boolean
+  score: number
+  svgElementsCount: number
+  reasoningTokens: number
+  outputTokens: number
+  sanitizedSvg: string
+  judgeUsed: boolean
+  judgeModel?: string
+  judgeReason?: string
+  checks: PandaVerificationCheck[]
+  createdAt: string
+}
+
 export interface ProbeRunRecord {
   id: string
   channelId: number
@@ -243,6 +280,7 @@ export interface ProbeRunRecord {
   groupName: string
   baseUrl: string
   suite?: 'candy' | 'panda'
+  hasArtwork?: boolean
   model: string
   responseModel: string
   apiMode: ApiMode
@@ -260,6 +298,7 @@ export interface ProbeRunRecord {
   createdAt: string
   candySnapshot: CandyProblemSnapshot
   toolSnapshot: ToolCallSnapshot
+  pandaSnapshot?: PandaProbeSnapshot
 }
 
 export interface Sub2SourceConfig {
@@ -269,6 +308,7 @@ export interface Sub2SourceConfig {
   adminKeyMasked?: string
   readonlyPgDsnMasked: string
   readonlyPgConnected: boolean
+  enabled?: boolean
   status: 'connected' | 'error'
   syncedGroups: number
   syncedAccounts: number

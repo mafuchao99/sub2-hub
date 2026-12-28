@@ -1,0 +1,322 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"sub2-hub/internal/config"
+	"sub2-hub/internal/crypto"
+	"sub2-hub/internal/db"
+	"sub2-hub/internal/model"
+	"sub2-hub/internal/probe"
+	"sub2-hub/internal/service"
+	"sub2-hub/internal/sub2"
+)
+
+func setupTestRouter(t *testing.T, requireEmbedToken bool) (*gin.Engine, *config.Config, *service.AggregatorService, func() *model.Sub2GroupPolicy, *model.PandaArtwork, func(uint, int64) uint) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+
+	cfg := &config.Config{
+		DatabaseDriver:        "sqlite",
+		DatabaseDSN:           ":memory:",
+		AdminToken:            "test-admin-token-123456",
+		EmbedSecret:           "test-embed-secret-123456",
+		EncryptionKey:         "test-encryption-key-32-bytes!!!!",
+		RequireEmbedToken:     requireEmbedToken,
+		AllowedFrameAncestors: "'self'",
+		Location:              time.UTC,
+	}
+
+	gdb, err := db.Open(cfg)
+	require.NoError(t, err)
+
+	cipher := crypto.NewCipher(cfg.EncryptionKey)
+	reader := sub2.NewPGReader()
+	t.Cleanup(reader.Close)
+
+	syncSvc := service.NewSyncService(gdb, cipher, reader)
+	agg := service.NewAggregatorService(gdb, cfg.Location)
+	runner := service.NewProbeRunner(gdb, cipher, reader, probe.NewOpenAIClient(5*time.Second), nil, nil, 2)
+	runner.SetAggregator(agg)
+
+	src := model.Sub2Source{Name: "s1", Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+
+	policy := model.Sub2GroupPolicy{
+		SourceID:             src.ID,
+		Sub2GroupID:          10,
+		GroupName:            "group-10",
+		DisplayAlias:         "Group 10",
+		Platform:             "openai",
+		TargetModel:          "gpt-6.3-astra",
+		APIMode:              "responses",
+		ReasoningEffort:      "high",
+		MinReasoningTokens:   80,
+		ScheduleMode:         "window",
+		IntervalMinutes:      60,
+		WindowStart:          "09:00",
+		WindowEnd:            "23:00",
+		FixedTimesJSON:       `["09:00"]`,
+		EnablePandaProbe:     true,
+		PandaIntervalMinutes: 120,
+		PandaSampleMode:      "rotate",
+		OnlyAPIKey:           true,
+		OnlySchedulable:      true,
+		NewChannelPolicy:     "manual",
+		ExcludeKeywordsJSON:  `[]`,
+		NewAPIChannelIDsJSON: `[]`,
+		Enabled:              true,
+	}
+	require.NoError(t, gdb.Create(&policy).Error)
+
+	run := model.ProbeRun{
+		RunUID:         "pr_testpanda01",
+		SourceID:       src.ID,
+		Sub2GroupID:    10,
+		ChannelID:      1,
+		Sub2AccountID:  101,
+		ChannelName:    "ch-1",
+		GroupName:      "group-10",
+		Suite:          "panda",
+		RequestedModel: "gpt-6.3-astra",
+		ResponseModel:  "gpt-6.3-astra",
+		Verdict:        "pass",
+		TotalScore:     95.0,
+		RedFlagsJSON:   "[]",
+		SnapshotJSON:   `{"panda":{"seed":"panda-abc","scene_title":"林风，慢慢骑。"}}`,
+		CreatedAt:      time.Now().UTC(),
+	}
+	require.NoError(t, gdb.Create(&run).Error)
+
+	art := model.PandaArtwork{
+		RunUID:           "pr_testpanda01",
+		Sub2GroupID:      10,
+		ChannelID:        1,
+		Model:            "gpt-6.3-astra",
+		SceneTitle:       "林风，慢慢骑。",
+		SceneSubtitle:    "一只大熊猫的滨海单车漫游",
+		RequiredProps:    "红围巾 · 竹笋",
+		Passed:           true,
+		Score:            95.0,
+		SVGElementsCount: 32,
+		ReasoningTokens:  200,
+		OutputTokens:     1200,
+		SanitizedSVG:     `<svg viewBox="0 0 800 500" xmlns="http://www.w3.org/2000/svg"><rect width="800" height="500"/></svg>`,
+		ChecksJSON:       `[{"label":"SVG 语法","passed":true,"detail":"ok"}]`,
+		CreatedAt:        time.Now().UTC(),
+	}
+	require.NoError(t, gdb.Create(&art).Error)
+
+	// Seed 60 newer candy runs so overview MUST still return the older panda run (separate suite queries)
+	now := time.Now().UTC()
+	for i := 0; i < 60; i++ {
+		require.NoError(t, gdb.Create(&model.ProbeRun{
+			RunUID:         fmt.Sprintf("pr_candy_%03d", i),
+			SourceID:       src.ID,
+			Sub2GroupID:    10,
+			ChannelID:      1,
+			Sub2AccountID:  101,
+			ChannelName:    "ch-1",
+			GroupName:      "group-10",
+			Suite:          "candy",
+			RequestedModel: "gpt-6.3-astra",
+			ResponseModel:  "gpt-6.3-astra",
+			Verdict:        "pass",
+			TotalScore:     95.0,
+			RedFlagsJSON:   "[]",
+			SnapshotJSON:   "{}",
+			CreatedAt:      now.Add(time.Duration(i+1) * time.Second),
+		}).Error)
+	}
+
+	// Seed a legacy binding (PolicyID == 0) on sub2_group_id=10 to verify GetOverview resolves lowest policy ID deterministically.
+	legacyVL := model.VirtualLine{Slug: "legacy-line", Name: "Legacy Line", VisibleToPublic: true, HealthyWeightThreshold: 0.7, HealthyScoreThreshold: 85}
+	require.NoError(t, gdb.Create(&legacyVL).Error)
+	require.NoError(t, gdb.Create(&model.VirtualLineBinding{VirtualLineID: legacyVL.ID, PolicyID: 0, Sub2GroupID: 10, Weight: 100, IncludeInPublic: true}).Error)
+
+	router := NewRouter(cfg, NewPublicHandler(agg), NewAdminHandler(cfg, gdb, cipher, reader, syncSvc, runner, agg), nil)
+	loadPolicy := func() *model.Sub2GroupPolicy {
+		var p model.Sub2GroupPolicy
+		require.NoError(t, gdb.First(&p, policy.ID).Error)
+		return &p
+	}
+	addDuplicateSourcePolicy := func(sourceNum uint, sub2GroupID int64) uint {
+		s := model.Sub2Source{Name: fmt.Sprintf("extra-src-%d", sourceNum), Enabled: true}
+		require.NoError(t, gdb.Create(&s).Error)
+		p := model.Sub2GroupPolicy{
+			SourceID: s.ID, Sub2GroupID: sub2GroupID, GroupName: "dup-group", DisplayAlias: "Dup Group",
+			Platform: "openai", TargetModel: "gpt-6.3-astra", APIMode: "responses", ReasoningEffort: "high",
+			MinReasoningTokens: 80, ScheduleMode: "interval", IntervalMinutes: 60, WindowStart: "09:00", WindowEnd: "23:00",
+			FixedTimesJSON: "[]", EnablePandaProbe: true, PandaIntervalMinutes: 120, PandaSampleMode: "rotate",
+			OnlyAPIKey: true, OnlySchedulable: true, NewChannelPolicy: "manual", ExcludeKeywordsJSON: "[]",
+			NewAPIChannelIDsJSON: "[]", Enabled: true,
+		}
+		require.NoError(t, gdb.Create(&p).Error)
+		return p.ID
+	}
+	return router, cfg, agg, loadPolicy, &art, addDuplicateSourcePolicy
+}
+
+func TestEmbedTokenFlowAndAdminArtworkEndpoint(t *testing.T) {
+	router, cfg, _, loadPolicy, art, addDupPolicy := setupTestRouter(t, true)
+
+	// 1. Public lines without embed_token fails with 401 missing embed_token
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/public/lines", nil)
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusUnauthorized, w.Code)
+	assert.Contains(t, w.Body.String(), "missing embed_token")
+
+	// 2. Admin issues short-lived embed token -> public lines succeeds with 200
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/embed-token", bytes.NewBufferString(`{"role":"admin_preview","ttlSeconds":300}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var tokenResp struct {
+		EmbedToken string `json:"embedToken"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &tokenResp))
+	require.NotEmpty(t, tokenResp.EmbedToken)
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/public/lines", nil)
+	req.Header.Set("X-Embed-Token", tokenResp.EmbedToken)
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusOK, w.Code)
+
+	// 3. Admin overview exposes hasArtwork and pandaSampleMode
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/admin/overview", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"hasArtwork":true`)
+	assert.Contains(t, w.Body.String(), `"pandaSampleMode":"rotate"`)
+
+	// 4. Admin run artwork endpoint enforces strict admin auth (401 on missing/wrong/embed-only token)
+	for _, tc := range []struct {
+		name   string
+		header string
+		val    string
+	}{
+		{"no auth", "", ""},
+		{"wrong admin token", "Authorization", "Bearer wrong-token"},
+		{"embed token only", "X-Embed-Token", tokenResp.EmbedToken},
+	} {
+		w = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodGet, "/api/admin/runs/"+art.RunUID+"/artwork", nil)
+		if tc.header != "" {
+			req.Header.Set(tc.header, tc.val)
+		}
+		router.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusUnauthorized, w.Code, tc.name)
+	}
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/admin/runs/"+art.RunUID+"/artwork", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	var artResp struct {
+		RunUID       string `json:"runUid"`
+		SanitizedSVG string `json:"sanitizedSvg"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &artResp))
+	assert.Equal(t, art.RunUID, artResp.RunUID)
+	assert.Contains(t, artResp.SanitizedSVG, `<svg viewBox=`)
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/admin/runs/pr_missing/artwork", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusNotFound, w.Code)
+
+	// 5. Update group policy strictly validates all enum/range inputs and rejects invalid payloads with 400
+	invalidPayloads := []string{
+		`{"pandaSampleMode":"invalid"}`,
+		`{"minReasoningTokens":-5}`,
+		`{"minReasoningTokens":2000}`,
+		`{"scheduleMode":"bogus","enabled":true}`,
+		`{"apiMode":"legacy"}`,
+		`{"reasoningEffort":"ultra_bogus"}`,
+		`{"intervalMinutes":2}`,
+		`{"pandaIntervalMinutes":10}`,
+		`{"filterRules":{"newChannelPolicy":"invalid"}}`,
+	}
+	for _, body := range invalidPayloads {
+		w = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodPut, "/api/admin/groups/1/policy", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusBadRequest, w.Code, "expected 400 for payload: %s", body)
+	}
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/api/admin/groups/1/policy", bytes.NewBufferString(`{"enabled":false,"minReasoningTokens":0,"pandaSampleMode":"all"}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	updated := loadPolicy()
+	assert.False(t, updated.Enabled)
+	assert.Equal(t, 0, updated.MinReasoningTokens)
+	assert.Equal(t, "all", updated.PandaSampleMode)
+
+	// 6. Multi-source same sub2_group_id virtual line binding rejects ambiguous legacy sub2GroupIds and accepts explicit policyIds!
+	dupPolicyID := addDupPolicy(2, 10)
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/virtual-lines", bytes.NewBufferString(`{"slug":"ambig","name":"Ambiguous","sub2GroupIds":[10]}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "ambiguous")
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/virtual-lines", bytes.NewBufferString(fmt.Sprintf(`{"slug":"explicit-src2","name":"Explicit Src2","policyIds":[%d]}`, dupPolicyID)))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	// 7. Overview must return resolved effective policyId (=1, lowest ID) for legacy PolicyID==0 binding even with dupPolicyID present!
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/admin/overview", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	var ov struct {
+		VirtualLines []struct {
+			Slug     string `json:"slug"`
+			Bindings []struct {
+				PolicyID    uint  `json:"policyId"`
+				Sub2GroupID int64 `json:"sub2GroupId"`
+			} `json:"bindings"`
+		} `json:"virtualLines"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &ov))
+	foundLegacy := false
+	for _, l := range ov.VirtualLines {
+		if l.Slug == "legacy-line" {
+			foundLegacy = true
+			require.Len(t, l.Bindings, 1)
+			assert.Equal(t, uint(1), l.Bindings[0].PolicyID, "legacy binding must deterministically resolve to lowest policy ID")
+		}
+	}
+	assert.True(t, foundLegacy)
+}

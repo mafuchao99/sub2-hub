@@ -1,10 +1,11 @@
-import { Clock, Filter, Palette, Plus, Settings2, Trash2, X } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { Clock, Filter, Palette, Plus, Power, Settings2, Trash2, X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
 import { cn } from '@/lib/utils'
 import type {
   ApiMode,
   GroupProbeConfig,
   NewChannelPolicy,
+  PandaSampleMode,
   ReasoningEffort,
   ScheduleMode,
   Sub2Group,
@@ -13,7 +14,11 @@ import type {
 interface ProbeConfigModalProps {
   group: Sub2Group | null
   onClose: () => void
-  onSave: (groupId: number, config: GroupProbeConfig) => void
+  onSave: (
+    policyId: number,
+    config: GroupProbeConfig,
+    enabled?: boolean
+  ) => Promise<void> | void
 }
 
 const MODEL_PRESETS = ['gpt-6.3-astra', '6.3astra', 'gpt-5.4', 'gpt-5.3-codex']
@@ -31,7 +36,13 @@ const INTERVAL_PRESETS = [
   { mins: 360, label: '6 小时' },
 ]
 
-export function formatScheduleSummary(cfg: GroupProbeConfig): string {
+export function formatScheduleSummary(
+  cfg: GroupProbeConfig,
+  enabled = true
+): string {
+  if (!enabled) {
+    return '自动定时探测已暂停（仅手动）'
+  }
   if (cfg.scheduleMode === 'interval') {
     return cfg.intervalMinutes >= 60 && cfg.intervalMinutes % 60 === 0
       ? `每 ${cfg.intervalMinutes / 60} 小时测 1 次`
@@ -49,13 +60,22 @@ export function ProbeConfigModal({
   onSave,
 }: ProbeConfigModalProps) {
   const [draft, setDraft] = useState<GroupProbeConfig | null>(null)
+  const [groupEnabled, setGroupEnabled] = useState<boolean>(true)
   const [newTime, setNewTime] = useState('12:00')
   const [newKeyword, setNewKeyword] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState('')
+  const activeGroupIdRef = useRef<number | null>(null)
 
   useEffect(() => {
+    activeGroupIdRef.current = group?.id ?? null
+    setSaveError('')
+    setSaving(false)
     if (group) {
+      setGroupEnabled(group.enabled ?? true)
       setDraft({
         ...group.probeConfig,
+        pandaSampleMode: group.probeConfig.pandaSampleMode ?? 'rotate',
         fixedTimes: [...group.probeConfig.fixedTimes],
         filterRules: {
           ...group.probeConfig.filterRules,
@@ -109,20 +129,51 @@ export function ProbeConfigModal({
     })
   }
 
-  const handleSave = () => {
-    if (!draft.targetModel.trim()) return
-    onSave(group.sub2GroupId, {
-      ...draft,
-      targetModel: draft.targetModel.trim(),
-    })
-    onClose()
+  const handleSave = async () => {
+    if (!draft.targetModel.trim() || saving) return
+    const targetGroupId = group.id
+    setSaving(true)
+    setSaveError('')
+    try {
+      const initialEnabled = group.enabled ?? true
+      const enabledOverride =
+        groupEnabled !== initialEnabled ? groupEnabled : undefined
+      await onSave(
+        targetGroupId,
+        {
+          ...draft,
+          targetModel: draft.targetModel.trim(),
+          minReasoningTokens: Math.max(
+            0,
+            Math.min(1500, Math.round(Number(draft.minReasoningTokens) || 0))
+          ),
+          pandaSampleMode: draft.pandaSampleMode ?? 'rotate',
+        },
+        enabledOverride
+      )
+      if (activeGroupIdRef.current === targetGroupId) {
+        onClose()
+      }
+    } catch (err) {
+      if (activeGroupIdRef.current === targetGroupId) {
+        setSaveError(
+          err instanceof Error ? err.message : '保存分组策略失败，请检查输入项'
+        )
+      }
+    } finally {
+      if (activeGroupIdRef.current === targetGroupId) {
+        setSaving(false)
+      }
+    }
   }
 
   return (
     <div className='fixed inset-0 z-50 flex items-center justify-center p-4'>
       <div
         className='fixed inset-0 bg-slate-950/50 backdrop-blur-[2px]'
-        onClick={onClose}
+        onClick={() => {
+          if (!saving) onClose()
+        }}
       />
 
       <div className='bg-card-surface relative z-10 w-full max-w-xl overflow-hidden rounded-2xl border shadow-2xl'>
@@ -138,8 +189,11 @@ export function ProbeConfigModal({
           </div>
           <button
             type='button'
-            onClick={onClose}
-            className='text-muted-copy hover:bg-muted-surface rounded-lg p-1.5'
+            disabled={saving}
+            onClick={() => {
+              if (!saving) onClose()
+            }}
+            className='text-muted-copy hover:bg-muted-surface rounded-lg p-1.5 disabled:opacity-40'
             aria-label='关闭配置'
           >
             <X className='h-4 w-4' />
@@ -147,6 +201,39 @@ export function ProbeConfigModal({
         </div>
 
         <div className='max-h-[76vh] space-y-4 overflow-y-auto px-5 py-4 text-xs'>
+          {/* 0. 分组级定时自动探测总开关 */}
+          <label
+            className={cn(
+              'flex cursor-pointer items-center justify-between rounded-xl border px-3.5 py-3',
+              groupEnabled
+                ? 'border-emerald-500/30 bg-emerald-500/5'
+                : 'border-amber-500/35 bg-amber-500/10'
+            )}
+          >
+            <div className='flex items-start gap-2.5'>
+              <Power
+                className={cn(
+                  'mt-0.5 h-4 w-4 shrink-0',
+                  groupEnabled ? 'text-emerald-600' : 'text-amber-600'
+                )}
+              />
+              <div>
+                <div className='font-semibold'>
+                  分组定时自动探测总开关（{groupEnabled ? '运行中' : '已暂停'}）
+                </div>
+                <div className='text-muted-copy mt-0.5 text-[11px]'>
+                  关闭后停止本分组后续自动定时调度与排队任务（已在途的单个请求仍可能完成），保留历史展示并支持手动点「测糖果 / 测熊猫」。
+                </div>
+              </div>
+            </div>
+            <input
+              type='checkbox'
+              checked={groupEnabled}
+              onChange={(e) => setGroupEnabled(e.target.checked)}
+              className='h-4 w-4 accent-emerald-600'
+            />
+          </label>
+
           {/* 1. 自定义旗舰监测模型 */}
           <div className='space-y-2'>
             <label className='block font-semibold'>
@@ -181,8 +268,8 @@ export function ProbeConfigModal({
             </div>
           </div>
 
-          {/* 2. 协议与推理强度 */}
-          <div className='grid grid-cols-2 gap-3'>
+          {/* 2. 协议、推理强度与思考基线 */}
+          <div className='grid grid-cols-1 gap-3 sm:grid-cols-3'>
             <div className='space-y-1.5'>
               <label className='block font-semibold'>直连请求协议</label>
               <select
@@ -217,7 +304,36 @@ export function ProbeConfigModal({
                 <option value='none'>none（不测思考链）</option>
               </select>
             </div>
+
+            <div className='space-y-1.5'>
+              <label className='block font-semibold'>
+                最低思考 Tokens 基线
+              </label>
+              <input
+                type='number'
+                min={0}
+                max={1500}
+                step={10}
+                disabled={draft.reasoningEffort === 'none'}
+                value={draft.minReasoningTokens}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    minReasoningTokens: Math.max(
+                      0,
+                      Math.min(1500, Number(e.target.value))
+                    ),
+                  })
+                }
+                className='bg-surface w-full rounded-lg border px-2.5 py-2 font-mono text-xs outline-none focus:border-emerald-500 disabled:opacity-50'
+              />
+            </div>
           </div>
+          <p className='text-muted-copy -mt-2 text-[11px]'>
+            {draft.reasoningEffort === 'none'
+              ? '当前推理强度为 none，最低思考 Tokens 基线不生效。'
+              : '可达范围 0–1500（需为糖果题 2048 输出预算预留 JSON 答案空间）；低于基线时元信息分扣 25 分，填 0 则仅检查思考链非零。'}
+          </p>
 
           {/* 3. 测试时间策略 */}
           <div className='space-y-2.5 rounded-xl border p-3.5'>
@@ -401,6 +517,43 @@ export function ProbeConfigModal({
                     </button>
                   ))}
                 </div>
+                {draft.scheduleMode === 'fixed_times' && (
+                  <p className='text-muted-copy text-[11px]'>
+                    当前为「指定时间点」模式：熊猫创作也会遵守上方时间点，并满足最短间隔要求。
+                  </p>
+                )}
+                <div className='space-y-1'>
+                  <label className='text-muted-copy block text-[11px]'>
+                    组内渠道采样策略（多渠道分组推荐轮询，每轮仅抽检 1 个渠道）
+                  </label>
+                  <div className='bg-muted-surface grid grid-cols-2 gap-1 rounded-lg border p-1'>
+                    {(
+                      [
+                        {
+                          id: 'rotate',
+                          label: '轮询抽检 · 每次 1 个渠道（推荐）',
+                        },
+                        { id: 'all', label: '全组普测 · 全部启用渠道' },
+                      ] as { id: PandaSampleMode; label: string }[]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type='button'
+                        onClick={() =>
+                          setDraft({ ...draft, pandaSampleMode: opt.id })
+                        }
+                        className={cn(
+                          'rounded-md py-1.5 text-xs font-medium transition-all',
+                          (draft.pandaSampleMode ?? 'rotate') === opt.id
+                            ? 'bg-card-surface text-foreground shadow-xs'
+                            : 'text-muted-copy hover:text-foreground'
+                        )}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <div>
                   <label className='text-muted-copy mb-1 block text-[11px]'>
                     创作主角主题（默认“大熊猫”，可随时更换防针对）
@@ -547,26 +700,36 @@ export function ProbeConfigModal({
 
           <div className='bg-muted-surface/60 text-muted-copy rounded-lg px-3 py-2 text-[11px]'>
             生效预览：模型 <strong className='text-foreground'>{draft.targetModel || '-'}</strong>{' '}
-            · {formatScheduleSummary(draft)} · 排除词{' '}
+            · {formatScheduleSummary(draft, groupEnabled)} · 最低思考{' '}
+            {draft.minReasoningTokens} tok · 排除词{' '}
             {draft.filterRules.excludeKeywords.join(' / ') || '无'}
           </div>
         </div>
 
-        <div className='flex items-center justify-end gap-2 border-t px-5 py-3.5'>
-          <button
-            type='button'
-            onClick={onClose}
-            className='hover:bg-muted-surface rounded-lg border px-3.5 py-1.5 text-xs font-medium'
-          >
-            取消
-          </button>
-          <button
-            type='button'
-            onClick={handleSave}
-            className='rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-emerald-500'
-          >
-            保存分组策略
-          </button>
+        <div className='space-y-2 border-t px-5 py-3.5'>
+          {saveError && (
+            <div className='rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-400'>
+              保存失败：{saveError}
+            </div>
+          )}
+          <div className='flex items-center justify-end gap-2'>
+            <button
+              type='button'
+              disabled={saving}
+              onClick={onClose}
+              className='hover:bg-muted-surface rounded-lg border px-3.5 py-1.5 text-xs font-medium disabled:opacity-50'
+            >
+              取消
+            </button>
+            <button
+              type='button'
+              disabled={saving || !draft.targetModel.trim()}
+              onClick={() => void handleSave()}
+              className='rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50'
+            >
+              {saving ? '保存中...' : '保存分组策略'}
+            </button>
+          </div>
         </div>
       </div>
     </div>

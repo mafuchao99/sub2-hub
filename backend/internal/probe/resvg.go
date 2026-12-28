@@ -50,11 +50,15 @@ func (r *ResvgRenderer) RenderPNG(ctx context.Context, svg string) ([]byte, erro
 		return nil, ErrResvgUnavailable
 	}
 
+	// Start render timeout BEFORE waiting on semaphore so total render latency is strictly bounded to 12s.
+	renderCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+
 	select {
 	case r.sem <- struct{}{}:
 		defer func() { <-r.sem }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	case <-renderCtx.Done():
+		return nil, renderCtx.Err()
 	}
 
 	tmpDir, err := os.MkdirTemp("", "sub2hub-resvg-*")
@@ -68,9 +72,6 @@ func (r *ResvgRenderer) RenderPNG(ctx context.Context, svg string) ([]byte, erro
 	if err := os.WriteFile(inPath, []byte(svg), 0o600); err != nil {
 		return nil, fmt.Errorf("write temp svg: %w", err)
 	}
-
-	renderCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
 
 	cmd := exec.CommandContext(
 		renderCtx,

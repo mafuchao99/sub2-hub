@@ -2,6 +2,7 @@ import {
   Activity,
   AlertTriangle,
   Brain,
+  Candy,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -11,6 +12,8 @@ import {
   Filter,
   Globe,
   Layers,
+  Palette,
+  Pause,
   Play,
   RefreshCw,
   Server,
@@ -29,6 +32,7 @@ import type {
   MockSub2ErrorLog,
   ProbeRunRecord,
   PublicVirtualLineSummary,
+  RunArtworkDTO,
   Sub2Group,
   Sub2SourceConfig,
   VirtualLineConfig,
@@ -57,6 +61,10 @@ interface AdminConsolePageProps {
   errorLogs: MockSub2ErrorLog[]
   probingChannelId: number | null
   isLiveBackend: boolean
+  onFetchRunArtwork?: (
+    runUid: string,
+    signal?: AbortSignal
+  ) => Promise<RunArtworkDTO | null>
   onSaveSource?: (payload: {
     id?: number
     name: string
@@ -76,7 +84,8 @@ interface AdminConsolePageProps {
     slug: string
     name: string
     badge: string
-    sub2GroupIds: number[]
+    policyIds: number[]
+    sub2GroupIds?: number[]
     visibleToPublic: boolean
   }) => Promise<void>
   onToggleChannelProbe: (groupId: number, channelId: number) => void
@@ -87,7 +96,12 @@ interface AdminConsolePageProps {
     channelId: number,
     weight: number
   ) => void
-  onUpdateGroupConfig: (groupId: number, config: GroupProbeConfig) => void
+  onUpdateGroupConfig: (
+    policyId: number,
+    config: GroupProbeConfig,
+    enabled?: boolean
+  ) => Promise<void> | void
+  onToggleGroupEnabled?: (policyId: number) => void
   onTriggerChannelProbe: (
     groupId: number,
     channelId: number,
@@ -104,7 +118,7 @@ const NAV_ITEMS: {
 }[] = [
   { id: 'groups', label: '分组与上游渠道', icon: Server },
   { id: 'virtual-lines', label: '企业线路聚合', icon: Layers },
-  { id: 'runs', label: '探测与糖果快照', icon: Activity },
+  { id: 'runs', label: '探测流水与作品快照', icon: Activity },
   { id: 'sources', label: 'Sub2 只读源 & 视觉裁判', icon: Database },
   { id: 'error-logs', label: '错误日志分析', badge: 'Phase 2', icon: FileWarning },
 ]
@@ -119,6 +133,7 @@ export function AdminConsolePage({
   errorLogs,
   probingChannelId,
   isLiveBackend,
+  onFetchRunArtwork,
   onSaveSource,
   onSyncSource,
   onSaveVisionJudge,
@@ -128,17 +143,21 @@ export function AdminConsolePage({
   onToggleVirtualLinePublic,
   onUpdateChannelWeight,
   onUpdateGroupConfig,
+  onToggleGroupEnabled,
   onTriggerChannelProbe,
   onSwitchToEmbedPreview,
 }: AdminConsolePageProps) {
   const [activeTab, setActiveTab] = useState<AdminTab>('groups')
   const [expandedGroupIds, setExpandedGroupIds] = useState<number[]>(
-    groups.map((g) => g.sub2GroupId)
+    groups.map((g) => g.id)
   )
   const [showSkippedChannels, setShowSkippedChannels] = useState<boolean>(true)
   const [selectedRun, setSelectedRun] = useState<ProbeRunRecord | null>(null)
   const [editingGroup, setEditingGroup] = useState<Sub2Group | null>(null)
   const [verdictFilter, setVerdictFilter] = useState<string>('all')
+  const [suiteFilter, setSuiteFilter] = useState<'all' | 'candy' | 'panda'>(
+    'all'
+  )
   const [syncing, setSyncing] = useState(false)
   const [syncToast, setSyncToast] = useState<string | null>(null)
   const [dsnInput, setDsnInput] = useState('')
@@ -158,8 +177,8 @@ export function AdminConsolePage({
   const [newLineName, setNewLineName] = useState('')
   const [newLineSlug, setNewLineSlug] = useState('')
   const [newLineBadge, setNewLineBadge] = useState('Pro · 不降智 · 企业级')
-  const [newLineGroupId, setNewLineGroupId] = useState<number>(
-    groups[0]?.sub2GroupId ?? 0
+  const [newLinePolicyId, setNewLinePolicyId] = useState<number>(
+    groups[0]?.id ?? 0
   )
 
   useEffect(() => {
@@ -184,21 +203,41 @@ export function AdminConsolePage({
   ])
 
   useEffect(() => {
-    if (!newLineGroupId && groups[0]) {
-      setNewLineGroupId(groups[0].sub2GroupId)
+    if (!newLinePolicyId && groups[0]) {
+      setNewLinePolicyId(groups[0].id)
     }
-  }, [groups, newLineGroupId])
+  }, [groups, newLinePolicyId])
+
+  const resolveSkipReason = (
+    g: Sub2Group,
+    ch: Sub2Group['channels'][number]
+  ): string | null => {
+    if (isLiveBackend && typeof ch.skipReason === 'string') {
+      return ch.skipReason.trim() ? ch.skipReason : null
+    }
+    return getChannelSkipReason(g, ch)
+  }
 
   const allChannels = groups.flatMap((g) =>
     g.channels.map((ch) => ({
       group: g,
       channel: ch,
-      skipReason: getChannelSkipReason(g, ch),
+      skipReason: resolveSkipReason(g, ch),
     }))
   )
 
+  const enabledSourceNames = new Set(
+    sources.filter((s) => s.enabled !== false).map((s) => s.name)
+  )
   const activeMonitoredChannels = allChannels.filter(
     (item) => item.skipReason === null
+  )
+  const autoScheduledChannels = activeMonitoredChannels.filter(
+    (item) =>
+      item.group.enabled !== false &&
+      (!isLiveBackend ||
+        sources.length === 0 ||
+        enabledSourceNames.has(item.group.sourceName))
   )
   const skippedChannels = allChannels.filter((item) => item.skipReason !== null)
   const degradedChannels = activeMonitoredChannels.filter(
@@ -207,15 +246,19 @@ export function AdminConsolePage({
       item.channel.lastStatus === 'offline'
   )
 
-  const filteredRuns = probeRuns.filter((r) =>
-    verdictFilter === 'all' ? true : r.verdict === verdictFilter
-  )
+  const filteredRuns = probeRuns.filter((r) => {
+    const suiteMatch =
+      suiteFilter === 'all' ? true : (r.suite ?? 'candy') === suiteFilter
+    const verdictMatch =
+      verdictFilter === 'all' ? true : r.verdict === verdictFilter
+    return suiteMatch && verdictMatch
+  })
 
-  const toggleExpandGroup = (sub2GroupId: number) => {
+  const toggleExpandGroup = (policyId: number) => {
     setExpandedGroupIds((prev) =>
-      prev.includes(sub2GroupId)
-        ? prev.filter((id) => id !== sub2GroupId)
-        : [...prev, sub2GroupId]
+      prev.includes(policyId)
+        ? prev.filter((id) => id !== policyId)
+        : [...prev, policyId]
     )
   }
 
@@ -451,10 +494,7 @@ export function AdminConsolePage({
                   <button
                     type='button'
                     onClick={() =>
-                      onToggleChannelExcludePublic(
-                        group.sub2GroupId,
-                        channel.id
-                      )
+                      onToggleChannelExcludePublic(group.id, channel.id)
                     }
                     className={cn(
                       'rounded-lg px-3 py-1.5 text-xs font-medium text-white transition-colors',
@@ -483,15 +523,17 @@ export function AdminConsolePage({
                 </div>
               </div>
               <div className='px-4 py-3.5'>
-                <div className='text-muted-copy text-xs'>正在探测上游渠道</div>
+                <div className='text-muted-copy text-xs'>自动定时探测渠道</div>
                 <div className='mt-1 text-2xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400'>
-                  {activeMonitoredChannels.length}
+                  {autoScheduledChannels.length}
                   <span className='text-muted-copy ml-1 text-xs font-normal'>
                     / {allChannels.length}
                   </span>
                 </div>
                 <div className='text-muted-copy text-[11px]'>
-                  点对点直连各渠道 base_url
+                  {activeMonitoredChannels.length > autoScheduledChannels.length
+                    ? `另 ${activeMonitoredChannels.length - autoScheduledChannels.length} 个所在分组已暂停（仅手动）`
+                    : '点对点直连各渠道 base_url'}
                 </div>
               </div>
               <div className='px-4 py-3.5'>
@@ -534,10 +576,10 @@ export function AdminConsolePage({
             {/* 分组树形列表 */}
             <div className='space-y-4'>
               {groups.map((group) => {
-                const expanded = expandedGroupIds.includes(group.sub2GroupId)
+                const expanded = expandedGroupIds.includes(group.id)
                 const groupChannels = group.channels.map((ch) => ({
                   channel: ch,
-                  skipReason: getChannelSkipReason(group, ch),
+                  skipReason: resolveSkipReason(group, ch),
                 }))
                 const monitoredCount = groupChannels.filter(
                   (c) => c.skipReason === null
@@ -548,7 +590,7 @@ export function AdminConsolePage({
 
                 return (
                   <div
-                    key={group.sub2GroupId}
+                    key={group.id}
                     className='bg-card-surface overflow-hidden rounded-2xl border shadow-xs'
                   >
                     {/* 分组头部：统一策略栏 */}
@@ -556,7 +598,7 @@ export function AdminConsolePage({
                       <div className='flex items-start gap-2.5'>
                         <button
                           type='button'
-                          onClick={() => toggleExpandGroup(group.sub2GroupId)}
+                          onClick={() => toggleExpandGroup(group.id)}
                           className='text-muted-copy hover:bg-muted-surface mt-0.5 rounded p-1'
                           aria-label='展开或折叠分组'
                         >
@@ -577,10 +619,25 @@ export function AdminConsolePage({
                             <span className='rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] font-medium text-emerald-700 dark:text-emerald-400'>
                               探测模型：{group.probeConfig.targetModel}
                             </span>
+                            {group.enabled === false && (
+                              <span className='rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300'>
+                                自动探测已暂停
+                              </span>
+                            )}
                           </div>
                           <div className='text-muted-copy flex flex-wrap items-center gap-3 text-xs'>
                             <span>
-                              定时：{formatScheduleSummary(group.probeConfig)}
+                              定时：
+                              {formatScheduleSummary(
+                                group.probeConfig,
+                                group.enabled ?? true
+                              )}
+                            </span>
+                            <span>
+                              熊猫：
+                              {group.probeConfig.enablePandaProbe
+                                ? `${group.probeConfig.pandaIntervalMinutes >= 60 && group.probeConfig.pandaIntervalMinutes % 60 === 0 ? `每 ${group.probeConfig.pandaIntervalMinutes / 60} 小时` : `每 ${group.probeConfig.pandaIntervalMinutes} 分钟`} · ${(group.probeConfig.pandaSampleMode ?? 'rotate') === 'all' ? '全组' : '轮询 1 渠道'}`
+                                : '已关闭'}
                             </span>
                             <span>
                               协议：
@@ -602,6 +659,30 @@ export function AdminConsolePage({
                       </div>
 
                       <div className='flex shrink-0 items-center gap-2 pl-8 sm:pl-0'>
+                        {onToggleGroupEnabled && (
+                          <button
+                            type='button'
+                            onClick={() => onToggleGroupEnabled(group.id)}
+                            className={cn(
+                              'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors',
+                              group.enabled === false
+                                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300'
+                                : 'bg-card-surface hover:bg-muted-surface text-amber-700 dark:text-amber-300'
+                            )}
+                          >
+                            {group.enabled === false ? (
+                              <>
+                                <Play className='h-3.5 w-3.5' />
+                                恢复自动探测
+                              </>
+                            ) : (
+                              <>
+                                <Pause className='h-3.5 w-3.5' />
+                                暂停自动探测
+                              </>
+                            )}
+                          </button>
+                        )}
                         <button
                           type='button'
                           onClick={() => setEditingGroup(group)}
@@ -646,10 +727,7 @@ export function AdminConsolePage({
                                         : '点击开启：纳入定时探测'
                                     }
                                     onClick={() =>
-                                      onToggleChannelProbe(
-                                        group.sub2GroupId,
-                                        channel.id
-                                      )
+                                      onToggleChannelProbe(group.id, channel.id)
                                     }
                                     className={cn(
                                       'relative mt-0.5 inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors',
@@ -754,7 +832,7 @@ export function AdminConsolePage({
                                         disabled={isProbing}
                                         onClick={() =>
                                           onTriggerChannelProbe(
-                                            group.sub2GroupId,
+                                            group.id,
                                             channel.id,
                                             'candy'
                                           )
@@ -775,7 +853,7 @@ export function AdminConsolePage({
                                         disabled={isProbing}
                                         onClick={() =>
                                           onTriggerChannelProbe(
-                                            group.sub2GroupId,
+                                            group.id,
                                             channel.id,
                                             'panda'
                                           )
@@ -790,7 +868,7 @@ export function AdminConsolePage({
                                         title='仅影响 sub2-hub 对外企业线路汇总分，绝不修改 sub2api 数据库'
                                         onClick={() =>
                                           onToggleChannelExcludePublic(
-                                            group.sub2GroupId,
+                                            group.id,
                                             channel.id
                                           )
                                         }
@@ -896,13 +974,14 @@ export function AdminConsolePage({
                     className='bg-surface rounded-lg border px-2.5 py-2 text-xs'
                   />
                   <select
-                    value={newLineGroupId}
-                    onChange={(e) => setNewLineGroupId(Number(e.target.value))}
+                    value={newLinePolicyId}
+                    onChange={(e) => setNewLinePolicyId(Number(e.target.value))}
                     className='bg-surface rounded-lg border px-2.5 py-2 text-xs'
                   >
                     {groups.map((g) => (
-                      <option key={g.sub2GroupId} value={g.sub2GroupId}>
-                        绑定 Group #{g.sub2GroupId} ({g.displayAlias})
+                      <option key={g.id} value={g.id}>
+                        绑定 [{g.sourceName}] Group #{g.sub2GroupId} (
+                        {g.displayAlias})
                       </option>
                     ))}
                   </select>
@@ -910,15 +989,25 @@ export function AdminConsolePage({
                 <div className='flex justify-end'>
                   <button
                     type='button'
-                    disabled={!newLineName.trim() || !newLineSlug.trim() || !newLineGroupId || savingConfig}
+                    disabled={
+                      !newLineName.trim() ||
+                      !newLineSlug.trim() ||
+                      !newLinePolicyId ||
+                      savingConfig
+                    }
                     onClick={async () => {
+                      const selectedGroup = groups.find(
+                        (g) => g.id === newLinePolicyId
+                      )
+                      if (!selectedGroup) return
                       setSavingConfig(true)
                       try {
                         await onCreateVirtualLine({
                           name: newLineName.trim(),
                           slug: newLineSlug.trim(),
                           badge: newLineBadge.trim() || '企业级',
-                          sub2GroupIds: [newLineGroupId],
+                          policyIds: [selectedGroup.id],
+                          sub2GroupIds: [selectedGroup.sub2GroupId],
                           visibleToPublic: true,
                         })
                         setNewLineName('')
@@ -942,7 +1031,11 @@ export function AdminConsolePage({
             {virtualLines.map((line) => {
               const summary = publicSummaries.find((s) => s.id === line.id)
               const boundGroups = line.bindings
-                .map((b) => groups.find((g) => g.sub2GroupId === b.sub2GroupId))
+                .map((b) =>
+                  b.policyId
+                    ? groups.find((g) => g.id === b.policyId)
+                    : groups.find((g) => g.sub2GroupId === b.sub2GroupId)
+                )
                 .filter((g): g is Sub2Group => Boolean(g))
 
               return (
@@ -1008,7 +1101,7 @@ export function AdminConsolePage({
                   </div>
 
                   {boundGroups.map((group) => (
-                    <div key={group.sub2GroupId} className='mt-4 overflow-x-auto'>
+                    <div key={group.id} className='mt-4 overflow-x-auto'>
                       <table className='w-full text-left text-xs'>
                         <thead>
                           <tr className='text-muted-copy border-b text-[11px]'>
@@ -1022,7 +1115,7 @@ export function AdminConsolePage({
                         </thead>
                         <tbody className='divide-y'>
                           {group.channels.map((ch) => {
-                            const skipReason = getChannelSkipReason(group, ch)
+                            const skipReason = resolveSkipReason(group, ch)
                             const isSkipped = skipReason !== null
                             return (
                               <tr
@@ -1063,7 +1156,7 @@ export function AdminConsolePage({
                                         value={ch.weight}
                                         onChange={(e) =>
                                           onUpdateChannelWeight(
-                                            group.sub2GroupId,
+                                            group.id,
                                             ch.id,
                                             Number(e.target.value)
                                           )
@@ -1086,7 +1179,7 @@ export function AdminConsolePage({
                                       type='button'
                                       onClick={() =>
                                         onToggleChannelExcludePublic(
-                                          group.sub2GroupId,
+                                          group.id,
                                           ch.id
                                         )
                                       }
@@ -1100,10 +1193,7 @@ export function AdminConsolePage({
                                     <button
                                       type='button'
                                       onClick={() =>
-                                        onToggleChannelProbe(
-                                          group.sub2GroupId,
-                                          ch.id
-                                        )
+                                        onToggleChannelProbe(group.id, ch.id)
                                       }
                                       className='hover:bg-muted-surface rounded-lg border px-2.5 py-1 text-[11px] font-medium'
                                     >
@@ -1124,38 +1214,65 @@ export function AdminConsolePage({
           </div>
         )}
 
-        {/* Tab 3: 探测记录与糖果题快照 */}
+        {/* Tab 3: 探测流水与作品快照 */}
         {activeTab === 'runs' && (
           <div className='bg-card-surface rounded-2xl border shadow-xs'>
             <div className='flex flex-col gap-3 border-b px-5 py-4 sm:flex-row sm:items-center sm:justify-between'>
               <div>
                 <h2 className='text-base font-semibold'>
-                  点对点探测流水与糖果题快照
+                  点对点探测流水与作品快照
                 </h2>
                 <p className='text-muted-copy mt-0.5 text-xs'>
-                  每条记录精确对应单个 sub2api 上游账号（account_id），点击任意一行查看动态糖果题与 Tool Call 比对。
+                  每条记录精确对应单个 sub2api 上游账号（account_id），点击任意一行查看动态糖果题或熊猫 SVG 作品与视觉裁判详情。
                 </p>
               </div>
-              <div className='bg-muted-surface inline-flex rounded-lg border p-0.5 text-xs'>
-                {[
-                  { v: 'all', label: '全部' },
-                  { v: 'pass', label: '通过' },
-                  { v: 'degraded', label: '降智告警' },
-                ].map((opt) => (
-                  <button
-                    key={opt.v}
-                    type='button'
-                    onClick={() => setVerdictFilter(opt.v)}
-                    className={cn(
-                      'rounded-md px-2.5 py-1 font-medium',
-                      verdictFilter === opt.v
-                        ? 'bg-card-surface shadow-xs'
-                        : 'text-muted-copy'
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
+              <div className='flex flex-wrap items-center gap-2'>
+                <div className='bg-muted-surface inline-flex rounded-lg border p-0.5 text-xs'>
+                  {(
+                    [
+                      { v: 'all', label: '全部套件' },
+                      { v: 'candy', label: '糖果答题' },
+                      { v: 'panda', label: '熊猫 SVG' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.v}
+                      type='button'
+                      onClick={() => setSuiteFilter(opt.v)}
+                      className={cn(
+                        'rounded-md px-2.5 py-1 font-medium',
+                        suiteFilter === opt.v
+                          ? 'bg-card-surface shadow-xs'
+                          : 'text-muted-copy'
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <div className='bg-muted-surface inline-flex rounded-lg border p-0.5 text-xs'>
+                  {[
+                    { v: 'all', label: '全部' },
+                    { v: 'pass', label: '通过' },
+                    { v: 'warn', label: '波动' },
+                    { v: 'degraded', label: '降智告警' },
+                    { v: 'infra_error', label: '异常' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.v}
+                      type='button'
+                      onClick={() => setVerdictFilter(opt.v)}
+                      className={cn(
+                        'rounded-md px-2.5 py-1 font-medium',
+                        verdictFilter === opt.v
+                          ? 'bg-card-surface shadow-xs'
+                          : 'text-muted-copy'
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
 
@@ -1164,6 +1281,7 @@ export function AdminConsolePage({
                 <thead>
                   <tr className='text-muted-copy border-b text-[11px]'>
                     <th className='px-4 py-2.5 font-medium'>时间</th>
+                    <th className='px-4 py-2.5 font-medium'>探测套件</th>
                     <th className='px-4 py-2.5 font-medium'>上游渠道 / 分组</th>
                     <th className='px-4 py-2.5 font-medium'>请求 / 响应模型</th>
                     <th className='px-4 py-2.5 font-medium'>判定</th>
@@ -1174,60 +1292,90 @@ export function AdminConsolePage({
                   </tr>
                 </thead>
                 <tbody className='divide-y'>
-                  {filteredRuns.map((run) => (
-                    <tr
-                      key={run.id}
-                      onClick={() => setSelectedRun(run)}
-                      className='hover:bg-muted-surface/50 cursor-pointer transition-colors'
-                    >
-                      <td className='text-muted-copy px-4 py-3 whitespace-nowrap tabular-nums'>
-                        {formatDateTime(run.createdAt)}
-                      </td>
-                      <td className='px-4 py-3'>
-                        <div className='font-medium'>{run.channelName}</div>
-                        <div className='text-muted-copy font-mono text-[11px]'>
-                          Group #{run.sub2GroupId} · Account #{run.sub2AccountId}
-                        </div>
-                      </td>
-                      <td className='px-4 py-3 font-mono text-[11px]'>
-                        <div>{run.model}</div>
-                        <div
-                          className={cn(
-                            'text-muted-copy',
-                            !run.responseModel.startsWith(run.model) &&
-                              'font-semibold text-rose-500'
-                          )}
-                        >
-                          ↳ {run.responseModel}
-                        </div>
-                      </td>
-                      <td className='px-4 py-3'>
-                        <StatusBadge status={run.verdict} />
-                      </td>
-                      <td className='px-4 py-3 text-sm'>
-                        <ScorePill score={run.totalScore} />
-                      </td>
-                      <td className='px-4 py-3 tabular-nums'>
-                        <span
-                          className={cn(
-                            'inline-flex items-center gap-1 font-medium',
-                            run.reasoningTokens === 0
-                              ? 'text-rose-500'
-                              : 'text-emerald-600 dark:text-emerald-400'
-                          )}
-                        >
-                          <Brain className='h-3.5 w-3.5' />
-                          {run.reasoningTokens}
-                        </span>
-                      </td>
-                      <td className='px-4 py-3 tabular-nums'>{run.ttftMs} ms</td>
-                      <td className='px-4 py-3 text-right'>
-                        <span className='font-medium text-sky-600 dark:text-sky-400'>
-                          查看详情 →
-                        </span>
+                  {filteredRuns.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={9}
+                        className='text-muted-copy px-4 py-10 text-center text-xs'
+                      >
+                        当前筛选条件下暂无探测记录。
                       </td>
                     </tr>
-                  ))}
+                  ) : (
+                    filteredRuns.map((run) => {
+                      const isPanda = run.suite === 'panda'
+                      return (
+                        <tr
+                          key={run.id}
+                          onClick={() => setSelectedRun(run)}
+                          className='hover:bg-muted-surface/50 cursor-pointer transition-colors'
+                        >
+                          <td className='text-muted-copy px-4 py-3 whitespace-nowrap tabular-nums'>
+                            {formatDateTime(run.createdAt)}
+                          </td>
+                          <td className='px-4 py-3 whitespace-nowrap'>
+                            {isPanda ? (
+                              <span className='inline-flex items-center gap-1 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300'>
+                                <Palette className='h-3 w-3' />
+                                熊猫 SVG{run.hasArtwork ? ' · 有图' : ''}
+                              </span>
+                            ) : (
+                              <span className='inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300'>
+                                <Candy className='h-3 w-3' />
+                                糖果答题
+                              </span>
+                            )}
+                          </td>
+                          <td className='px-4 py-3'>
+                            <div className='font-medium'>{run.channelName}</div>
+                            <div className='text-muted-copy font-mono text-[11px]'>
+                              Group #{run.sub2GroupId} · Account #
+                              {run.sub2AccountId}
+                            </div>
+                          </td>
+                          <td className='px-4 py-3 font-mono text-[11px]'>
+                            <div>{run.model}</div>
+                            <div
+                              className={cn(
+                                'text-muted-copy',
+                                run.redFlags.includes('model_mismatch') &&
+                                  'font-semibold text-rose-500'
+                              )}
+                            >
+                              ↳ {run.responseModel || '(未返回)'}
+                            </div>
+                          </td>
+                          <td className='px-4 py-3'>
+                            <StatusBadge status={run.verdict} />
+                          </td>
+                          <td className='px-4 py-3 text-sm'>
+                            <ScorePill score={run.totalScore} />
+                          </td>
+                          <td className='px-4 py-3 tabular-nums'>
+                            <span
+                              className={cn(
+                                'inline-flex items-center gap-1 font-medium',
+                                run.reasoningTokens === 0
+                                  ? 'text-rose-500'
+                                  : 'text-emerald-600 dark:text-emerald-400'
+                              )}
+                            >
+                              <Brain className='h-3.5 w-3.5' />
+                              {run.reasoningTokens}
+                            </span>
+                          </td>
+                          <td className='px-4 py-3 tabular-nums'>
+                            {run.ttftMs} ms
+                          </td>
+                          <td className='px-4 py-3 text-right whitespace-nowrap'>
+                            <span className='font-medium text-sky-600 dark:text-sky-400'>
+                              {isPanda ? '查看 SVG →' : '查看详情 →'}
+                            </span>
+                          </td>
+                        </tr>
+                      )
+                    })
+                  )}
                 </tbody>
               </table>
             </div>
@@ -1511,6 +1659,7 @@ export function AdminConsolePage({
       <ProbeSnapshotDrawer
         run={selectedRun}
         onClose={() => setSelectedRun(null)}
+        onFetchArtwork={onFetchRunArtwork}
       />
 
       <ProbeConfigModal

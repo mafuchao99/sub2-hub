@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +18,7 @@ import (
 	"sub2-hub/internal/config"
 	"sub2-hub/internal/crypto"
 	"sub2-hub/internal/model"
+	"sub2-hub/internal/probe"
 	"sub2-hub/internal/service"
 	"sub2-hub/internal/sub2"
 )
@@ -80,7 +84,7 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 	}
 
 	var policies []model.Sub2GroupPolicy
-	if err := h.db.WithContext(ctx).Order("sub2_group_id ASC").Find(&policies).Error; err != nil {
+	if err := h.db.WithContext(ctx).Order("sub2_group_id ASC, id ASC").Find(&policies).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -89,14 +93,15 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	channelsByGroup := make(map[int64][]gin.H)
-	policyMap := make(map[int64]model.Sub2GroupPolicy, len(policies))
+	channelsByGroup := make(map[string][]gin.H)
+	policyMap := make(map[string]model.Sub2GroupPolicy, len(policies))
 	for _, p := range policies {
-		policyMap[p.Sub2GroupID] = p
+		policyMap[fmt.Sprintf("%d:%d", p.SourceID, p.Sub2GroupID)] = p
 	}
 	for _, ch := range channels {
-		p := policyMap[ch.Sub2GroupID]
-		channelsByGroup[ch.Sub2GroupID] = append(channelsByGroup[ch.Sub2GroupID], gin.H{
+		gk := fmt.Sprintf("%d:%d", ch.SourceID, ch.Sub2GroupID)
+		p := policyMap[gk]
+		channelsByGroup[gk] = append(channelsByGroup[gk], gin.H{
 			"id":                 ch.ID,
 			"sub2AccountId":      ch.Sub2AccountID,
 			"groupId":            ch.Sub2GroupID,
@@ -129,7 +134,7 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 
 	groupDTOs := make([]gin.H, 0, len(policies))
 	for _, p := range policies {
-		chs := channelsByGroup[p.Sub2GroupID]
+		chs := channelsByGroup[fmt.Sprintf("%d:%d", p.SourceID, p.Sub2GroupID)]
 		if chs == nil {
 			chs = []gin.H{}
 		}
@@ -154,6 +159,7 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 				"fixedTimes":           service.ParseStringSliceJSON(p.FixedTimesJSON),
 				"enablePandaProbe":     p.EnablePandaProbe,
 				"pandaIntervalMinutes": p.PandaIntervalMinutes,
+				"pandaSampleMode":      service.NormalizePandaSampleMode(p.PandaSampleMode),
 				"pandaCustomTheme":     p.PandaCustomTheme,
 				"filterRules": gin.H{
 					"onlyApiKey":       p.OnlyAPIKey,
@@ -166,13 +172,26 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 		})
 	}
 
+	// Resolve lowest-ID legacy owner per sub2_group_id identically to aggregator.go so admin UI and public summary never disagree.
+	legacyOwnerByGroup := make(map[int64]uint, len(policies))
+	for _, p := range policies {
+		if prevID, exists := legacyOwnerByGroup[p.Sub2GroupID]; !exists || p.ID < prevID {
+			legacyOwnerByGroup[p.Sub2GroupID] = p.ID
+		}
+	}
+
 	var vlines []model.VirtualLine
 	_ = h.db.WithContext(ctx).Order("display_order ASC, id ASC").Find(&vlines).Error
 	var bindings []model.VirtualLineBinding
 	_ = h.db.WithContext(ctx).Find(&bindings).Error
 	bindingsByLine := make(map[uint][]gin.H)
 	for _, b := range bindings {
+		resolvedPolicyID := b.PolicyID
+		if resolvedPolicyID == 0 {
+			resolvedPolicyID = legacyOwnerByGroup[b.Sub2GroupID]
+		}
 		bindingsByLine[b.VirtualLineID] = append(bindingsByLine[b.VirtualLineID], gin.H{
+			"policyId":        resolvedPolicyID,
 			"sub2GroupId":     b.Sub2GroupID,
 			"weight":          b.Weight,
 			"includeInPublic": b.IncludeInPublic,
@@ -201,13 +220,47 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 
 	publicSummaries, _ := h.aggregator.BuildPublicLines(ctx, true)
 
-	var runs []model.ProbeRun
-	_ = h.db.WithContext(ctx).Order("created_at DESC").Limit(50).Find(&runs).Error
+	// Query candy and panda runs separately so high-frequency candy runs never push low-frequency panda SVG runs out of view.
+	var candyRuns []model.ProbeRun
+	if err := h.db.WithContext(ctx).Where("suite = ?", "candy").Order("created_at DESC").Limit(50).Find(&candyRuns).Error; err != nil {
+		log.Printf("[admin overview] query candy runs error: %v", err)
+	}
+	var pandaRuns []model.ProbeRun
+	if err := h.db.WithContext(ctx).Where("suite = ?", "panda").Order("created_at DESC").Limit(25).Find(&pandaRuns).Error; err != nil {
+		log.Printf("[admin overview] query panda runs error: %v", err)
+	}
+	runs := make([]model.ProbeRun, 0, len(candyRuns)+len(pandaRuns))
+	runs = append(runs, candyRuns...)
+	runs = append(runs, pandaRuns...)
+	sort.Slice(runs, func(i, j int) bool {
+		return runs[i].CreatedAt.After(runs[j].CreatedAt)
+	})
+
+	pandaRunUIDs := make([]string, 0, len(pandaRuns))
+	for _, r := range pandaRuns {
+		pandaRunUIDs = append(pandaRunUIDs, r.RunUID)
+	}
+	artworkUIDSet := make(map[string]bool, len(pandaRunUIDs))
+	artworkLookupOK := true
+	if len(pandaRunUIDs) > 0 {
+		var uids []string
+		if err := h.db.WithContext(ctx).Model(&model.PandaArtwork{}).
+			Where("run_uid IN ?", pandaRunUIDs).
+			Pluck("run_uid", &uids).Error; err != nil {
+			log.Printf("[admin overview] query panda artwork uids failed: %v", err)
+			artworkLookupOK = false
+		} else {
+			for _, uid := range uids {
+				artworkUIDSet[uid] = true
+			}
+		}
+	}
+
 	runDTOs := make([]gin.H, 0, len(runs))
 	for _, r := range runs {
 		var snapshot any
 		_ = json.Unmarshal([]byte(r.SnapshotJSON), &snapshot)
-		runDTOs = append(runDTOs, gin.H{
+		dto := gin.H{
 			"id":              r.RunUID,
 			"channelId":       r.ChannelID,
 			"sub2AccountId":   r.Sub2AccountID,
@@ -239,7 +292,11 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 			"errorMessage":    r.ErrorMessage,
 			"snapshot":        snapshot,
 			"createdAt":       r.CreatedAt,
-		})
+		}
+		if r.Suite == "panda" && artworkLookupOK {
+			dto["hasArtwork"] = artworkUIDSet[r.RunUID]
+		}
+		runDTOs = append(runDTOs, dto)
 	}
 
 	judgeDTO := h.getVisionJudgeDTO(ctx)
@@ -371,6 +428,7 @@ func (h *AdminHandler) UpdateGroupPolicy(c *gin.Context) {
 		FixedTimes           []string `json:"fixedTimes"`
 		EnablePandaProbe     *bool    `json:"enablePandaProbe"`
 		PandaIntervalMinutes *int     `json:"pandaIntervalMinutes"`
+		PandaSampleMode      *string  `json:"pandaSampleMode"`
 		PandaCustomTheme     *string  `json:"pandaCustomTheme"`
 		Enabled              *bool    `json:"enabled"`
 		FilterRules          *struct {
@@ -392,19 +450,43 @@ func (h *AdminHandler) UpdateGroupPolicy(c *gin.Context) {
 	if req.TargetModel != nil && strings.TrimSpace(*req.TargetModel) != "" {
 		updates["target_model"] = strings.TrimSpace(*req.TargetModel)
 	}
-	if req.APIMode != nil && (*req.APIMode == "responses" || *req.APIMode == "chat_completions") {
-		updates["api_mode"] = *req.APIMode
+	if req.APIMode != nil {
+		m := strings.TrimSpace(*req.APIMode)
+		if m != "responses" && m != "chat_completions" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid apiMode (expected responses or chat_completions)"})
+			return
+		}
+		updates["api_mode"] = m
 	}
 	if req.ReasoningEffort != nil {
-		updates["reasoning_effort"] = strings.TrimSpace(*req.ReasoningEffort)
+		eff := strings.TrimSpace(*req.ReasoningEffort)
+		if eff != "none" && eff != "low" && eff != "medium" && eff != "high" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid reasoningEffort (expected none, low, medium, or high)"})
+			return
+		}
+		updates["reasoning_effort"] = eff
 	}
-	if req.MinReasoningTokens != nil && *req.MinReasoningTokens >= 0 {
+	if req.MinReasoningTokens != nil {
+		// Cap at 1500 so it remains strictly achievable within Candy's 2048 max_output_tokens budget.
+		if *req.MinReasoningTokens < 0 || *req.MinReasoningTokens > 1500 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "minReasoningTokens must be between 0 and 1500"})
+			return
+		}
 		updates["min_reasoning_tokens"] = *req.MinReasoningTokens
 	}
-	if req.ScheduleMode != nil && (*req.ScheduleMode == "interval" || *req.ScheduleMode == "window" || *req.ScheduleMode == "fixed_times") {
-		updates["schedule_mode"] = *req.ScheduleMode
+	if req.ScheduleMode != nil {
+		sm := strings.TrimSpace(*req.ScheduleMode)
+		if sm != "interval" && sm != "window" && sm != "fixed_times" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid scheduleMode (expected interval, window, or fixed_times)"})
+			return
+		}
+		updates["schedule_mode"] = sm
 	}
-	if req.IntervalMinutes != nil && *req.IntervalMinutes >= 5 {
+	if req.IntervalMinutes != nil {
+		if *req.IntervalMinutes < 5 || *req.IntervalMinutes > 1440 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "intervalMinutes must be between 5 and 1440"})
+			return
+		}
 		updates["interval_minutes"] = *req.IntervalMinutes
 	}
 	if req.WindowStart != nil {
@@ -435,8 +517,20 @@ func (h *AdminHandler) UpdateGroupPolicy(c *gin.Context) {
 	if req.EnablePandaProbe != nil {
 		updates["enable_panda_probe"] = *req.EnablePandaProbe
 	}
-	if req.PandaIntervalMinutes != nil && *req.PandaIntervalMinutes >= 30 {
+	if req.PandaIntervalMinutes != nil {
+		if *req.PandaIntervalMinutes < 30 || *req.PandaIntervalMinutes > 10080 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "pandaIntervalMinutes must be between 30 and 10080"})
+			return
+		}
 		updates["panda_interval_minutes"] = *req.PandaIntervalMinutes
+	}
+	if req.PandaSampleMode != nil {
+		mode := strings.ToLower(strings.TrimSpace(*req.PandaSampleMode))
+		if mode != "rotate" && mode != "all" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid pandaSampleMode (expected rotate or all)"})
+			return
+		}
+		updates["panda_sample_mode"] = mode
 	}
 	if req.PandaCustomTheme != nil {
 		updates["panda_custom_theme"] = strings.TrimSpace(*req.PandaCustomTheme)
@@ -451,8 +545,13 @@ func (h *AdminHandler) UpdateGroupPolicy(c *gin.Context) {
 		if req.FilterRules.OnlySchedulable != nil {
 			updates["only_schedulable"] = *req.FilterRules.OnlySchedulable
 		}
-		if req.FilterRules.NewChannelPolicy != nil && (*req.FilterRules.NewChannelPolicy == "manual" || *req.FilterRules.NewChannelPolicy == "auto") {
-			updates["new_channel_policy"] = *req.FilterRules.NewChannelPolicy
+		if req.FilterRules.NewChannelPolicy != nil {
+			ncp := strings.TrimSpace(*req.FilterRules.NewChannelPolicy)
+			if ncp != "manual" && ncp != "auto" {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid newChannelPolicy (expected manual or auto)"})
+				return
+			}
+			updates["new_channel_policy"] = ncp
 		}
 		if req.FilterRules.ExcludeKeywords != nil {
 			updates["exclude_keywords_json"] = service.MarshalStringSliceJSON(req.FilterRules.ExcludeKeywords)
@@ -568,11 +667,59 @@ func (h *AdminHandler) UpsertVirtualLine(c *gin.Context) {
 		VisibleToPublic        *bool    `json:"visibleToPublic"`
 		HealthyWeightThreshold *float64 `json:"healthyWeightThreshold"`
 		HealthyScoreThreshold  *float64 `json:"healthyScoreThreshold"`
+		PolicyIDs              []uint   `json:"policyIds"`
 		Sub2GroupIDs           []int64  `json:"sub2GroupIds"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
+	}
+
+	// Resolve target policies BEFORE transaction to validate existence and reject ambiguous multi-source sub2GroupIds.
+	var resolvedPolicies []model.Sub2GroupPolicy
+	updateBindings := req.PolicyIDs != nil || req.Sub2GroupIDs != nil
+	if req.PolicyIDs != nil {
+		seen := make(map[uint]bool, len(req.PolicyIDs))
+		seenGroupID := make(map[int64]bool, len(req.PolicyIDs))
+		for _, pid := range req.PolicyIDs {
+			if pid == 0 || seen[pid] {
+				continue
+			}
+			seen[pid] = true
+			var p model.Sub2GroupPolicy
+			if err := h.db.WithContext(c.Request.Context()).First(&p, pid).Error; err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("group policy %d not found", pid)})
+				return
+			}
+			if seenGroupID[p.Sub2GroupID] {
+				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("cannot bind two policies with the same sub2GroupId %d to one virtual line", p.Sub2GroupID)})
+				return
+			}
+			seenGroupID[p.Sub2GroupID] = true
+			resolvedPolicies = append(resolvedPolicies, p)
+		}
+	} else if req.Sub2GroupIDs != nil {
+		seen := make(map[int64]bool, len(req.Sub2GroupIDs))
+		for _, gid := range req.Sub2GroupIDs {
+			if seen[gid] {
+				continue
+			}
+			seen[gid] = true
+			var matches []model.Sub2GroupPolicy
+			if err := h.db.WithContext(c.Request.Context()).Where("sub2_group_id = ?", gid).Order("id ASC").Find(&matches).Error; err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to resolve sub2 group"})
+				return
+			}
+			if len(matches) > 1 {
+				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("ambiguous sub2GroupId %d across multiple sources; specify policyIds instead", gid)})
+				return
+			}
+			if len(matches) == 1 {
+				resolvedPolicies = append(resolvedPolicies, matches[0])
+			} else {
+				resolvedPolicies = append(resolvedPolicies, model.Sub2GroupPolicy{Sub2GroupID: gid})
+			}
+		}
 	}
 
 	var line model.VirtualLine
@@ -607,14 +754,15 @@ func (h *AdminHandler) UpsertVirtualLine(c *gin.Context) {
 		if err := tx.Save(&line).Error; err != nil {
 			return err
 		}
-		if req.Sub2GroupIDs != nil {
+		if updateBindings {
 			if err := tx.Where("virtual_line_id = ?", line.ID).Delete(&model.VirtualLineBinding{}).Error; err != nil {
 				return err
 			}
-			for _, gid := range req.Sub2GroupIDs {
+			for _, p := range resolvedPolicies {
 				b := model.VirtualLineBinding{
 					VirtualLineID:   line.ID,
-					Sub2GroupID:     gid,
+					PolicyID:        p.ID,
+					Sub2GroupID:     p.Sub2GroupID,
 					Weight:          100,
 					IncludeInPublic: true,
 				}
@@ -738,6 +886,47 @@ func (h *AdminHandler) UpdateVisionJudge(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, h.getVisionJudgeDTO(c.Request.Context()))
+}
+
+func (h *AdminHandler) GetRunArtwork(c *gin.Context) {
+	uid := strings.TrimSpace(c.Param("uid"))
+	if uid == "" || len(uid) > 64 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid run uid"})
+		return
+	}
+	var art model.PandaArtwork
+	if err := h.db.WithContext(c.Request.Context()).Where("run_uid = ?", uid).First(&art).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "artwork not found for this probe run"})
+			return
+		}
+		log.Printf("[admin artwork] load run_uid=%s failed: %v", uid, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load artwork"})
+		return
+	}
+	var checks []probe.PandaCheckItem
+	_ = json.Unmarshal([]byte(art.ChecksJSON), &checks)
+	if checks == nil {
+		checks = []probe.PandaCheckItem{}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"runUid":           art.RunUID,
+		"model":            art.Model,
+		"title":            art.SceneTitle,
+		"subtitle":         art.SceneSubtitle,
+		"requiredProps":    art.RequiredProps,
+		"passed":           art.Passed,
+		"score":            art.Score,
+		"svgElementsCount": art.SVGElementsCount,
+		"reasoningTokens":  art.ReasoningTokens,
+		"outputTokens":     art.OutputTokens,
+		"sanitizedSvg":     art.SanitizedSVG,
+		"judgeUsed":        art.JudgeUsed,
+		"judgeModel":       art.JudgeModel,
+		"judgeReason":      art.JudgeReason,
+		"checks":           checks,
+		"createdAt":        art.CreatedAt,
+	})
 }
 
 func (h *AdminHandler) IssueEmbedToken(c *gin.Context) {

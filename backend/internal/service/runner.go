@@ -105,6 +105,18 @@ func (r *ProbeRunner) getChannelStateMutex(channelID uint) *sync.Mutex {
 // RunChannelProbe executes either "candy" or "panda" verification directly against the channel's upstream base_url.
 // Performs full final eligibility validation right before any outbound HTTP call so disabled/paused channels incur ZERO token spend.
 func (r *ProbeRunner) RunChannelProbe(ctx context.Context, channelID uint, suite string, manual bool) (*model.ProbeRun, error) {
+	return r.RunChannelProbeWithGuard(ctx, channelID, suite, manual, nil)
+}
+
+// RunChannelProbeWithGuard executes a probe and, for non-manual runs, invokes an optional preOutboundCheck
+// right after acquiring the concurrency semaphore & account lock and right before any paid outbound call.
+func (r *ProbeRunner) RunChannelProbeWithGuard(
+	ctx context.Context,
+	channelID uint,
+	suite string,
+	manual bool,
+	preOutboundCheck func(context.Context) bool,
+) (*model.ProbeRun, error) {
 	if suite != "candy" && suite != "panda" {
 		return nil, fmt.Errorf("unsupported probe suite %q", suite)
 	}
@@ -146,6 +158,11 @@ func (r *ProbeRunner) RunChannelProbe(ctx context.Context, channelID uint, suite
 	if !src.Enabled {
 		return nil, fmt.Errorf("%w: source %q is disabled", ErrProbeSkipped, src.Name)
 	}
+	// Channel-level cost/safety guardrails apply to BOTH scheduled and manual probes so disabled/filtered channels incur 0 spend.
+	if reason := ChannelSkipReason(policy, ch); reason != "" {
+		return nil, fmt.Errorf("%w: %s", ErrProbeSkipped, reason)
+	}
+	// Manual probes may bypass group auto-schedule pause and automatic panda schedule switch only.
 	if !manual {
 		if !policy.Enabled {
 			return nil, fmt.Errorf("%w: group policy is disabled", ErrProbeSkipped)
@@ -153,11 +170,6 @@ func (r *ProbeRunner) RunChannelProbe(ctx context.Context, channelID uint, suite
 		if suite == "panda" && !policy.EnablePandaProbe {
 			return nil, fmt.Errorf("%w: panda probe is disabled for this group", ErrProbeSkipped)
 		}
-		if reason := ChannelSkipReason(policy, ch); reason != "" {
-			return nil, fmt.Errorf("%w: %s", ErrProbeSkipped, reason)
-		}
-	} else if ch.Sub2Status == "removed" {
-		return nil, fmt.Errorf("%w: channel was removed from sub2api group", ErrProbeSkipped)
 	}
 
 	dsn, err := r.cipher.Decrypt(src.ReadonlyPGDSNEnc)
@@ -178,9 +190,17 @@ func (r *ProbeRunner) RunChannelProbe(ctx context.Context, channelID uint, suite
 	if policy.OnlySchedulable && (!cred.Schedulable || !strings.EqualFold(cred.Status, "active")) {
 		return nil, fmt.Errorf("%w: live sub2api account is not active/schedulable", ErrProbeSkipped)
 	}
-	if policy.OnlySchedulable {
-		if cooldown := cred.CooldownReason(time.Now().UTC()); cooldown != "" {
-			return nil, fmt.Errorf("%w: %s", ErrProbeSkipped, cooldown)
+	// Always respect live expiration, 429 cooldown, overload, and temp-unschedulable protection windows.
+	if cooldown := cred.CooldownReason(time.Now().UTC()); cooldown != "" {
+		return nil, fmt.Errorf("%w: %s", ErrProbeSkipped, cooldown)
+	}
+
+	// Re-verify full auto-schedule eligibility (including scheduler guard: window/fixed_times/config fingerprint)
+	// immediately before outbound spend, AFTER waiting on semaphore, account lock, and live credential fetch.
+	if !manual {
+		if !r.isAutoProbeStillEnabled(ctx, src.ID, policy.ID, ch.ID, suite) ||
+			(preOutboundCheck != nil && !preOutboundCheck(ctx)) {
+			return nil, fmt.Errorf("%w: source, group policy, schedule guard, or channel is no longer eligible before upstream call", ErrProbeSkipped)
 		}
 	}
 
@@ -191,7 +211,7 @@ func (r *ProbeRunner) RunChannelProbe(ctx context.Context, channelID uint, suite
 	if suite == "candy" {
 		run, err = r.runCandyProbe(ctx, runUID, ch, policy, cred, effectiveModel)
 	} else {
-		run, err = r.runPandaProbe(ctx, runUID, ch, policy, cred, effectiveModel)
+		run, err = r.runPandaProbe(ctx, runUID, ch, policy, cred, effectiveModel, manual, preOutboundCheck)
 	}
 	if err != nil {
 		return nil, err
@@ -299,6 +319,25 @@ func (r *ProbeRunner) runCandyProbe(
 	return run, nil
 }
 
+func (r *ProbeRunner) isAutoProbeStillEnabled(ctx context.Context, sourceID, policyID, channelID uint, suite string) bool {
+	var src model.Sub2Source
+	if err := r.db.WithContext(ctx).Select("enabled").First(&src, sourceID).Error; err != nil || !src.Enabled {
+		return false
+	}
+	var p model.Sub2GroupPolicy
+	if err := r.db.WithContext(ctx).First(&p, policyID).Error; err != nil || !p.Enabled {
+		return false
+	}
+	if suite == "panda" && !p.EnablePandaProbe {
+		return false
+	}
+	var ch model.ChannelConfig
+	if err := r.db.WithContext(ctx).First(&ch, channelID).Error; err != nil {
+		return false
+	}
+	return ChannelSkipReason(p, ch) == ""
+}
+
 func (r *ProbeRunner) runPandaProbe(
 	ctx context.Context,
 	runUID string,
@@ -306,6 +345,8 @@ func (r *ProbeRunner) runPandaProbe(
 	policy model.Sub2GroupPolicy,
 	cred *sub2.LiveCredential,
 	effectiveModel string,
+	manual bool,
+	preOutboundCheck func(context.Context) bool,
 ) (*model.ProbeRun, error) {
 	spec := probe.GeneratePandaPrompt(policy.PandaCustomTheme)
 	resp, callErr := r.openai.Do(ctx, probe.OpenAIRequest{
@@ -429,38 +470,53 @@ func (r *ProbeRunner) runPandaProbe(
 			})
 			passed = false
 		} else {
-			verdict, judgeErr := r.judge.Evaluate(ctx, judgeSettings, spec, pngBytes)
-			if judgeErr != nil {
-				redFlags = append(redFlags, "vision_judge_error")
+			if !manual && (!r.isAutoProbeStillEnabled(ctx, ch.SourceID, policy.ID, ch.ID, "panda") ||
+				(preOutboundCheck != nil && !preOutboundCheck(ctx))) {
+				// Upstream tokens were ALREADY spent: NEVER return ErrProbeSkipped (which would drop usage/artwork
+				// and trigger rotate fallback double-spend!). Persist run & artwork with judge skipped transparently.
+				redFlags = append(redFlags, "vision_judge_skipped_paused")
 				run.Verdict = "infra_error"
-				run.ErrorMessage = scrubErrorText("vision judge error: " + judgeErr.Error())
+				run.ErrorMessage = "group, schedule guard, or channel paused before vision judge call"
 				checks = append(checks, probe.PandaCheckItem{
 					Label:  fmt.Sprintf("独立视觉裁判（%s）", judgeSettings.Model),
 					Passed: false,
-					Detail: "视觉裁判请求异常，本次未完成视觉验收",
+					Detail: "分组或渠道在渲染期间已暂停，已跳过视觉裁判调用以节省费用",
 				})
 				passed = false
 			} else {
-				judgeUsed = true
-				judgeReason = verdict.Reason
-				pandaScore = roundFloat1(audit.StructuralScore*0.25 + float64(verdict.VisualScore)*0.75)
-				passed = audit.Valid && metaScore >= 80 && verdict.Passed
+				verdict, judgeErr := r.judge.Evaluate(ctx, judgeSettings, spec, pngBytes)
+				if judgeErr != nil {
+					redFlags = append(redFlags, "vision_judge_error")
+					run.Verdict = "infra_error"
+					run.ErrorMessage = scrubErrorText("vision judge error: " + judgeErr.Error())
+					checks = append(checks, probe.PandaCheckItem{
+						Label:  fmt.Sprintf("独立视觉裁判（%s）", judgeSettings.Model),
+						Passed: false,
+						Detail: "视觉裁判请求异常，本次未完成视觉验收",
+					})
+					passed = false
+				} else {
+					judgeUsed = true
+					judgeReason = verdict.Reason
+					pandaScore = roundFloat1(audit.StructuralScore*0.25 + float64(verdict.VisualScore)*0.75)
+					passed = audit.Valid && metaScore >= 80 && verdict.Passed
 
-				checks = append(checks, probe.PandaCheckItem{
-					Label:  fmt.Sprintf("独立视觉裁判核验（%s）", judgeSettings.Model),
-					Passed: verdict.Passed,
-					Detail: fmt.Sprintf(
-						"视觉评分 %d 分 · 主角:%s 场景:%s 配饰:%s 道具:%s · %s",
-						verdict.VisualScore,
-						checkMark(verdict.HasSubject),
-						checkMark(verdict.HasScene),
-						checkMark(verdict.HasAccessory),
-						checkMark(verdict.HasPropItem),
-						verdict.Reason,
-					),
-				})
-				if !verdict.Passed {
-					redFlags = append(redFlags, "panda_visual_failed")
+					checks = append(checks, probe.PandaCheckItem{
+						Label:  fmt.Sprintf("独立视觉裁判核验（%s）", judgeSettings.Model),
+						Passed: verdict.Passed,
+						Detail: fmt.Sprintf(
+							"视觉评分 %d 分 · 主角:%s 场景:%s 配饰:%s 道具:%s · %s",
+							verdict.VisualScore,
+							checkMark(verdict.HasSubject),
+							checkMark(verdict.HasScene),
+							checkMark(verdict.HasAccessory),
+							checkMark(verdict.HasPropItem),
+							verdict.Reason,
+						),
+					})
+					if !verdict.Passed {
+						redFlags = append(redFlags, "panda_visual_failed")
+					}
 				}
 			}
 		}
@@ -605,16 +661,19 @@ func (r *ProbeRunner) updateChannelRollingState(ctx context.Context, channelID u
 			break
 		}
 		flags := ParseStringSliceJSON(run.RedFlagsJSON)
-		if sliceContains(flags, "vision_judge_error") || sliceContains(flags, "panda_render_failed") {
+		if sliceContains(flags, "vision_judge_error") || sliceContains(flags, "panda_render_failed") || sliceContains(flags, "vision_judge_skipped_paused") {
 			continue
 		}
 		consecutiveUpstreamInfra++
 	}
 
 	validRuns := make([]model.ProbeRun, 0, 3)
-	var latestValidCandy, latestValidPanda *model.ProbeRun
+	var latestValidCandy, latestValidPanda, latestAnyPanda *model.ProbeRun
 	for i := range recent {
 		run := &recent[i]
+		if run.Suite == "panda" && latestAnyPanda == nil {
+			latestAnyPanda = run
+		}
 		if run.Verdict != "infra_error" {
 			if run.Suite == "candy" && latestValidCandy == nil {
 				latestValidCandy = run
@@ -688,7 +747,9 @@ func (r *ProbeRunner) updateChannelRollingState(ctx context.Context, channelID u
 	}
 	if latestValidPanda != nil {
 		updates["last_panda_score"] = latestValidPanda.PandaScore
-		updates["last_panda_probed_at"] = latestValidPanda.CreatedAt
+	}
+	if latestAnyPanda != nil {
+		updates["last_panda_probed_at"] = latestAnyPanda.CreatedAt
 	}
 
 	return r.db.WithContext(ctx).Model(&model.ChannelConfig{}).Where("id = ?", channelID).Updates(updates).Error

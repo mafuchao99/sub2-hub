@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,24 +16,47 @@ import (
 	"sub2-hub/internal/model"
 )
 
+type probeScheduleGuard struct {
+	PolicyID          uint
+	ConfigFingerprint string
+	SuiteExpiresAt    map[string]time.Time
+}
+
 type probeJob struct {
-	ChannelID uint
-	Suite     string
-	Key       string
+	ChannelID      uint
+	Suites         []string
+	Attempt        int
+	PandaFallbacks []uint // optional fallback channel IDs in rotate mode if primary is live-skipped (0 upstream spend)
+	Guard          *probeScheduleGuard
+}
+
+type deferredEntry struct {
+	ChannelIDs        map[uint]bool
+	ConfigFingerprint string
+	ScheduleMode      string
+	PandaSampleMode   string
+	ExpiresAt         time.Time
 }
 
 type Scheduler struct {
-	db            *gorm.DB
-	runner        *ProbeRunner
-	syncSvc       *SyncService
-	location      *time.Location
-	workers       int
-	retentionDays int
+	db                 *gorm.DB
+	runner             *ProbeRunner
+	syncSvc            *SyncService
+	location           *time.Location
+	workers            int
+	retentionDays      int
+	retryDelay         time.Duration
+	maxInFlightRetries int
+	nowFunc            func() time.Time // defaults to time.Now; overrideable in tests for deterministic clock checks
+	onInFlightRetry    func(channelID uint, suite string, attempt int) // optional test hook
 
-	jobs   chan probeJob
-	qMu    sync.Mutex
-	queued map[string]struct{}
-	wg     sync.WaitGroup
+	jobs             chan probeJob
+	qMu              sync.Mutex
+	queued           map[string]struct{}
+	pandaAttemptedAt map[uint]time.Time
+	deferredCycle    map[string]*deferredEntry
+	lastScheduledMem map[string]time.Time // in-memory dedup guard if schedule timestamp DB write fails
+	wg               sync.WaitGroup
 }
 
 func NewScheduler(
@@ -53,14 +77,20 @@ func NewScheduler(
 		retentionDays = 30
 	}
 	return &Scheduler{
-		db:            db,
-		runner:        runner,
-		syncSvc:       syncSvc,
-		location:      location,
-		workers:       workers,
-		retentionDays: retentionDays,
-		jobs:          make(chan probeJob, 256),
-		queued:        make(map[string]struct{}),
+		db:                 db,
+		runner:             runner,
+		syncSvc:            syncSvc,
+		location:           location,
+		workers:            workers,
+		retentionDays:      retentionDays,
+		retryDelay:         20 * time.Second,
+		maxInFlightRetries: 15, // 300s total retry budget covers worst-case 150s upstream + 12s resvg + 120s vision judge
+		nowFunc:            time.Now,
+		jobs:               make(chan probeJob, 256),
+		queued:             make(map[string]struct{}),
+		pandaAttemptedAt:   make(map[uint]time.Time),
+		deferredCycle:      make(map[string]*deferredEntry),
+		lastScheduledMem:   make(map[string]time.Time),
 	}
 }
 
@@ -94,46 +124,268 @@ func (s *Scheduler) workerLoop(ctx context.Context, workerID int) {
 }
 
 func (s *Scheduler) runJobSafely(ctx context.Context, workerID int, job probeJob) {
-	defer s.releaseQueued(job.Key)
+	pending := append([]string(nil), job.Suites...)
+	defer func() {
+		if len(pending) > 0 {
+			s.releaseQueuedSuites(job.ChannelID, pending)
+		}
+	}()
 	defer func() {
 		if rec := recover(); rec != nil {
-			log.Printf("[scheduler worker-%d] recovered panic channel=%d suite=%s: %v", workerID, job.ChannelID, job.Suite, rec)
+			log.Printf("[scheduler worker-%d] recovered panic channel=%d suites=%v: %v", workerID, job.ChannelID, job.Suites, rec)
 		}
 	}()
 
-	run, err := s.runner.RunChannelProbe(ctx, job.ChannelID, job.Suite, false)
-	if err != nil {
-		if !errors.Is(err, ErrProbeInFlight) && !errors.Is(err, ErrProbeSkipped) && ctx.Err() == nil {
-			log.Printf("[scheduler worker-%d] probe channel=%d suite=%s error: %v", workerID, job.ChannelID, job.Suite, err)
+	for i, suite := range job.Suites {
+		if ctx.Err() != nil {
+			return
 		}
-		return
+		if !s.isJobStillAuthorized(ctx, job.Guard, suite) {
+			s.releaseQueuedSuites(job.ChannelID, []string{suite})
+			pending = job.Suites[i+1:]
+			continue
+		}
+		// Reset retry attempt counter per suite so candy retries never shrink panda's retry budget.
+		suiteAttempt := 0
+		if i == 0 {
+			suiteAttempt = job.Attempt
+		}
+
+		if suite == "panda" {
+			s.markPandaAttempted(job.ChannelID, s.now().UTC())
+		}
+
+		guardCheck := func(checkCtx context.Context) bool {
+			return s.isJobStillAuthorized(checkCtx, job.Guard, suite)
+		}
+		run, err := s.runner.RunChannelProbeWithGuard(ctx, job.ChannelID, suite, false, guardCheck)
+		if err != nil {
+			if errors.Is(err, ErrProbeInFlight) {
+				if suiteAttempt < s.maxInFlightRetries && ctx.Err() == nil && s.isJobStillAuthorized(ctx, job.Guard, suite) {
+					remaining := append([]string(nil), job.Suites[i:]...)
+					pending = nil // ownership transferred to retry goroutine
+					s.scheduleRetry(ctx, job.ChannelID, remaining, suiteAttempt+1, job.PandaFallbacks, job.Guard)
+					return
+				}
+				log.Printf("[scheduler worker-%d] probe channel=%d suite=%s dropped after %d in-flight retries",
+					workerID, job.ChannelID, suite, suiteAttempt)
+			} else if errors.Is(err, ErrProbeSkipped) && suite == "panda" && len(job.PandaFallbacks) > 0 && ctx.Err() == nil {
+				// Primary channel was live-skipped (0 upstream spend, e.g. cooldown); only fallback if policy schedule is still valid.
+				if s.isJobStillAuthorized(ctx, job.Guard, "panda") {
+					s.tryPandaFallbacks(ctx, workerID, job.PandaFallbacks, job.Guard)
+				}
+			} else if !errors.Is(err, ErrProbeSkipped) && ctx.Err() == nil {
+				log.Printf("[scheduler worker-%d] probe channel=%d suite=%s error: %v", workerID, job.ChannelID, suite, err)
+			}
+		} else {
+			log.Printf("[scheduler worker-%d] probe done channel=%d suite=%s model=%s verdict=%s score=%.1f reasoning=%d",
+				workerID, job.ChannelID, suite, run.RequestedModel, run.Verdict, run.TotalScore, run.ReasoningTokens)
+		}
+
+		s.releaseQueuedSuites(job.ChannelID, []string{suite})
+		pending = job.Suites[i+1:]
 	}
-	log.Printf("[scheduler worker-%d] probe done channel=%d suite=%s model=%s verdict=%s score=%.1f reasoning=%d",
-		workerID, job.ChannelID, job.Suite, run.RequestedModel, run.Verdict, run.TotalScore, run.ReasoningTokens)
 }
 
-func (s *Scheduler) releaseQueued(key string) {
+func (s *Scheduler) now() time.Time {
+	if s.nowFunc != nil {
+		return s.nowFunc()
+	}
+	return time.Now()
+}
+
+// isJobStillAuthorized verifies that a queued, retrying, or fallback scheduled job still matches
+// the live policy's enabled state, config fingerprint, active time window/fixed slot, and per-suite expiration.
+func (s *Scheduler) isJobStillAuthorized(ctx context.Context, guard *probeScheduleGuard, suite string) bool {
+	if guard == nil {
+		return true
+	}
+	suiteExp := guard.SuiteExpiresAt[suite]
+	// Fast-fail before hitting DB if already expired.
+	if !suiteExp.IsZero() && s.now().UTC().After(suiteExp) {
+		return false
+	}
+	var policy model.Sub2GroupPolicy
+	if err := s.db.WithContext(ctx).First(&policy, guard.PolicyID).Error; err != nil || !policy.Enabled {
+		return false
+	}
+	var src model.Sub2Source
+	if err := s.db.WithContext(ctx).Select("enabled").First(&src, policy.SourceID).Error; err != nil || !src.Enabled {
+		return false
+	}
+	if policyConfigFingerprint(policy) != guard.ConfigFingerprint {
+		return false
+	}
+	if suite == "panda" && !policy.EnablePandaProbe {
+		return false
+	}
+	// Re-read clock AFTER DB queries so latency during DB lookup can never slip past expiration or schedule window.
+	nowUTC := s.now().UTC()
+	if !suiteExp.IsZero() && nowUTC.After(suiteExp) {
+		return false
+	}
+	nowLocal := nowUTC.In(s.location)
+	switch policy.ScheduleMode {
+	case "interval":
+		return true
+	case "window":
+		return isWithinTimeWindow(nowLocal, policy.WindowStart, policy.WindowEnd)
+	case "fixed_times":
+		_, ok := matchingFixedTimeSlot(nowLocal, ParseStringSliceJSON(policy.FixedTimesJSON))
+		return ok
+	default:
+		return false
+	}
+}
+
+func (s *Scheduler) tryPandaFallbacks(ctx context.Context, workerID int, fallbacks []uint, guard *probeScheduleGuard) {
+	for idx, fbID := range fallbacks {
+		if ctx.Err() != nil || !s.isJobStillAuthorized(ctx, guard, "panda") {
+			return
+		}
+		// Reserve fallback panda key so concurrent ticks won't duplicate it.
+		key := fmt.Sprintf("%d:panda", fbID)
+		s.qMu.Lock()
+		if _, exists := s.queued[key]; exists {
+			s.qMu.Unlock()
+			continue
+		}
+		s.queued[key] = struct{}{}
+		s.qMu.Unlock()
+
+		stop := s.runOnePandaFallback(ctx, workerID, fbID, fallbacks[idx+1:], guard)
+		if stop {
+			return
+		}
+	}
+}
+
+// runOnePandaFallback guarantees the reserved fallback key is always released even on panic,
+// unless ownership was explicitly handed off to scheduleRetry.
+func (s *Scheduler) runOnePandaFallback(ctx context.Context, workerID int, fbID uint, remainingFallbacks []uint, guard *probeScheduleGuard) (stop bool) {
+	transferred := false
+	defer func() {
+		if !transferred {
+			s.releaseQueuedSuites(fbID, []string{"panda"})
+		}
+	}()
+
+	if !s.isJobStillAuthorized(ctx, guard, "panda") {
+		return true
+	}
+	s.markPandaAttempted(fbID, s.now().UTC())
+	guardCheck := func(checkCtx context.Context) bool {
+		return s.isJobStillAuthorized(checkCtx, guard, "panda")
+	}
+	run, err := s.runner.RunChannelProbeWithGuard(ctx, fbID, "panda", false, guardCheck)
+	if err == nil {
+		log.Printf("[scheduler worker-%d] probe done (rotate fallback) channel=%d suite=panda model=%s verdict=%s score=%.1f reasoning=%d",
+			workerID, fbID, run.RequestedModel, run.Verdict, run.TotalScore, run.ReasoningTokens)
+		return true
+	}
+	if errors.Is(err, ErrProbeInFlight) && ctx.Err() == nil && s.isJobStillAuthorized(ctx, guard, "panda") {
+		transferred = true
+		s.scheduleRetry(ctx, fbID, []string{"panda"}, 1, remainingFallbacks, guard)
+		return true
+	}
+	if errors.Is(err, ErrProbeSkipped) {
+		return false
+	}
+	if ctx.Err() == nil {
+		log.Printf("[scheduler worker-%d] probe (rotate fallback) channel=%d suite=panda error: %v", workerID, fbID, err)
+	}
+	return true
+}
+
+func (s *Scheduler) markPandaAttempted(channelID uint, ts time.Time) {
 	s.qMu.Lock()
-	delete(s.queued, key)
+	if prev, ok := s.pandaAttemptedAt[channelID]; !ok || ts.After(prev) {
+		s.pandaAttemptedAt[channelID] = ts
+	}
 	s.qMu.Unlock()
 }
 
-func (s *Scheduler) tryEnqueue(channelID uint, suite string) bool {
-	key := fmt.Sprintf("%d:%s", channelID, suite)
-	s.qMu.Lock()
-	if _, exists := s.queued[key]; exists {
-		s.qMu.Unlock()
-		return true // already queued for execution
+func (s *Scheduler) scheduleRetry(ctx context.Context, channelID uint, suites []string, attempt int, pandaFallbacks []uint, guard *probeScheduleGuard) {
+	if s.onInFlightRetry != nil && len(suites) > 0 {
+		s.onInFlightRetry(channelID, suites[0], attempt)
 	}
-	select {
-	case s.jobs <- probeJob{ChannelID: channelID, Suite: suite, Key: key}:
-		s.queued[key] = struct{}{}
+	delay := s.retryDelay
+	if delay <= 0 {
+		delay = 20 * time.Second
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+
+		select {
+		case <-ctx.Done():
+			s.releaseQueuedSuites(channelID, suites)
+			return
+		case <-timer.C:
+		}
+
+		// Wait cleanly for queue capacity or shutdown cancellation instead of dropping retries when jobs is momentarily full.
+		select {
+		case s.jobs <- probeJob{ChannelID: channelID, Suites: suites, Attempt: attempt, PandaFallbacks: pandaFallbacks, Guard: guard}:
+		case <-ctx.Done():
+			s.releaseQueuedSuites(channelID, suites)
+		}
+	}()
+}
+
+func (s *Scheduler) releaseQueuedSuites(channelID uint, suites []string) {
+	s.qMu.Lock()
+	for _, suite := range suites {
+		delete(s.queued, fmt.Sprintf("%d:%s", channelID, suite))
+	}
+	s.qMu.Unlock()
+}
+
+// tryEnqueueSuites bundles all due suites for a single channel into ONE sequential job
+// so candy and panda probes for the same upstream account never collide on the account lock.
+func (s *Scheduler) tryEnqueueSuites(channelID uint, suites []string, pandaFallbacks []uint, guard *probeScheduleGuard) (candyEnqueued bool, pandaEnqueued bool) {
+	candyWanted := sliceContains(suites, "candy")
+	pandaWanted := sliceContains(suites, "panda")
+	candyEnqueued = candyWanted
+	pandaEnqueued = pandaWanted
+
+	s.qMu.Lock()
+	toQueue := make([]string, 0, len(suites))
+	for _, suite := range suites {
+		key := fmt.Sprintf("%d:%s", channelID, suite)
+		if _, exists := s.queued[key]; !exists {
+			toQueue = append(toQueue, suite)
+		}
+	}
+	if len(toQueue) == 0 {
 		s.qMu.Unlock()
-		return true
+		return candyEnqueued, pandaEnqueued
+	}
+
+	var fbCopy []uint
+	if sliceContains(toQueue, "panda") && len(pandaFallbacks) > 0 {
+		fbCopy = append([]uint(nil), pandaFallbacks...)
+	}
+
+	select {
+	case s.jobs <- probeJob{ChannelID: channelID, Suites: toQueue, Attempt: 0, PandaFallbacks: fbCopy, Guard: guard}:
+		for _, suite := range toQueue {
+			s.queued[fmt.Sprintf("%d:%s", channelID, suite)] = struct{}{}
+		}
+		s.qMu.Unlock()
+		return candyEnqueued, pandaEnqueued
 	default:
 		s.qMu.Unlock()
-		log.Printf("[scheduler] job queue full, deferring channel=%d suite=%s", channelID, suite)
-		return false
+		log.Printf("[scheduler] job queue full, deferring channel=%d suites=%v", channelID, toQueue)
+		if sliceContains(toQueue, "candy") {
+			candyEnqueued = false
+		}
+		if sliceContains(toQueue, "panda") {
+			pandaEnqueued = false
+		}
+		return candyEnqueued, pandaEnqueued
 	}
 }
 
@@ -178,6 +430,7 @@ func (s *Scheduler) evaluateDueProbes(ctx context.Context, nowUTC time.Time) {
 		return
 	}
 	if len(sources) == 0 {
+		s.pruneInactiveDeferred(nil)
 		return
 	}
 	enabledSourceIDs := make([]uint, 0, len(sources))
@@ -192,6 +445,12 @@ func (s *Scheduler) evaluateDueProbes(ctx context.Context, nowUTC time.Time) {
 		log.Printf("[scheduler] list group policies failed: %v", err)
 		return
 	}
+	activePolicyIDs := make(map[uint]bool, len(policies))
+	for _, p := range policies {
+		activePolicyIDs[p.ID] = true
+	}
+	// Clear any deferred cycle leftovers for policies that were paused or disabled!
+	s.pruneInactiveDeferred(activePolicyIDs)
 	if len(policies) == 0 {
 		return
 	}
@@ -199,9 +458,13 @@ func (s *Scheduler) evaluateDueProbes(ctx context.Context, nowUTC time.Time) {
 	nowLocal := nowUTC.In(s.location)
 
 	for _, policy := range policies {
-		candyDue := IsCandyDue(policy, nowLocal)
-		pandaDue := IsPandaDue(policy, nowLocal)
-		if !candyDue && !pandaDue {
+		// Merge in-memory schedule timestamps to guard against duplicate billing if a previous DB timestamp write failed.
+		effectivePolicy := s.mergeInMemoryScheduleTimestamps(policy)
+		candyDue := IsCandyDue(effectivePolicy, nowLocal)
+		pandaDue := IsPandaDue(effectivePolicy, nowLocal)
+		deferredCandy, deferredCandyExp := s.getValidDeferredCycle(effectivePolicy, "candy", nowUTC, nowLocal)
+		deferredPanda, deferredPandaExp := s.getValidDeferredCycle(effectivePolicy, "panda", nowUTC, nowLocal)
+		if !candyDue && !pandaDue && len(deferredCandy) == 0 && len(deferredPanda) == 0 {
 			continue
 		}
 
@@ -212,38 +475,335 @@ func (s *Scheduler) evaluateDueProbes(ctx context.Context, nowUTC time.Time) {
 			continue
 		}
 
-		eligibleCount := 0
-		allCandyEnqueued := true
-		allPandaEnqueued := true
-
+		eligible := make([]model.ChannelConfig, 0, len(channels))
 		for _, ch := range channels {
 			if ChannelSkipReason(policy, ch) != "" {
 				continue
 			}
-			eligibleCount++
-			if candyDue && !s.tryEnqueue(ch.ID, "candy") {
-				allCandyEnqueued = false
+			eligible = append(eligible, ch)
+		}
+		if len(eligible) == 0 {
+			s.clearDeferredCycle(policy.ID, "candy")
+			s.clearDeferredCycle(policy.ID, "panda")
+			continue
+		}
+
+		candyTargets := make(map[uint]bool)
+		if candyDue {
+			for _, ch := range eligible {
+				candyTargets[ch.ID] = true
 			}
-			if pandaDue && !s.tryEnqueue(ch.ID, "panda") {
-				allPandaEnqueued = false
+		} else if len(deferredCandy) > 0 {
+			for _, ch := range eligible {
+				if deferredCandy[ch.ID] {
+					candyTargets[ch.ID] = true
+				}
 			}
 		}
 
-		// Only advance group schedule timestamp if ALL eligible channels were queued cleanly!
-		if eligibleCount == 0 {
-			continue
+		pandaTargets := make(map[uint]bool)
+		var pandaFallbacks []uint
+		if pandaDue {
+			pandaTargets, pandaFallbacks = s.selectPandaChannels(policy, eligible)
+		} else if len(deferredPanda) > 0 && policy.EnablePandaProbe {
+			for _, ch := range eligible {
+				if deferredPanda[ch.ID] {
+					pandaTargets[ch.ID] = true
+				}
+			}
 		}
+
+		candySuccess := 0
+		pandaSuccess := 0
+		candyFailed := make(map[uint]bool)
+		pandaFailed := make(map[uint]bool)
+
+		suiteExpires := make(map[string]time.Time, 2)
+		if candyDue {
+			suiteExpires["candy"] = computeScheduleExpiration(policy, "candy", nowUTC, nowLocal)
+		} else if len(deferredCandy) > 0 {
+			suiteExpires["candy"] = deferredCandyExp
+		}
+		if pandaDue {
+			suiteExpires["panda"] = computeScheduleExpiration(policy, "panda", nowUTC, nowLocal)
+		} else if len(deferredPanda) > 0 {
+			suiteExpires["panda"] = deferredPandaExp
+		}
+
+		jobGuard := &probeScheduleGuard{
+			PolicyID:          policy.ID,
+			ConfigFingerprint: policyConfigFingerprint(policy),
+			SuiteExpiresAt:    suiteExpires,
+		}
+
+		for _, ch := range eligible {
+			suites := make([]string, 0, 2)
+			wantCandy := candyTargets[ch.ID]
+			wantPanda := pandaTargets[ch.ID]
+			if wantCandy {
+				suites = append(suites, "candy")
+			}
+			if wantPanda {
+				suites = append(suites, "panda")
+			}
+			if len(suites) == 0 {
+				continue
+			}
+			var fb []uint
+			if wantPanda && len(pandaFallbacks) > 0 {
+				fb = pandaFallbacks
+			}
+			cOK, pOK := s.tryEnqueueSuites(ch.ID, suites, fb, jobGuard)
+			if wantCandy {
+				if cOK {
+					candySuccess++
+				} else {
+					candyFailed[ch.ID] = true
+				}
+			}
+			if wantPanda {
+				if pOK {
+					pandaSuccess++
+					s.markPandaAttempted(ch.ID, nowUTC)
+				} else {
+					pandaFailed[ch.ID] = true
+				}
+			}
+		}
+
 		updates := map[string]any{}
-		if candyDue && allCandyEnqueued {
-			updates["last_candy_scheduled_at"] = nowUTC
+		if candyDue {
+			if candySuccess > 0 {
+				updates["last_candy_scheduled_at"] = nowUTC
+				s.recordInMemoryScheduleTimestamp(policy.ID, "candy", nowUTC)
+				s.setDeferredCycle(policy, "candy", candyFailed, nowUTC, nowLocal)
+			}
+		} else if len(deferredCandy) > 0 {
+			s.setDeferredCycle(policy, "candy", candyFailed, nowUTC, nowLocal)
 		}
-		if pandaDue && allPandaEnqueued {
-			updates["last_panda_scheduled_at"] = nowUTC
+
+		if pandaDue {
+			if pandaSuccess > 0 {
+				updates["last_panda_scheduled_at"] = nowUTC
+				s.recordInMemoryScheduleTimestamp(policy.ID, "panda", nowUTC)
+				s.setDeferredCycle(policy, "panda", pandaFailed, nowUTC, nowLocal)
+			}
+		} else if len(deferredPanda) > 0 {
+			s.setDeferredCycle(policy, "panda", pandaFailed, nowUTC, nowLocal)
 		}
+
 		if len(updates) > 0 {
-			_ = s.db.WithContext(ctx).Model(&model.Sub2GroupPolicy{}).Where("id = ?", policy.ID).Updates(updates).Error
+			if err := s.db.WithContext(ctx).Model(&model.Sub2GroupPolicy{}).Where("id = ?", policy.ID).Updates(updates).Error; err != nil {
+				log.Printf("[scheduler] update policy=%d schedule timestamps failed (in-memory dedup guard active): %v", policy.ID, err)
+			}
 		}
 	}
+}
+
+func (s *Scheduler) mergeInMemoryScheduleTimestamps(policy model.Sub2GroupPolicy) model.Sub2GroupPolicy {
+	s.qMu.Lock()
+	defer s.qMu.Unlock()
+	if ts, ok := s.lastScheduledMem[fmt.Sprintf("%d:candy", policy.ID)]; ok {
+		if policy.LastCandyScheduledAt == nil || ts.After(*policy.LastCandyScheduledAt) {
+			cp := ts
+			policy.LastCandyScheduledAt = &cp
+		}
+	}
+	if ts, ok := s.lastScheduledMem[fmt.Sprintf("%d:panda", policy.ID)]; ok {
+		if policy.LastPandaScheduledAt == nil || ts.After(*policy.LastPandaScheduledAt) {
+			cp := ts
+			policy.LastPandaScheduledAt = &cp
+		}
+	}
+	return policy
+}
+
+func (s *Scheduler) recordInMemoryScheduleTimestamp(policyID uint, suite string, ts time.Time) {
+	key := fmt.Sprintf("%d:%s", policyID, suite)
+	s.qMu.Lock()
+	if prev, ok := s.lastScheduledMem[key]; !ok || ts.After(prev) {
+		s.lastScheduledMem[key] = ts
+	}
+	s.qMu.Unlock()
+}
+
+func (s *Scheduler) pruneInactiveDeferred(activePolicyIDs map[uint]bool) {
+	s.qMu.Lock()
+	defer s.qMu.Unlock()
+	for key := range s.deferredCycle {
+		parts := strings.SplitN(key, ":", 2)
+		if len(parts) != 2 {
+			delete(s.deferredCycle, key)
+			continue
+		}
+		pid, err := strconv.ParseUint(parts[0], 10, 64)
+		if err != nil || !activePolicyIDs[uint(pid)] {
+			delete(s.deferredCycle, key)
+		}
+	}
+}
+
+func policyConfigFingerprint(p model.Sub2GroupPolicy) string {
+	return fmt.Sprintf("%s|%d|%s|%s|%s|%t|%d|%s|%s|%s|%s|%d|%s|%t|%t|%s",
+		p.ScheduleMode,
+		p.IntervalMinutes,
+		p.WindowStart,
+		p.WindowEnd,
+		p.FixedTimesJSON,
+		p.EnablePandaProbe,
+		p.PandaIntervalMinutes,
+		NormalizePandaSampleMode(p.PandaSampleMode),
+		p.PandaCustomTheme,
+		p.TargetModel,
+		p.APIMode,
+		p.MinReasoningTokens,
+		p.ReasoningEffort,
+		p.OnlyAPIKey,
+		p.OnlySchedulable,
+		p.ExcludeKeywordsJSON,
+	)
+}
+
+func computeScheduleExpiration(policy model.Sub2GroupPolicy, suite string, nowUTC, nowLocal time.Time) time.Time {
+	if policy.ScheduleMode == "fixed_times" {
+		if slot, ok := matchingFixedTimeSlot(nowLocal, ParseStringSliceJSON(policy.FixedTimesJSON)); ok {
+			return slot.Add(3 * time.Minute).UTC()
+		}
+		return nowUTC // no matching slot -> already expired
+	}
+	expiresAt := nowUTC.Add(10 * time.Minute)
+	mins := policy.IntervalMinutes
+	if suite == "panda" {
+		mins = policy.PandaIntervalMinutes
+	}
+	if mins > 0 {
+		if d := time.Duration(mins) * time.Minute; d < 10*time.Minute {
+			expiresAt = nowUTC.Add(d)
+		}
+	}
+	return expiresAt
+}
+
+func (s *Scheduler) getValidDeferredCycle(policy model.Sub2GroupPolicy, suite string, nowUTC, nowLocal time.Time) (map[uint]bool, time.Time) {
+	key := fmt.Sprintf("%d:%s", policy.ID, suite)
+	s.qMu.Lock()
+	defer s.qMu.Unlock()
+	entry, ok := s.deferredCycle[key]
+	if !ok || entry == nil || len(entry.ChannelIDs) == 0 {
+		return nil, time.Time{}
+	}
+
+	fixedSlotOK := true
+	if policy.ScheduleMode == "fixed_times" {
+		_, fixedSlotOK = matchingFixedTimeSlot(nowLocal, ParseStringSliceJSON(policy.FixedTimesJSON))
+	}
+
+	// Invalidate deferred leftovers if policy config changed, expired, mode invalid, panda disabled, or outside active window/slot.
+	invalid := policyConfigFingerprint(policy) != entry.ConfigFingerprint ||
+		policy.ScheduleMode != entry.ScheduleMode ||
+		nowUTC.After(entry.ExpiresAt) ||
+		(policy.ScheduleMode != "interval" && policy.ScheduleMode != "window" && policy.ScheduleMode != "fixed_times") ||
+		(policy.ScheduleMode == "window" && !isWithinTimeWindow(nowLocal, policy.WindowStart, policy.WindowEnd)) ||
+		!fixedSlotOK ||
+		(suite == "panda" && (!policy.EnablePandaProbe || NormalizePandaSampleMode(policy.PandaSampleMode) != entry.PandaSampleMode))
+
+	if invalid {
+		delete(s.deferredCycle, key)
+		return nil, time.Time{}
+	}
+
+	cp := make(map[uint]bool, len(entry.ChannelIDs))
+	for k, v := range entry.ChannelIDs {
+		cp[k] = v
+	}
+	return cp, entry.ExpiresAt
+}
+
+func (s *Scheduler) clearDeferredCycle(policyID uint, suite string) {
+	key := fmt.Sprintf("%d:%s", policyID, suite)
+	s.qMu.Lock()
+	delete(s.deferredCycle, key)
+	s.qMu.Unlock()
+}
+
+func (s *Scheduler) setDeferredCycle(policy model.Sub2GroupPolicy, suite string, ids map[uint]bool, nowUTC, nowLocal time.Time) {
+	key := fmt.Sprintf("%d:%s", policy.ID, suite)
+	fp := policyConfigFingerprint(policy)
+	s.qMu.Lock()
+	if len(ids) == 0 {
+		delete(s.deferredCycle, key)
+		s.qMu.Unlock()
+		return
+	}
+	// Preserve existing expiration if draining an in-progress deferred cycle, else bound tightly to schedule window/slot.
+	expiresAt := computeScheduleExpiration(policy, suite, nowUTC, nowLocal)
+	if existing, ok := s.deferredCycle[key]; ok && existing != nil && existing.ConfigFingerprint == fp {
+		expiresAt = existing.ExpiresAt
+	}
+	s.deferredCycle[key] = &deferredEntry{
+		ChannelIDs:        ids,
+		ConfigFingerprint: fp,
+		ScheduleMode:      policy.ScheduleMode,
+		PandaSampleMode:   NormalizePandaSampleMode(policy.PandaSampleMode),
+		ExpiresAt:         expiresAt,
+	}
+	s.qMu.Unlock()
+}
+
+func (s *Scheduler) selectPandaChannels(policy model.Sub2GroupPolicy, eligible []model.ChannelConfig) (map[uint]bool, []uint) {
+	targets := make(map[uint]bool, len(eligible))
+	if NormalizePandaSampleMode(policy.PandaSampleMode) == "all" {
+		for _, ch := range eligible {
+			targets[ch.ID] = true
+		}
+		return targets, nil
+	}
+
+	s.qMu.Lock()
+	attemptedSnap := make(map[uint]time.Time, len(eligible))
+	for _, ch := range eligible {
+		if ts, ok := s.pandaAttemptedAt[ch.ID]; ok {
+			attemptedSnap[ch.ID] = ts
+		}
+	}
+	s.qMu.Unlock()
+
+	effectiveTime := func(ch model.ChannelConfig) *time.Time {
+		var best *time.Time
+		if ch.LastPandaProbedAt != nil {
+			t := *ch.LastPandaProbedAt
+			best = &t
+		}
+		if ts, ok := attemptedSnap[ch.ID]; ok {
+			if best == nil || ts.After(*best) {
+				t := ts
+				best = &t
+			}
+		}
+		return best
+	}
+
+	sorted := append([]model.ChannelConfig(nil), eligible...)
+	sort.Slice(sorted, func(i, j int) bool {
+		ti, tj := effectiveTime(sorted[i]), effectiveTime(sorted[j])
+		switch {
+		case ti == nil && tj != nil:
+			return true
+		case ti != nil && tj == nil:
+			return false
+		case ti != nil && tj != nil && !ti.Equal(*tj):
+			return ti.Before(*tj)
+		default:
+			return sorted[i].ID < sorted[j].ID
+		}
+	})
+
+	targets[sorted[0].ID] = true
+	fallbacks := make([]uint, 0, len(sorted)-1)
+	for _, ch := range sorted[1:] {
+		fallbacks = append(fallbacks, ch.ID)
+	}
+	return targets, fallbacks
 }
 
 func (s *Scheduler) syncEnabledSources(ctx context.Context) {
@@ -310,19 +870,11 @@ func IsCandyDue(policy model.Sub2GroupPolicy, nowLocal time.Time) bool {
 		return nowLocal.Sub(policy.LastCandyScheduledAt.In(nowLocal.Location())) >= interval
 
 	case "fixed_times":
-		times := ParseStringSliceJSON(policy.FixedTimesJSON)
-		for _, hhmm := range times {
-			slot, ok := parseTodaySlot(nowLocal, hhmm)
-			if !ok {
-				continue
-			}
-			if !nowLocal.Before(slot) && nowLocal.Sub(slot) < 3*time.Minute {
-				if policy.LastCandyScheduledAt == nil || policy.LastCandyScheduledAt.In(nowLocal.Location()).Before(slot) {
-					return true
-				}
-			}
+		slot, ok := matchingFixedTimeSlot(nowLocal, ParseStringSliceJSON(policy.FixedTimesJSON))
+		if !ok {
+			return false
 		}
-		return false
+		return policy.LastCandyScheduledAt == nil || policy.LastCandyScheduledAt.In(nowLocal.Location()).Before(slot)
 
 	default:
 		return false
@@ -333,17 +885,64 @@ func IsPandaDue(policy model.Sub2GroupPolicy, nowLocal time.Time) bool {
 	if !policy.EnablePandaProbe {
 		return false
 	}
-	if policy.ScheduleMode == "window" && !isWithinTimeWindow(nowLocal, policy.WindowStart, policy.WindowEnd) {
-		return false
-	}
 	interval := time.Duration(policy.PandaIntervalMinutes) * time.Minute
 	if interval < 30*time.Minute {
 		interval = 30 * time.Minute
 	}
-	if policy.LastPandaScheduledAt == nil {
-		return true
+
+	switch policy.ScheduleMode {
+	case "interval":
+		if policy.LastPandaScheduledAt == nil {
+			return true
+		}
+		return nowLocal.Sub(policy.LastPandaScheduledAt.In(nowLocal.Location())) >= interval
+
+	case "window":
+		if !isWithinTimeWindow(nowLocal, policy.WindowStart, policy.WindowEnd) {
+			return false
+		}
+		if policy.LastPandaScheduledAt == nil {
+			return true
+		}
+		return nowLocal.Sub(policy.LastPandaScheduledAt.In(nowLocal.Location())) >= interval
+
+	case "fixed_times":
+		slot, ok := matchingFixedTimeSlot(nowLocal, ParseStringSliceJSON(policy.FixedTimesJSON))
+		if !ok {
+			return false
+		}
+		if policy.LastPandaScheduledAt == nil {
+			return true
+		}
+		lastLocal := policy.LastPandaScheduledAt.In(nowLocal.Location())
+		return lastLocal.Before(slot) && nowLocal.Sub(lastLocal) >= interval
+
+	default:
+		return false
 	}
-	return nowLocal.Sub(policy.LastPandaScheduledAt.In(nowLocal.Location())) >= interval
+}
+
+// matchingFixedTimeSlot checks both today and yesterday slots so overnight schedules (e.g. 23:59 at 00:00:30)
+// keep their full 3-minute grace window across midnight.
+func matchingFixedTimeSlot(nowLocal time.Time, fixedTimes []string) (time.Time, bool) {
+	yesterday := nowLocal.AddDate(0, 0, -1)
+	var matched time.Time
+	found := false
+	for _, hhmm := range fixedTimes {
+		for _, day := range []time.Time{yesterday, nowLocal} {
+			slot, ok := parseDaySlot(day, hhmm)
+			if !ok {
+				continue
+			}
+			if !nowLocal.Before(slot) && nowLocal.Sub(slot) < 3*time.Minute {
+				if !found || slot.After(matched) {
+					matched = slot
+					found = true
+				}
+			}
+		}
+	}
+	return matched, found
 }
 
 // isWithinTimeWindow fails CLOSED (returns false) on invalid HH:MM strings so misconfiguration never causes 24/7 spend.
@@ -365,12 +964,12 @@ func ValidateHHMM(hhmm string) bool {
 	return ok
 }
 
-func parseTodaySlot(now time.Time, hhmm string) (time.Time, bool) {
+func parseDaySlot(day time.Time, hhmm string) (time.Time, bool) {
 	mins, ok := parseHHMMMinutes(hhmm)
 	if !ok {
 		return time.Time{}, false
 	}
-	return time.Date(now.Year(), now.Month(), now.Day(), mins/60, mins%60, 0, 0, now.Location()), true
+	return time.Date(day.Year(), day.Month(), day.Day(), mins/60, mins%60, 0, 0, day.Location()), true
 }
 
 func parseHHMMMinutes(hhmm string) (int, bool) {

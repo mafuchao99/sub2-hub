@@ -51,7 +51,7 @@ async function requestJson<T>(
 }
 
 export const hubApi = {
-  getPublicLines(embedToken?: string) {
+  getPublicLines(embedToken?: string, signal?: AbortSignal) {
     const headers: Record<string, string> = {}
     if (embedToken) {
       headers['X-Embed-Token'] = embedToken
@@ -59,6 +59,7 @@ export const hubApi = {
     return requestJson<{ lines: unknown[] }>('/api/public/lines', {
       method: 'GET',
       headers,
+      signal,
     })
   },
 
@@ -130,7 +131,8 @@ export const hubApi = {
   triggerChannelProbe(
     token: string,
     id: number,
-    suite: 'candy' | 'panda'
+    suite: 'candy' | 'panda',
+    force = true
   ) {
     return requestJson<{
       runUid: string
@@ -142,7 +144,27 @@ export const hubApi = {
       errorMessage?: string
     }>(
       `/api/admin/channels/${id}/probe`,
-      { method: 'POST', body: JSON.stringify({ suite }) },
+      { method: 'POST', body: JSON.stringify({ suite, force }) },
+      token
+    )
+  },
+
+  issueEmbedToken(token: string, ttlSeconds = 600, signal?: AbortSignal) {
+    return requestJson<{ embedToken: string; expiresAt: number }>(
+      '/api/admin/embed-token',
+      {
+        method: 'POST',
+        body: JSON.stringify({ role: 'admin_preview', ttlSeconds }),
+        signal,
+      },
+      token
+    )
+  },
+
+  getRunArtwork(token: string, runUid: string, signal?: AbortSignal) {
+    return requestJson<import('@/types/monitor').RunArtworkDTO>(
+      `/api/admin/runs/${encodeURIComponent(runUid)}/artwork`,
+      { method: 'GET', signal },
       token
     )
   },

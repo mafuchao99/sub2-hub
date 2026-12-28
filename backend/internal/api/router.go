@@ -48,6 +48,7 @@ func NewRouter(
 		admin.PATCH("/virtual-lines/:id", adminHandler.PatchVirtualLine)
 		admin.GET("/vision-judge", adminHandler.GetVisionJudge)
 		admin.PUT("/vision-judge", adminHandler.UpdateVisionJudge)
+		admin.GET("/runs/:uid/artwork", adminHandler.GetRunArtwork)
 		admin.POST("/embed-token", adminHandler.IssueEmbedToken)
 	}
 

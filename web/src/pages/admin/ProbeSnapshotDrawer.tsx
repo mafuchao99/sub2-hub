@@ -3,17 +3,25 @@ import {
   Brain,
   Candy,
   CheckCircle2,
+  Code2,
+  Loader2,
   Palette,
   X,
   XCircle,
 } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { PandaArtworkCanvas } from '@/components/panda/PandaArtworkCanvas'
 import { ScorePill, StatusBadge } from '@/components/ui/status-badge'
 import { cn, formatDateTime } from '@/lib/utils'
-import type { ProbeRunRecord } from '@/types/monitor'
+import type { ProbeRunRecord, RunArtworkDTO } from '@/types/monitor'
 
 interface ProbeSnapshotDrawerProps {
   run: ProbeRunRecord | null
   onClose: () => void
+  onFetchArtwork?: (
+    runUid: string,
+    signal?: AbortSignal
+  ) => Promise<RunArtworkDTO | null>
 }
 
 const RED_FLAG_LABELS: Record<string, string> = {
@@ -33,23 +41,72 @@ const RED_FLAG_LABELS: Record<string, string> = {
   vision_judge_error: '独立视觉裁判调用异常',
 }
 
-export function ProbeSnapshotDrawer({ run, onClose }: ProbeSnapshotDrawerProps) {
+export function ProbeSnapshotDrawer({
+  run,
+  onClose,
+  onFetchArtwork,
+}: ProbeSnapshotDrawerProps) {
+  const [artwork, setArtwork] = useState<RunArtworkDTO | null>(null)
+  const [artworkLoading, setArtworkLoading] = useState(false)
+  const [artworkError, setArtworkError] = useState('')
+  const [showSvgCode, setShowSvgCode] = useState(false)
+  const artworkCacheRef = useRef<Map<string, RunArtworkDTO>>(new Map())
+
+  useEffect(() => {
+    setArtworkError('')
+    setShowSvgCode(false)
+    if (!run || run.suite !== 'panda' || !onFetchArtwork) {
+      setArtwork(null)
+      setArtworkLoading(false)
+      return
+    }
+    if (run.hasArtwork === false) {
+      setArtwork(null)
+      setArtworkLoading(false)
+      return
+    }
+
+    const cached = artworkCacheRef.current.get(run.id)
+    if (cached) {
+      setArtwork(cached)
+      setArtworkLoading(false)
+      return
+    }
+
+    setArtwork(null)
+    const controller = new AbortController()
+    setArtworkLoading(true)
+    onFetchArtwork(run.id, controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          if (res) {
+            artworkCacheRef.current.set(run.id, res)
+          }
+          setArtwork(res)
+        }
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          setArtworkError(
+            err instanceof Error ? err.message : '加载 SVG 作品失败'
+          )
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setArtworkLoading(false)
+        }
+      })
+
+    return () => {
+      controller.abort()
+    }
+  }, [run?.id, run?.suite, run?.hasArtwork, onFetchArtwork])
+
   if (!run) return null
 
   const isPanda = run.suite === 'panda'
-  const pandaSnap = (run as unknown as {
-    pandaSnapshot?: {
-      seed?: string
-      sceneTitle?: string
-      requiredProps?: string
-      elementsCount?: number
-      judgeUsed?: boolean
-      judgeModel?: string
-      judgeReason?: string
-      note?: string
-      checks?: { label: string; passed: boolean; detail: string }[]
-    }
-  }).pandaSnapshot
+  const pandaSnap = run.pandaSnapshot
 
   return (
     <div className='fixed inset-0 z-50 flex justify-end'>
@@ -222,35 +279,85 @@ export function ProbeSnapshotDrawer({ run, onClose }: ProbeSnapshotDrawerProps) 
           )}
 
           {/* 熊猫 SVG + 视觉裁判快照 */}
-          {isPanda && pandaSnap && (
-            <div className='rounded-xl border p-4 space-y-3'>
+          {isPanda && (
+            <div className='rounded-xl border p-4 space-y-3.5'>
               <div className='flex items-center justify-between'>
                 <div className='flex items-center gap-2 text-sm font-semibold'>
                   <Palette className='h-4 w-4 text-indigo-500' />
                   熊猫动态 SVG 创作与视觉裁判快照
-                  {pandaSnap.seed && (
+                  {pandaSnap?.seed && (
                     <span className='bg-muted-surface text-muted-copy rounded px-1.5 py-0.5 font-mono text-[11px] font-normal'>
                       {pandaSnap.seed}
                     </span>
                   )}
                 </div>
                 <span className='text-muted-copy text-xs'>
-                  {pandaSnap.judgeUsed
+                  {pandaSnap?.judgeUsed
                     ? `裁判：${pandaSnap.judgeModel}`
                     : '仅结构核验'}
                 </span>
               </div>
 
-              {pandaSnap.requiredProps && (
-                <div className='bg-muted-surface/60 rounded-lg border px-3 py-2 text-xs'>
-                  <span className='text-muted-copy'>随机防作弊命题：</span>
-                  <span className='font-medium'>{pandaSnap.requiredProps}</span>
+              {artworkLoading ? (
+                <div className='bg-muted-surface/40 text-muted-copy flex items-center justify-center gap-2 rounded-xl border py-10 text-xs'>
+                  <Loader2 className='h-4 w-4 animate-spin text-indigo-500' />
+                  正在加载安全清洗后的 SVG 作品画布...
+                </div>
+              ) : artwork?.sanitizedSvg ? (
+                <div className='space-y-2.5'>
+                  <PandaArtworkCanvas
+                    title={artwork.title || pandaSnap?.sceneTitle || '熊猫创作'}
+                    subtitle={
+                      artwork.subtitle || pandaSnap?.sceneSubtitle || ''
+                    }
+                    sanitizedSvg={artwork.sanitizedSvg}
+                    interactive={false}
+                  />
+                  <div className='flex items-center justify-between text-[11px]'>
+                    <span className='text-muted-copy'>
+                      矢量图元：{artwork.svgElementsCount} 个 · 隔离沙箱渲染（sandbox=&quot;&quot;）
+                    </span>
+                    <button
+                      type='button'
+                      onClick={() => setShowSvgCode((v) => !v)}
+                      className='hover:bg-muted-surface inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium'
+                    >
+                      <Code2 className='h-3 w-3 text-indigo-500' />
+                      {showSvgCode ? '收起 SVG 源码' : '展开 SVG 源码'}
+                    </button>
+                  </div>
+                  {showSvgCode && (
+                    <pre className='bg-muted-surface/70 max-h-56 overflow-auto rounded-lg border p-3 font-mono text-[11px] leading-relaxed'>
+                      {artwork.sanitizedSvg}
+                    </pre>
+                  )}
+                </div>
+              ) : artworkError ? (
+                <div className='rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2.5 text-xs text-amber-700 dark:text-amber-300'>
+                  暂无法加载 SVG 作品：{artworkError}
+                </div>
+              ) : (
+                <div className='bg-muted-surface/40 text-muted-copy rounded-lg border px-3 py-2.5 text-xs'>
+                  本次创作未保存可渲染的 SVG 作品（可能因上游请求失败、XML 校验未通过或图元不足被拦截）。
                 </div>
               )}
 
-              {pandaSnap.checks && pandaSnap.checks.length > 0 && (
+              {(artwork?.requiredProps || pandaSnap?.requiredProps) && (
+                <div className='bg-muted-surface/60 rounded-lg border px-3 py-2 text-xs'>
+                  <span className='text-muted-copy'>随机防作弊命题：</span>
+                  <span className='font-medium'>
+                    {artwork?.requiredProps || pandaSnap?.requiredProps}
+                  </span>
+                </div>
+              )}
+
+              {((artwork?.checks && artwork.checks.length > 0) ||
+                (pandaSnap?.checks && pandaSnap.checks.length > 0)) && (
                 <div className='space-y-2'>
-                  {pandaSnap.checks.map((ck) => (
+                  {(artwork?.checks?.length
+                    ? artwork.checks
+                    : (pandaSnap?.checks ?? [])
+                  ).map((ck) => (
                     <div
                       key={ck.label}
                       className='bg-muted-surface/50 flex items-start gap-2 rounded-lg border px-3 py-2 text-xs'
@@ -271,7 +378,7 @@ export function ProbeSnapshotDrawer({ run, onClose }: ProbeSnapshotDrawerProps) 
                 </div>
               )}
 
-              {pandaSnap.note && (
+              {pandaSnap?.note && (
                 <p className='text-muted-copy text-xs'>{pandaSnap.note}</p>
               )}
             </div>

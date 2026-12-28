@@ -799,8 +799,91 @@ export function getChannelSkipReason(
 
 export function generateSimulatedChannelProbe(
   group: Sub2Group,
-  channel: UpstreamChannel
+  channel: UpstreamChannel,
+  suite: 'candy' | 'panda' = 'candy'
 ): ProbeRunRecord {
+  if (suite === 'panda') {
+    const isDegraded = channel.lastStatus === 'suspected_degraded'
+    const seed = `panda-${Math.random().toString(16).slice(2, 8)}`
+    const totalScore = isDegraded ? 52.0 : 96.4
+    return {
+      id: `run-panda-${Date.now()}-${channel.id}`,
+      channelId: channel.id,
+      sub2AccountId: channel.sub2AccountId,
+      channelName: channel.name,
+      sub2GroupId: group.sub2GroupId,
+      groupName: group.groupName,
+      baseUrl: channel.baseUrl,
+      suite: 'panda',
+      hasArtwork: false,
+      model: group.probeConfig.targetModel,
+      responseModel: isDegraded
+        ? 'gpt-5-mini-2026-08-07'
+        : `${group.probeConfig.targetModel}-verified`,
+      apiMode: group.probeConfig.apiMode,
+      reasoningEffort: group.probeConfig.reasoningEffort,
+      verdict: isDegraded ? 'degraded' : 'pass',
+      totalScore,
+      breakdown: isDegraded
+        ? { meta: 20, logic: 0, panda: 52, tool: 0 }
+        : { meta: 100, logic: 0, panda: 95, tool: 0 },
+      reasoningTokens: isDegraded ? 0 : 480,
+      inputTokens: 420,
+      outputTokens: isDegraded ? 210 : 1820,
+      ttftMs: isDegraded ? 480 : 1240,
+      totalMs: isDegraded ? 1620 : 6120,
+      httpStatus: 200,
+      redFlags: isDegraded
+        ? ['reasoning_tokens_zero', 'panda_visual_failed']
+        : [],
+      createdAt: new Date().toISOString(),
+      candySnapshot: {
+        seed: '',
+        prompt: '',
+        expectedJson: {},
+        actualJson: null,
+        matched: false,
+        note: '',
+      },
+      toolSnapshot: {
+        scenario: '',
+        expectedTool: '',
+        expectedArgs: {},
+        actualTool: null,
+        actualArgs: null,
+        matched: false,
+        note: '',
+      },
+      pandaSnapshot: {
+        seed,
+        sceneTitle: '林风，慢慢骑。',
+        requiredProps: '演示模式随机命题 · 红围巾 · 翠绿竹笋',
+        elementsCount: isDegraded ? 8 : 34,
+        judgeUsed: true,
+        judgeModel: 'gpt-4.1-mini',
+        judgeReason: isDegraded
+          ? '构图残缺且未识别到随机配饰。'
+          : '大熊猫骑行姿态自然，红围巾与竹笋清晰可辨。',
+        checks: [
+          {
+            label: 'SVG 语法与安全白名单校验',
+            passed: !isDegraded,
+            detail: isDegraded
+              ? '演示模式：图元过少'
+              : '演示模式：34 个矢量图元通过白名单校验',
+          },
+          {
+            label: '独立视觉裁判核验（gpt-4.1-mini）',
+            passed: !isDegraded,
+            detail: isDegraded
+              ? '视觉评分 42 分 · 未通过'
+              : '视觉评分 95 分 · 主角:✓ 场景:✓ 配饰:✓ 道具:✓',
+          },
+        ],
+      },
+    }
+  }
+
   const names = [
     ['林默', '苏晴', '顾远', 'lin', 'su', 'gu'],
     ['陈安', '周宁', '陆川', 'chen', 'zhou', 'lu'],

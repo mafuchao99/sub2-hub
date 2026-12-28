@@ -86,6 +86,7 @@ func (s *SyncService) SyncSource(ctx context.Context, sourceID uint) (*SyncResul
 					FixedTimesJSON:       `["09:00","14:00","20:00"]`,
 					EnablePandaProbe:     true,
 					PandaIntervalMinutes: 120,
+					PandaSampleMode:      "rotate",
 					PandaCustomTheme:     "大熊猫",
 					OnlyAPIKey:           true,
 					OnlySchedulable:      true,
@@ -225,6 +226,14 @@ func ChannelSkipReason(policy model.Sub2GroupPolicy, ch model.ChannelConfig) str
 		}
 	}
 	return ""
+}
+
+// NormalizePandaSampleMode returns "all" or defaults safely to "rotate".
+func NormalizePandaSampleMode(mode string) string {
+	if strings.EqualFold(strings.TrimSpace(mode), "all") {
+		return "all"
+	}
+	return "rotate"
 }
 
 func ParseStringSliceJSON(raw string) []string {

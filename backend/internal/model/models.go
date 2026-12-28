@@ -40,7 +40,8 @@ type Sub2GroupPolicy struct {
 	FixedTimesJSON         string     `gorm:"type:text;not null" json:"-"`               // JSON []string e.g. ["09:00","14:00","20:00"]
 	EnablePandaProbe       bool       `gorm:"not null" json:"enable_panda_probe"`
 	PandaIntervalMinutes   int        `gorm:"not null" json:"panda_interval_minutes"`
-	PandaCustomTheme       string     `gorm:"size:120" json:"panda_custom_theme"`        // optional custom theme override, default "熊猫"
+	PandaSampleMode        string     `gorm:"size:16;not null;default:'rotate'" json:"panda_sample_mode"` // "rotate" | "all"
+	PandaCustomTheme       string     `gorm:"size:120" json:"panda_custom_theme"`                         // optional custom theme override, default "大熊猫"
 	OnlyAPIKey             bool       `gorm:"not null" json:"only_api_key"`
 	OnlySchedulable        bool       `gorm:"not null" json:"only_schedulable"`
 	NewChannelPolicy       string     `gorm:"size:16;not null" json:"new_channel_policy"` // "manual" | "auto"
@@ -109,6 +110,7 @@ type VirtualLine struct {
 type VirtualLineBinding struct {
 	ID              uint      `gorm:"primaryKey" json:"id"`
 	VirtualLineID   uint      `gorm:"uniqueIndex:idx_vl_group;not null" json:"virtual_line_id"`
+	PolicyID        uint      `gorm:"index;not null;default:0" json:"policy_id"`
 	Sub2GroupID     int64     `gorm:"uniqueIndex:idx_vl_group;not null" json:"sub2_group_id"`
 	Weight          int       `gorm:"not null" json:"weight"`
 	IncludeInPublic bool      `gorm:"not null" json:"include_in_public"`

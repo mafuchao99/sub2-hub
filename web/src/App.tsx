@@ -1231,7 +1231,7 @@ export function App() {
             </div>
           </div>
         </header>
-      ) : (
+      ) : !initialEmbedded ? (
         <div className='fixed right-4 bottom-4 z-40 flex items-center gap-1.5'>
           <button
             type='button'
@@ -1245,18 +1245,16 @@ export function App() {
               <Moon className='h-4 w-4 text-slate-600' />
             )}
           </button>
-          {!initialEmbedded && (
-            <button
-              type='button'
-              onClick={() => setSimulateEmbedded(false)}
-              className='bg-card-surface hover:bg-muted-surface inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium shadow-md'
-            >
-              <Minimize2 className='h-3.5 w-3.5' />
-              退出纯净嵌入预览
-            </button>
-          )}
+          <button
+            type='button'
+            onClick={() => setSimulateEmbedded(false)}
+            className='bg-card-surface hover:bg-muted-surface inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium shadow-md'
+          >
+            <Minimize2 className='h-3.5 w-3.5' />
+            退出纯净嵌入预览
+          </button>
         </div>
-      )}
+      ) : null}
 
       {adminLoadError && viewMode === 'admin' && adminToken && !adminAuthError && (
         <div className='mx-auto max-w-[1400px] px-4 pt-3 lg:px-6'>

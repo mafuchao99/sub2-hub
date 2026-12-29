@@ -11,6 +11,7 @@ import {
   Palette,
   RefreshCw,
   Server,
+  ShieldCheck,
   Sparkles,
   Trash2,
 } from 'lucide-react'
@@ -26,6 +27,7 @@ import type {
   RunArtworkDTO,
   SVGPromptSelectionMode,
   SVGPromptsOverviewDTO,
+  SVGReviewsResponseDTO,
   Sub2Group,
   Sub2SourceConfig,
   VirtualLineConfig,
@@ -35,12 +37,14 @@ import { GroupsManagementPanel } from './GroupsManagementPanel'
 import { ProbeConfigModal } from './ProbeConfigModal'
 import { ProbeSnapshotDrawer } from './ProbeSnapshotDrawer'
 import { SvgPromptsPanel } from './SvgPromptsPanel'
+import { SvgReviewPanel } from './SvgReviewPanel'
 import { VirtualLinesPanel } from './VirtualLinesPanel'
 
 type AdminTab =
   | 'groups'
   | 'virtual-lines'
   | 'svg-prompts'
+  | 'svg-reviews'
   | 'runs'
   | 'sources'
   | 'error-logs'
@@ -53,6 +57,7 @@ interface AdminConsolePageProps {
   sources: Sub2SourceConfig[]
   visionJudge: VisionJudgeConfigDTO
   svgPrompts: SVGPromptsOverviewDTO
+  pendingSvgReviewCount: number
   errorLogs: MockSub2ErrorLog[]
   probingJobs: Record<number, ActiveManualProbeJob>
   isLiveBackend: boolean
@@ -75,9 +80,29 @@ interface AdminConsolePageProps {
     selectedPromptIds?: number[]
     fixedPromptId?: number
     resetCursor?: boolean
+    reviewEnabled?: boolean
+    autoApproveMinTokens?: number
+    retryOnLowTokens?: boolean
+    retryRequireManualReview?: boolean
   }) => Promise<void>
   onReorderSvgPrompts: (ids: number[]) => Promise<void>
   onResetDefaultSvgPrompts: () => Promise<void>
+  onFetchSvgReviews: (
+    status: 'pending_review' | 'approved' | 'rejected' | 'all',
+    offset?: number,
+    signal?: AbortSignal
+  ) => Promise<SVGReviewsResponseDTO>
+  onDecideSvgReview: (
+    runUid: string,
+    payload: {
+      decision: 'approve' | 'reject'
+      expectedStatus?: string
+      rejectSiblings?: boolean
+      note?: string
+    }
+  ) => Promise<void>
+  onRejectSvgReviewGroup: (groupId: string) => Promise<void>
+  onPendingSvgReviewCountChange?: (count: number) => void
   onFetchRunArtwork?: (
     runUid: string,
     signal?: AbortSignal
@@ -146,6 +171,7 @@ const NAV_ITEMS: {
   { id: 'groups', label: '分组与上游渠道', icon: Server },
   { id: 'virtual-lines', label: '企业线路聚合', icon: Layers },
   { id: 'svg-prompts', label: 'SVG 提示词库', icon: Sparkles },
+  { id: 'svg-reviews', label: 'SVG 审核', icon: ShieldCheck },
   { id: 'runs', label: '探测流水与作品快照', icon: Activity },
   { id: 'sources', label: 'Sub2 只读源 & 视觉裁判', icon: Database },
   { id: 'error-logs', label: '错误日志分析', badge: 'Phase 2', icon: FileWarning },
@@ -159,6 +185,7 @@ export function AdminConsolePage({
   sources,
   visionJudge,
   svgPrompts,
+  pendingSvgReviewCount,
   errorLogs,
   probingJobs,
   isLiveBackend,
@@ -168,6 +195,10 @@ export function AdminConsolePage({
   onUpdateSvgPromptConfig,
   onReorderSvgPrompts,
   onResetDefaultSvgPrompts,
+  onFetchSvgReviews,
+  onDecideSvgReview,
+  onRejectSvgReviewGroup,
+  onPendingSvgReviewCountChange,
   onFetchRunArtwork,
   onDeleteProbeRun,
   onBatchDeleteProbeRuns,
@@ -457,17 +488,30 @@ export function AdminConsolePage({
                     <Icon className='h-3.5 w-3.5 shrink-0' />
                     {item.label}
                   </span>
-                  {item.badge && (
+                  {item.id === 'svg-reviews' && pendingSvgReviewCount > 0 ? (
                     <span
                       className={cn(
-                        'rounded px-1.5 py-0.5 text-[10px]',
+                        'rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums',
                         active
-                          ? 'bg-white/20 text-white dark:bg-slate-900/15 dark:text-slate-900'
-                          : 'bg-muted-surface text-muted-copy'
+                          ? 'bg-amber-400 text-slate-950'
+                          : 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
                       )}
                     >
-                      {item.badge}
+                      {pendingSvgReviewCount}
                     </span>
+                  ) : (
+                    item.badge && (
+                      <span
+                        className={cn(
+                          'rounded px-1.5 py-0.5 text-[10px]',
+                          active
+                            ? 'bg-white/20 text-white dark:bg-slate-900/15 dark:text-slate-900'
+                            : 'bg-muted-surface text-muted-copy'
+                        )}
+                      >
+                        {item.badge}
+                      </span>
+                    )
                   )}
                 </button>
               )
@@ -590,6 +634,21 @@ export function AdminConsolePage({
             onUpdateConfig={onUpdateSvgPromptConfig}
             onReorderPrompts={onReorderSvgPrompts}
             onResetDefaults={onResetDefaultSvgPrompts}
+            onNotify={showToast}
+          />
+        )}
+
+        {/* Tab 2.6: SVG 创作审核队列（低 Token / 复测关联对比） */}
+        {activeTab === 'svg-reviews' && (
+          <SvgReviewPanel
+            isLiveBackend={isLiveBackend}
+            onFetchReviews={onFetchSvgReviews}
+            onDecideReview={onDecideSvgReview}
+            onRejectGroup={onRejectSvgReviewGroup}
+            onDeleteRun={onDeleteProbeRun}
+            onFetchRunArtwork={onFetchRunArtwork}
+            onUpdateReviewConfig={onUpdateSvgPromptConfig}
+            onCountsChange={onPendingSvgReviewCountChange}
             onNotify={showToast}
           />
         )}
@@ -844,10 +903,22 @@ export function AdminConsolePage({
                           </td>
                           <td className='px-4 py-3 whitespace-nowrap'>
                             {isPanda ? (
-                              <span className='inline-flex items-center gap-1 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300'>
-                                <Palette className='h-3 w-3' />
-                                SVG 创作{run.hasArtwork ? ' · 有记录' : ''}
-                              </span>
+                              <div className='flex flex-wrap items-center gap-1'>
+                                <span className='inline-flex items-center gap-1 rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300'>
+                                  <Palette className='h-3 w-3' />
+                                  SVG 创作{run.hasArtwork ? ' · 有记录' : ''}
+                                </span>
+                                {run.reviewStatus === 'pending_review' && (
+                                  <span className='rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300'>
+                                    待审核
+                                  </span>
+                                )}
+                                {run.reviewStatus === 'rejected' && (
+                                  <span className='rounded border border-slate-400/35 bg-slate-500/10 px-1.5 py-0.5 text-[10px] text-slate-600 dark:text-slate-300'>
+                                    已驳回
+                                  </span>
+                                )}
+                              </div>
                             ) : (
                               <span className='inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300'>
                                 <Candy className='h-3 w-3' />

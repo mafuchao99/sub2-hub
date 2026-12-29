@@ -136,6 +136,8 @@ const (
 	publicArtworkInlineSVGCount = 3
 )
 
+var publicApprovedReviewStatuses = []string{"auto_approved", "approved"}
+
 type publicRebuildCall struct {
 	visVersion uint64
 	metVersion uint64
@@ -532,7 +534,7 @@ func (a *AggregatorService) buildGroupModelSummary(
 	var pandaRuns []model.ProbeRun
 	if err := a.db.WithContext(ctx).
 		Select("id", "run_uid", "channel_id", "suite", "cycle_id", "trigger_type", "verdict", "total_score", "panda_score", "reasoning_tokens", "red_flags_json", "snapshot_json", "created_at").
-		Where("channel_id IN ? AND suite = ? AND requested_model = ?", poolIDs, "panda", policy.TargetModel).
+		Where("channel_id IN ? AND suite = ? AND requested_model = ? AND review_status IN ?", poolIDs, "panda", policy.TargetModel, publicApprovedReviewStatuses).
 		Order("created_at DESC").
 		Limit(120).
 		Find(&pandaRuns).Error; err != nil {
@@ -548,7 +550,7 @@ func (a *AggregatorService) buildGroupModelSummary(
 	latestIDSubquery := a.db.WithContext(ctx).
 		Model(&model.ProbeRun{}).
 		Select("MAX(id)").
-		Where("channel_id IN ? AND suite = ? AND requested_model = ? AND verdict != ?", poolIDs, "panda", policy.TargetModel, "infra_error").
+		Where("channel_id IN ? AND suite = ? AND requested_model = ? AND verdict != ? AND review_status IN ?", poolIDs, "panda", policy.TargetModel, "infra_error", publicApprovedReviewStatuses).
 		Group("channel_id")
 
 	if err := a.db.WithContext(ctx).
@@ -585,11 +587,11 @@ func (a *AggregatorService) buildGroupModelSummary(
 	reverseRuns(candyRuns)
 	reverseRuns(pandaRuns)
 
-	// Load artworks from the last 24h (capped for payload safety); fall back to latest 3 when 24h has fewer.
+	// Load approved artworks from the last 24h (capped for payload safety); fall back to latest 3 when 24h has fewer.
 	cutoff24h := time.Now().UTC().Add(-publicArtworkWindow)
 	var artworks []model.PandaArtwork
 	if err := a.db.WithContext(ctx).
-		Where("channel_id IN ? AND model = ? AND created_at >= ?", poolIDs, policy.TargetModel, cutoff24h).
+		Where("channel_id IN ? AND model = ? AND review_status IN ? AND created_at >= ?", poolIDs, policy.TargetModel, publicApprovedReviewStatuses, cutoff24h).
 		Order("created_at DESC").
 		Limit(publicArtworkMaxCount).
 		Find(&artworks).Error; err != nil {
@@ -599,7 +601,7 @@ func (a *AggregatorService) buildGroupModelSummary(
 	if len(artworks) < publicArtworkFallbackCount {
 		var fallbackArtworks []model.PandaArtwork
 		if err := a.db.WithContext(ctx).
-			Where("channel_id IN ? AND model = ?", poolIDs, policy.TargetModel).
+			Where("channel_id IN ? AND model = ? AND review_status IN ?", poolIDs, policy.TargetModel, publicApprovedReviewStatuses).
 			Order("created_at DESC").
 			Limit(publicArtworkFallbackCount).
 			Find(&fallbackArtworks).Error; err != nil {
@@ -622,7 +624,7 @@ func (a *AggregatorService) buildGroupModelSummary(
 		pandaSamples = append(pandaSamples, buildPublicPandaSampleDTO(art, a.location, label, idx < publicArtworkInlineSVGCount))
 	}
 
-	// Also mark all pandaRuns that have persisted artworks so clicking any historical SVG timeline dot can open the modal.
+	// Also mark all approved pandaRuns that have persisted approved artworks so clicking any historical SVG timeline dot can open the modal.
 	if len(pandaRuns) > 0 {
 		runUIDs := make([]string, 0, len(pandaRuns))
 		for _, r := range pandaRuns {
@@ -634,7 +636,7 @@ func (a *AggregatorService) buildGroupModelSummary(
 			var existingUIDs []string
 			if err := a.db.WithContext(ctx).
 				Model(&model.PandaArtwork{}).
-				Where("run_uid IN ? AND channel_id IN ? AND model = ?", runUIDs, poolIDs, policy.TargetModel).
+				Where("run_uid IN ? AND channel_id IN ? AND model = ? AND review_status IN ?", runUIDs, poolIDs, policy.TargetModel, publicApprovedReviewStatuses).
 				Pluck("run_uid", &existingUIDs).Error; err != nil {
 				return PublicModelSummaryDTO{}, err
 			}
@@ -933,7 +935,7 @@ func (a *AggregatorService) GetPublicArtwork(ctx context.Context, slug, runUID s
 
 	var art model.PandaArtwork
 	if err := a.db.WithContext(ctx).
-		Where("run_uid = ?", cleanUID).
+		Where("run_uid = ? AND review_status IN ?", cleanUID, publicApprovedReviewStatuses).
 		First(&art).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrPublicArtworkNotFound

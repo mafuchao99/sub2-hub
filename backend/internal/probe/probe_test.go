@@ -1093,3 +1093,56 @@ func TestKnownSecretLengthUnicodeAndErrorTruncationBoundary(t *testing.T) {
 	})
 	assert.LessOrEqual(t, allocs, 30.0, "clean large SVG check must not allocate per-byte index slices")
 }
+
+func TestParseNonStreamingUsageFallbacksAndFailedStatus(t *testing.T) {
+	// M8: Non-streaming Chat Completions with usage.output_tokens fallback via top-level parseNonStreamingPayload
+	var chatOut OpenAIResponse
+	rawChat := []byte(`{"model":"gpt-6.3-astra","choices":[{"finish_reason":"stop","message":{"content":"<svg/>"}}],"usage":{"input_tokens":50,"output_tokens":2400,"output_tokens_details":{"reasoning_tokens":300}}}`)
+	require.NoError(t, parseNonStreamingPayload(rawChat, "chat_completions", &chatOut))
+	assert.Equal(t, 50, chatOut.InputTokens)
+	assert.Equal(t, 2400, chatOut.OutputTokens)
+	assert.Equal(t, 300, chatOut.ReasoningTokens)
+
+	// R2-M3: Hybrid payload with top-level status=failed AND valid choices must fail under BOTH
+	// "responses" and "chat_completions" modes while preserving reported usage and partial output.
+	rawHybridFailed := []byte(`{"model":"gpt-6.3-astra","status":"failed","output_text":"<svg>partial</svg>","choices":[{"finish_reason":"stop","message":{"content":"<svg>fake</svg>"}}],"usage":{"input_tokens":120,"output_tokens":980,"output_tokens_details":{"reasoning_tokens":410}},"error":{"message":"upstream failed"}}`)
+	for _, apiMode := range []string{"responses", "chat_completions"} {
+		t.Run("hybrid_failed_"+apiMode, func(t *testing.T) {
+			var failedOut OpenAIResponse
+			err := parseNonStreamingPayload(rawHybridFailed, apiMode, &failedOut)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, errUpstreamResponseFailed)
+			assert.Equal(t, 980, failedOut.OutputTokens)
+			assert.Equal(t, 410, failedOut.ReasoningTokens)
+			assert.Equal(t, "<svg>partial</svg>", failedOut.OutputText)
+		})
+	}
+
+	// R2-M4: Secret spanning the 260-char truncation boundary inside a non-standard error object must be scrubbed BEFORE truncation
+	// under BOTH protocol modes.
+	secret := "sk_r2_boundary_secret_9988"
+	rawBoundary := fmt.Sprintf(`{"model":"gpt-6.3-astra","status":"failed","error":{"custom_detail":"%s%s tail"}}`, strings.Repeat("x", 232), secret)
+	for _, apiMode := range []string{"responses", "chat_completions"} {
+		t.Run("boundary_secret_"+apiMode, func(t *testing.T) {
+			var boundaryOut OpenAIResponse
+			err := parseNonStreamingPayload([]byte(rawBoundary), apiMode, &boundaryOut, secret)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "sk_r2_boundary")
+			assert.Contains(t, err.Error(), "[REDACTED]")
+		})
+	}
+
+	// R4-M1: Non-standard field type ("output": "partial" string instead of array) alongside status="failed"
+	// must STILL fail under BOTH protocol modes while preserving usage and partial output.
+	rawMalformedOutputFailed := []byte(`{"status":"failed","output":"partial","choices":[{"finish_reason":"stop","message":{"content":"<svg>...</svg>"}}],"usage":{"completion_tokens":3000}}`)
+	for _, apiMode := range []string{"responses", "chat_completions"} {
+		t.Run("malformed_output_failed_"+apiMode, func(t *testing.T) {
+			var malformedOut OpenAIResponse
+			err := parseNonStreamingPayload(rawMalformedOutputFailed, apiMode, &malformedOut)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, errUpstreamResponseFailed)
+			assert.Equal(t, 3000, malformedOut.OutputTokens)
+			assert.Equal(t, "partial", malformedOut.OutputText)
+		})
+	}
+}

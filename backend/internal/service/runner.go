@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"math/big"
 	"strings"
 	"sync"
@@ -27,11 +28,22 @@ var (
 	ErrProbeSkipped  = errors.New("channel is currently ineligible for probing")
 )
 
-// ProbeExecMeta carries optional scheduling cycle metadata into ProbeRun persistence (P1-16).
+// ProbeExecMeta carries optional scheduling cycle and SVG review metadata into ProbeRun persistence (P1-16).
 type ProbeExecMeta struct {
-	CycleID     string
-	TriggerType string // "scheduled" | "manual" | "fallback"
-	SVGPromptID uint   // optional: pin a specific SVGPrompt ID for manual panda probes
+	CycleID         string
+	TriggerType     string // "scheduled" | "manual" | "fallback" | "review_retry"
+	SVGPromptID     uint   // optional: pin a specific SVGPrompt ID for manual panda probes
+	ExcludePromptID uint   // optional: avoid reusing attempt 1's prompt when retrying
+	ReviewGroupID   string // optional: shared correlation ID linking attempt 1 & attempt 2
+	AttemptNo       int    // 1 (default) or 2 (review retry)
+	ParentRunUID    string // optional: attempt 1 run_uid when AttemptNo == 2
+}
+
+type SVGReviewSettings struct {
+	ReviewEnabled            bool
+	AutoApproveMinTokens     int
+	RetryOnLowTokens         bool
+	RetryRequireManualReview bool
 }
 
 // ProbeRunner executes point-to-point Candy and Panda verification probes against individual upstream channels.
@@ -491,7 +503,120 @@ func (r *ProbeRunner) isAutoProbeStillEnabled(ctx context.Context, sourceID, pol
 	return ChannelSkipReason(p, ch) == ""
 }
 
-func (r *ProbeRunner) selectSVGPrompt(ctx context.Context, explicitPromptID uint) (probe.PandaPromptSpec, error) {
+func (r *ProbeRunner) loadSVGReviewSettings(ctx context.Context) (SVGReviewSettings, error) {
+	defaults := SVGReviewSettings{
+		ReviewEnabled:            true,
+		AutoApproveMinTokens:     2000,
+		RetryOnLowTokens:         true,
+		RetryRequireManualReview: true,
+	}
+	var cfg model.SVGPromptConfig
+	if err := r.db.WithContext(ctx).Order("id ASC").First(&cfg).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return defaults, nil
+		}
+		// M1: Fail-closed on real DB errors — disallow auto-approval and disallow paid retry!
+		log.Printf("[runner] load svg review settings failed (fail-closed): %v", err)
+		return SVGReviewSettings{
+			ReviewEnabled:            true,
+			AutoApproveMinTokens:     math.MaxInt32,
+			RetryOnLowTokens:         false,
+			RetryRequireManualReview: true,
+		}, err
+	}
+	minTok := cfg.AutoApproveMinTokens
+	if minTok <= 0 {
+		minTok = 2000
+	}
+	return SVGReviewSettings{
+		ReviewEnabled:            cfg.ReviewEnabled,
+		AutoApproveMinTokens:     minTok,
+		RetryOnLowTokens:         cfg.RetryOnLowTokens,
+		RetryRequireManualReview: cfg.RetryRequireManualReview,
+	}, nil
+}
+
+// HasAlternateSVGPrompt reports whether at least one enabled SVG prompt other than excludePromptID exists.
+func (r *ProbeRunner) HasAlternateSVGPrompt(ctx context.Context, excludePromptID uint) (bool, error) {
+	q := r.db.WithContext(ctx).Model(&model.SVGPrompt{}).Where("enabled = ?", true)
+	if excludePromptID > 0 {
+		q = q.Where("id != ?", excludePromptID)
+	}
+	var cnt int64
+	if err := q.Count(&cnt).Error; err != nil {
+		return false, err
+	}
+	return cnt > 0, nil
+}
+
+// ShouldScheduleSVGReviewRetry reports whether a completed scheduled panda probe should trigger
+// one alternate-prompt, alternate-channel retry for side-by-side manual review.
+func (r *ProbeRunner) ShouldScheduleSVGReviewRetry(ctx context.Context, run *model.ProbeRun) bool {
+	if run == nil || run.Suite != "panda" {
+		return false
+	}
+	if run.AttemptNo > 1 || run.ReviewStatus != "pending_review" || run.ReviewGroupID == "" {
+		return false
+	}
+	// Manual admin spot-checks enter review when below threshold but do NOT auto-retry on other channels.
+	if run.TriggerType == "manual" || run.TriggerType == "review_retry" {
+		return false
+	}
+	flags := ParseStringSliceJSON(run.RedFlagsJSON)
+	if sliceContains(flags, "vision_judge_skipped_paused") ||
+		sliceContains(flags, "local_concurrency_wait") ||
+		sliceContains(flags, "svg_review_config_error") {
+		return false
+	}
+	cfg, err := r.loadSVGReviewSettings(ctx)
+	if err != nil {
+		return false
+	}
+	return cfg.ReviewEnabled && cfg.RetryOnLowTokens
+}
+
+// AppendReviewNote appends diagnostic context to both ProbeRun and PandaArtwork review_reason
+// ONLY while the run is still pending_review so it can never clobber an admin's manual decision.
+func (r *ProbeRunner) AppendReviewNote(ctx context.Context, runUID, note string) {
+	cleanNote := strings.TrimSpace(note)
+	if runUID == "" || cleanNote == "" {
+		return
+	}
+	pCtx, cancel := persistContext(ctx)
+	defer cancel()
+	if err := r.db.WithContext(pCtx).Transaction(func(tx *gorm.DB) error {
+		var run model.ProbeRun
+		q := tx.Select("id", "review_status", "review_reason").Where("run_uid = ?", runUID)
+		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := q.First(&run).Error; err != nil {
+			return err
+		}
+		if run.ReviewStatus != "pending_review" {
+			return nil
+		}
+		nextReason := cleanNote
+		if strings.TrimSpace(run.ReviewReason) != "" {
+			nextReason = strings.TrimSpace(run.ReviewReason) + "；" + cleanNote
+		}
+		if err := tx.Model(&model.ProbeRun{}).
+			Where("run_uid = ? AND review_status = ?", runUID, "pending_review").
+			Update("review_reason", nextReason).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&model.PandaArtwork{}).
+			Where("run_uid = ? AND review_status = ?", runUID, "pending_review").
+			Update("review_reason", nextReason).Error; err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		log.Printf("[runner] append review note run_uid=%s failed: %v", runUID, err)
+	}
+}
+
+func (r *ProbeRunner) selectSVGPrompt(ctx context.Context, explicitPromptID uint, excludePromptID uint) (probe.PandaPromptSpec, error) {
 	r.promptMu.Lock()
 	defer r.promptMu.Unlock()
 
@@ -520,6 +645,21 @@ func (r *ProbeRunner) selectSVGPrompt(ctx context.Context, explicitPromptID uint
 		return probe.PandaPromptSpec{}, fmt.Errorf("%w: SVG 提示词库为空或已全部停用，请在「SVG 提示词库」中启用至少一条提示词", ErrProbeSkipped)
 	}
 
+	pool := enabled
+	if excludePromptID > 0 {
+		filtered := make([]model.SVGPrompt, 0, len(enabled))
+		for _, p := range enabled {
+			if p.ID != excludePromptID {
+				filtered = append(filtered, p)
+			}
+		}
+		// H2: Never silently reuse attempt 1's prompt on a retry — abort with zero spend instead!
+		if len(filtered) == 0 {
+			return probe.PandaPromptSpec{}, fmt.Errorf("%w: SVG 提示词库暂无其他已启用提示词，已跳过换词复测", ErrProbeSkipped)
+		}
+		pool = filtered
+	}
+
 	var cfg model.SVGPromptConfig
 	if err := r.db.WithContext(ctx).Order("id ASC").First(&cfg).Error; err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -543,8 +683,8 @@ func (r *ProbeRunner) selectSVGPrompt(ctx context.Context, explicitPromptID uint
 	switch cfg.SelectionMode {
 	case "fixed":
 		found := false
-		if cfg.FixedPromptID > 0 {
-			for _, p := range enabled {
+		if cfg.FixedPromptID > 0 && cfg.FixedPromptID != excludePromptID {
+			for _, p := range pool {
 				if p.ID == cfg.FixedPromptID {
 					chosen = p
 					found = true
@@ -553,7 +693,11 @@ func (r *ProbeRunner) selectSVGPrompt(ctx context.Context, explicitPromptID uint
 			}
 		}
 		if !found {
-			chosen = enabled[0]
+			if excludePromptID > 0 {
+				chosen = pickRandom(pool)
+			} else {
+				chosen = pool[0]
+			}
 		}
 
 	case "random_subset":
@@ -564,7 +708,7 @@ func (r *ProbeRunner) selectSVGPrompt(ctx context.Context, explicitPromptID uint
 			selectedSet[id] = true
 		}
 		subset := make([]model.SVGPrompt, 0, len(selectedIDs))
-		for _, p := range enabled {
+		for _, p := range pool {
 			if selectedSet[p.ID] {
 				subset = append(subset, p)
 			}
@@ -572,24 +716,29 @@ func (r *ProbeRunner) selectSVGPrompt(ctx context.Context, explicitPromptID uint
 		if len(subset) > 0 {
 			chosen = pickRandom(subset)
 		} else {
-			chosen = pickRandom(enabled)
+			chosen = pickRandom(pool)
 		}
 
 	case "sequential":
-		idx := cfg.SequentialCursor
-		if idx < 0 {
-			idx = 0
-		}
-		chosen = enabled[idx%len(enabled)]
-		nextCursor := (idx + 1) % len(enabled)
-		if cfg.ID > 0 {
-			_ = r.db.WithContext(ctx).Model(&model.SVGPromptConfig{}).
-				Where("id = ?", cfg.ID).
-				Update("sequential_cursor", nextCursor).Error
+		if excludePromptID > 0 {
+			// Do not advance the main sequential cursor on an out-of-band review retry.
+			chosen = pickRandom(pool)
+		} else {
+			idx := cfg.SequentialCursor
+			if idx < 0 {
+				idx = 0
+			}
+			chosen = pool[idx%len(pool)]
+			nextCursor := (idx + 1) % len(pool)
+			if cfg.ID > 0 {
+				_ = r.db.WithContext(ctx).Model(&model.SVGPromptConfig{}).
+					Where("id = ?", cfg.ID).
+					Update("sequential_cursor", nextCursor).Error
+			}
 		}
 
 	default: // "random_all"
-		chosen = pickRandom(enabled)
+		chosen = pickRandom(pool)
 	}
 
 	return probe.BuildCustomSVGPromptSpec(chosen.ID, chosen.Title, chosen.Content), nil
@@ -609,14 +758,61 @@ func (r *ProbeRunner) runPandaProbe(
 	postWaitAuth func(context.Context) error,
 	origDSNEnc string,
 ) (*model.ProbeRun, error) {
-	spec, err := r.selectSVGPrompt(ctx, meta.SVGPromptID)
+	spec, err := r.selectSVGPrompt(ctx, meta.SVGPromptID, meta.ExcludePromptID)
 	if err != nil {
 		return nil, err
 	}
+	reviewCfg, reviewCfgErr := r.loadSVGReviewSettings(ctx)
+	attemptNo := meta.AttemptNo
+	if attemptNo <= 0 {
+		attemptNo = 1
+	}
+	reviewGroupID := strings.TrimSpace(meta.ReviewGroupID)
+	parentRunUID := strings.TrimSpace(meta.ParentRunUID)
+	promptTitle := truncateRunes(spec.SceneTitle, 120)
+
+	// H5 / M2: Pre-send verification for review retries and prompt live enablement right before spend.
+	validatePandaReviewBeforeSpend := func(checkCtx context.Context) error {
+		if spec.PromptID > 0 {
+			var p model.SVGPrompt
+			if err := r.db.WithContext(checkCtx).Select("id", "enabled").First(&p, spec.PromptID).Error; err != nil || !p.Enabled {
+				return fmt.Errorf("%w: selected svg prompt #%d was disabled or deleted before upstream call", ErrProbeSkipped, spec.PromptID)
+			}
+		}
+		if attemptNo >= 2 {
+			liveCfg, cfgErr := r.loadSVGReviewSettings(checkCtx)
+			if cfgErr != nil || !liveCfg.ReviewEnabled || !liveCfg.RetryOnLowTokens {
+				return fmt.Errorf("%w: svg review retry disabled before upstream call", ErrProbeSkipped)
+			}
+			if parentRunUID != "" {
+				var parent model.ProbeRun
+				if err := r.db.WithContext(checkCtx).Select("id", "review_status").Where("run_uid = ?", parentRunUID).First(&parent).Error; err != nil {
+					return fmt.Errorf("%w: parent svg review run no longer exists before retry", ErrProbeSkipped)
+				}
+				if parent.ReviewStatus != "pending_review" {
+					return fmt.Errorf("%w: parent svg review run already decided (%s) before retry", ErrProbeSkipped, parent.ReviewStatus)
+				}
+			}
+		}
+		return nil
+	}
+
 	// P0-03: Re-verify eligibility AFTER prompt selection (which acquires promptMu & hits DB)
 	// immediately before initiating the paid outbound SVG generation request.
 	if err := r.validateBeforeSpend(ctx, ch.SourceID, policy.ID, ch.ID, "panda", manual, preOutboundCheck, policy.TargetModel, origDSNEnc); err != nil {
 		return nil, err
+	}
+	if err := validatePandaReviewBeforeSpend(ctx); err != nil {
+		return nil, err
+	}
+
+	pandaPostWaitAuth := func(checkCtx context.Context) error {
+		if postWaitAuth != nil {
+			if err := postWaitAuth(checkCtx); err != nil {
+				return err
+			}
+		}
+		return validatePandaReviewBeforeSpend(checkCtx)
 	}
 
 	resp, callErr := r.openai.Do(ctx, probe.OpenAIRequest{
@@ -630,7 +826,7 @@ func (r *ProbeRunner) runPandaProbe(
 		UserPrompt:      spec.Prompt,
 		MaxOutputTokens: 0,
 		KnownSecrets:    secrets,
-		PreSendCheck:    postWaitAuth,
+		PreSendCheck:    pandaPostWaitAuth,
 	})
 	// R1-B01: Post-wait pre-send rejection incurred zero upstream spend -> return clean ErrProbeSkipped.
 	if callErr != nil && errors.Is(callErr, probe.ErrPreOutboundRejected) {
@@ -656,6 +852,12 @@ func (r *ProbeRunner) runPandaProbe(
 		ReasoningEffort: truncateRunes(policy.ReasoningEffort, 20),
 		RedFlagsJSON:    "[]",
 		SnapshotJSON:    "{}",
+		PromptID:        spec.PromptID,
+		PromptTitle:     promptTitle,
+		ReviewGroupID:   truncateRunes(reviewGroupID, 64),
+		AttemptNo:       attemptNo,
+		ParentRunUID:    truncateRunes(parentRunUID, 64),
+		ReviewStatus:    "auto_approved",
 		CreatedAt:       now,
 	}
 
@@ -663,8 +865,28 @@ func (r *ProbeRunner) runPandaProbe(
 		scrubbedErr := scrubErrorText(callErr.Error(), secrets...)
 		run.Verdict = "infra_error"
 		run.ErrorMessage = scrubbedErr
+		errFlags := []string{}
 		if errors.Is(callErr, probe.ErrLocalConcurrencyWait) {
-			run.RedFlagsJSON = MarshalStringSliceJSON([]string{"local_concurrency_wait"})
+			errFlags = append(errFlags, "local_concurrency_wait")
+		}
+		if reviewCfgErr != nil {
+			errFlags = append(errFlags, "svg_review_config_error")
+		}
+		if len(errFlags) > 0 {
+			run.RedFlagsJSON = MarshalStringSliceJSON(errFlags)
+		}
+		if reviewCfg.ReviewEnabled {
+			if run.ReviewGroupID == "" {
+				run.ReviewGroupID = newReviewGroupID()
+			}
+			run.ReviewStatus = "pending_review"
+			if reviewCfgErr != nil {
+				run.ReviewReason = "读取审核配置异常且上游请求失败，保守进入审核队列"
+			} else if attemptNo >= 2 {
+				run.ReviewReason = "复测请求异常，待人工审核排查失败原因"
+			} else {
+				run.ReviewReason = "上游请求异常，未对外放行，进入审核队列排查原因"
+			}
 		}
 		var partialRaw, partialFinish string
 		if resp != nil {
@@ -690,6 +912,9 @@ func (r *ProbeRunner) runPandaProbe(
 		run.SnapshotJSON = string(snap)
 		err = r.persistWithRetry(ctx, run.RunUID, ch.ID, "panda", run.InputTokens+run.OutputTokens, func(pCtx context.Context) error {
 			return r.db.WithContext(pCtx).Transaction(func(tx *gorm.DB) error {
+				if err := applyFinalizedGroupGuardTx(tx, run, nil, now); err != nil {
+					return err
+				}
 				if err := tx.Create(run).Error; err != nil {
 					return err
 				}
@@ -777,19 +1002,22 @@ func (r *ProbeRunner) runPandaProbe(
 			})
 			passed = false
 		} else {
-			// P0-03 / R1-B01: Re-check BOTH channel/policy eligibility AND live vision judge config right after render,
-			// AND attach a post-wait PreSendCheck callback to re-verify AFTER judge semaphore/start-gap/429 cooldown!
-			// Never return ErrProbeSkipped because upstream spend already occurred.
+			// P0-03 / R1-B01 / R2-M1: Re-check channel/policy eligibility, review retry/parent authorization,
+			// AND live vision judge config right after render, AND attach a post-wait PreSendCheck callback.
+			// Never return ErrProbeSkipped because upstream SVG spend already occurred.
 			freshJudge, freshJudgeEnabled, freshJudgeErr := r.loadVisionJudgeSettings(ctx)
 			preJudgeErr := r.validateBeforeSpend(ctx, ch.SourceID, policy.ID, ch.ID, "panda", manual, preOutboundCheck, policy.TargetModel, origDSNEnc)
+			if preJudgeErr == nil && attemptNo >= 2 {
+				preJudgeErr = validatePandaReviewBeforeSpend(ctx)
+			}
 			if preJudgeErr != nil {
 				redFlags = append(redFlags, "vision_judge_skipped_paused")
 				run.Verdict = "infra_error"
-				run.ErrorMessage = "group, schedule guard, or channel paused before vision judge call"
+				run.ErrorMessage = "group, schedule guard, channel, or review retry state changed before vision judge call"
 				checks = append(checks, probe.PandaCheckItem{
 					Label:  fmt.Sprintf("独立视觉裁判（%s）", judgeSettings.Model),
 					Passed: false,
-					Detail: "分组或渠道在渲染期间已暂停，已跳过视觉裁判调用以节省费用",
+					Detail: "分组、渠道或审核复测状态在渲染期间已变更，已跳过视觉裁判调用以节省费用",
 				})
 				passed = false
 			} else if freshJudgeErr != nil {
@@ -811,6 +1039,11 @@ func (r *ProbeRunner) runPandaProbe(
 				judgeSettings.PreSendCheck = func(checkCtx context.Context) (*probe.VisionJudgeSettings, error) {
 					if err := r.validateBeforeSpend(checkCtx, ch.SourceID, policy.ID, ch.ID, "panda", manual, preOutboundCheck, policy.TargetModel, origDSNEnc); err != nil {
 						return nil, err
+					}
+					if attemptNo >= 2 {
+						if err := validatePandaReviewBeforeSpend(checkCtx); err != nil {
+							return nil, err
+						}
 					}
 					latestCfg, latestEnabled, latestErr := r.loadVisionJudgeSettings(checkCtx)
 					if latestErr != nil {
@@ -894,6 +1127,15 @@ func (r *ProbeRunner) runPandaProbe(
 	// Strictly unify artwork pass state with run verdict so gallery & timeline NEVER disagree.
 	artworkPassed := run.Verdict == "pass"
 
+	// M8 / R2-M2: Detect contradictory usage and record review config load errors so retries never fire blindly.
+	usageInconsistent := resp.OutputTokens > 0 && resp.ReasoningTokens > resp.OutputTokens
+	if usageInconsistent {
+		redFlags = append(redFlags, "usage_tokens_inconsistent")
+	}
+	if reviewCfgErr != nil {
+		redFlags = append(redFlags, "svg_review_config_error")
+	}
+
 	run.HTTPStatus = resp.HTTPStatus
 	run.ResponseModel = truncateRunes(probe.ScrubSecrets(resp.ResponseModel, secrets...), 120)
 	run.ReasoningTokens = resp.ReasoningTokens
@@ -907,9 +1149,19 @@ func (r *ProbeRunner) runPandaProbe(
 	run.TotalScore = totalScore
 	run.RedFlagsJSON = MarshalStringSliceJSON(redFlags)
 
+	// Evaluate SVG review release gate (output_tokens > threshold + passed verification + consistent usage).
+	reviewStatus, reviewReason := evaluateSVGReviewDecision(reviewCfg, reviewCfgErr != nil, attemptNo, run.Verdict, run.OutputTokens, resp.ReasoningTokens, audit.Valid)
+	run.ReviewStatus = reviewStatus
+	run.ReviewReason = reviewReason
+	if run.ReviewGroupID == "" && (reviewStatus == "pending_review" || attemptNo >= 2) {
+		run.ReviewGroupID = newReviewGroupID()
+	}
+
 	snap, _ := json.Marshal(map[string]any{
 		"panda": map[string]any{
 			"seed":           spec.Seed,
+			"prompt_id":      spec.PromptID,
+			"prompt_title":   promptTitle,
 			"scene_title":    spec.SceneTitle,
 			"scene_subtitle": spec.SceneSubtitle,
 			"required_props": spec.RequiredProps,
@@ -917,6 +1169,9 @@ func (r *ProbeRunner) runPandaProbe(
 			"judge_used":     judgeUsed,
 			"judge_model":    judgeModel,
 			"judge_reason":   judgeReason,
+			"review_status":  run.ReviewStatus,
+			"review_reason":  run.ReviewReason,
+			"attempt_no":     attemptNo,
 			"checks":         checks,
 		},
 	})
@@ -929,27 +1184,9 @@ func (r *ProbeRunner) runPandaProbe(
 
 	err = r.persistWithRetry(ctx, run.RunUID, ch.ID, "panda", run.InputTokens+run.OutputTokens, func(pCtx context.Context) error {
 		return r.db.WithContext(pCtx).Transaction(func(tx *gorm.DB) error {
-			if err := tx.Create(run).Error; err != nil {
-				return err
-			}
-			// Always persist complete raw graphic probe output & prompt for post-mortem analysis,
-			// regardless of whether the SVG passed structural/visual validation.
-			artifact := &model.ProbeArtifact{
-				RunUID:       runUID,
-				ChannelID:    ch.ID,
-				Suite:        "panda",
-				Prompt:       spec.Prompt,
-				RawOutput:    scrubbedRaw,
-				FinishReason: safeFinish,
-				AuditError:   scrubbedAuditErr,
-				CreatedAt:    now,
-			}
-			if err := tx.Create(artifact).Error; err != nil {
-				return err
-			}
-			// Only persist sanitized SVG into public gallery table when XML audit passed!
+			var artPtr *model.PandaArtwork
 			if audit.Valid && audit.SanitizedSVG != "" {
-				art := &model.PandaArtwork{
+				artPtr = &model.PandaArtwork{
 					RunUID:           runUID,
 					Sub2GroupID:      ch.Sub2GroupID,
 					ChannelID:        ch.ID,
@@ -968,9 +1205,41 @@ func (r *ProbeRunner) runPandaProbe(
 					JudgeUsed:        judgeUsed,
 					JudgeModel:       truncateRunes(judgeModel, 120),
 					JudgeReason:      judgeReason,
+					PromptID:         spec.PromptID,
+					PromptTitle:      promptTitle,
+					ReviewGroupID:    run.ReviewGroupID,
+					AttemptNo:        attemptNo,
+					ParentRunUID:     run.ParentRunUID,
+					ReviewStatus:     run.ReviewStatus,
+					ReviewReason:     run.ReviewReason,
 					CreatedAt:        now,
 				}
-				if err := tx.Create(art).Error; err != nil {
+			}
+			// H5 / R2-H1: Acquire exclusive anchor lock and verify parent/group was not finalized while attempt 2 ran.
+			if err := applyFinalizedGroupGuardTx(tx, run, artPtr, now); err != nil {
+				return err
+			}
+
+			if err := tx.Create(run).Error; err != nil {
+				return err
+			}
+			// Always persist complete raw graphic probe output & prompt for post-mortem analysis,
+			// regardless of whether the SVG passed structural/visual validation.
+			artifact := &model.ProbeArtifact{
+				RunUID:       runUID,
+				ChannelID:    ch.ID,
+				Suite:        "panda",
+				Prompt:       spec.Prompt,
+				RawOutput:    scrubbedRaw,
+				FinishReason: safeFinish,
+				AuditError:   scrubbedAuditErr,
+				CreatedAt:    now,
+			}
+			if err := tx.Create(artifact).Error; err != nil {
+				return err
+			}
+			if artPtr != nil {
+				if err := tx.Create(artPtr).Error; err != nil {
 					return err
 				}
 			}
@@ -1018,54 +1287,112 @@ func (r *ProbeRunner) loadVisionJudgeSettings(ctx context.Context) (probe.Vision
 // RecomputeChannelRollingState refreshes (or resets to pending if no runs remain) a channel's rolling status
 // for its policy's current target model, e.g. after admin deletes historical probe runs.
 func (r *ProbeRunner) RecomputeChannelRollingState(ctx context.Context, channelID uint) error {
-	var ch model.ChannelConfig
-	if err := r.db.WithContext(ctx).Select("id", "source_id", "sub2_group_id").First(&ch, channelID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil
-		}
-		return err
-	}
-	var livePolicy model.Sub2GroupPolicy
-	if err := r.db.WithContext(ctx).
-		Select("target_model").
-		Where("source_id = ? AND sub2_group_id = ?", ch.SourceID, ch.Sub2GroupID).
-		First(&livePolicy).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil
-		}
-		return err
-	}
-	return r.updateChannelRollingStateInternal(ctx, channelID, livePolicy.TargetModel, true)
-}
-
-func (r *ProbeRunner) updateChannelRollingState(ctx context.Context, channelID uint, targetModel string) error {
-	return r.updateChannelRollingStateInternal(ctx, channelID, targetModel, false)
-}
-
-func (r *ProbeRunner) updateChannelRollingStateInternal(ctx context.Context, channelID uint, targetModel string, resetOnEmpty bool) error {
 	chMu := r.getChannelStateMutex(channelID)
 	chMu.Lock()
 	defer chMu.Unlock()
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return r.RecomputeChannelRollingStateTx(tx, channelID)
+	})
+}
 
-	var ch model.ChannelConfig
-	if err := r.db.WithContext(ctx).Select("id", "source_id", "sub2_group_id").First(&ch, channelID).Error; err != nil {
+// RecomputeChannelRollingStateTx recomputes (or resets to pending when empty) a channel's rolling status
+// INSIDE a caller-owned transaction so review status updates and public channel scores commit atomically (R2-H2).
+// Lock order strictly follows sub2_group_policies (FOR SHARE) -> channel_configs (FOR UPDATE) to match
+// UpdateGroupPolicy and prevent PostgreSQL lock-order inversion deadlocks (R4-M2).
+func (r *ProbeRunner) RecomputeChannelRollingStateTx(tx *gorm.DB, channelID uint) error {
+	var chMeta model.ChannelConfig
+	if err := tx.Select("id", "source_id", "sub2_group_id").Where("id = ?", channelID).First(&chMeta).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
 		return err
 	}
 	var livePolicy model.Sub2GroupPolicy
-	if err := r.db.WithContext(ctx).
-		Select("target_model").
-		Where("source_id = ? AND sub2_group_id = ?", ch.SourceID, ch.Sub2GroupID).
-		First(&livePolicy).Error; err != nil {
-		// R1-H05: Fail closed if policy cannot be loaded; never write unverified rolling state.
-		return fmt.Errorf("load live group policy for rolling state: %w", err)
+	policyQ := tx.Select("target_model").
+		Where("source_id = ? AND sub2_group_id = ?", chMeta.SourceID, chMeta.Sub2GroupID)
+	if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+		policyQ = policyQ.Clauses(clause.Locking{Strength: "SHARE"})
 	}
-	if strings.TrimSpace(livePolicy.TargetModel) != "" && livePolicy.TargetModel != targetModel {
-		return nil
+	if err := policyQ.First(&livePolicy).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	var ch model.ChannelConfig
+	chQ := tx.Select("id", "source_id", "sub2_group_id").Where("id = ?", channelID)
+	if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+		chQ = chQ.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	if err := chQ.First(&ch).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	return recomputeChannelRollingStateCoreTx(tx, ch, livePolicy.TargetModel, true)
+}
+
+func (r *ProbeRunner) updateChannelRollingState(ctx context.Context, channelID uint, targetModel string) error {
+	chMu := r.getChannelStateMutex(channelID)
+	chMu.Lock()
+	defer chMu.Unlock()
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// R4-M2: Non-locking lookup of (source_id, sub2_group_id) -> lock policy (FOR SHARE) -> lock channel (FOR UPDATE).
+		var chMeta model.ChannelConfig
+		if err := tx.Select("id", "source_id", "sub2_group_id").Where("id = ?", channelID).First(&chMeta).Error; err != nil {
+			return err
+		}
+		var livePolicy model.Sub2GroupPolicy
+		policyQ := tx.Select("target_model").
+			Where("source_id = ? AND sub2_group_id = ?", chMeta.SourceID, chMeta.Sub2GroupID)
+		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+			policyQ = policyQ.Clauses(clause.Locking{Strength: "SHARE"})
+		}
+		if err := policyQ.First(&livePolicy).Error; err != nil {
+			// R1-H05: Fail closed if policy cannot be loaded; never write unverified rolling state.
+			return fmt.Errorf("load live group policy for rolling state: %w", err)
+		}
+		if strings.TrimSpace(livePolicy.TargetModel) != "" && livePolicy.TargetModel != targetModel {
+			return nil
+		}
+		var ch model.ChannelConfig
+		chQ := tx.Select("id", "source_id", "sub2_group_id").Where("id = ?", channelID)
+		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+			chQ = chQ.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := chQ.First(&ch).Error; err != nil {
+			return err
+		}
+		return recomputeChannelRollingStateCoreTx(tx, ch, targetModel, false)
+	})
+}
+
+func recomputeChannelRollingStateCoreTx(tx *gorm.DB, ch model.ChannelConfig, targetModel string, resetOnEmpty bool) error {
+	channelID := ch.ID
+
+	// H1 / R2-L1: Public-facing channel rolling quality/health uses Candy runs + released (auto_approved/approved) Panda runs only,
+	// so pending_review or rejected SVG probes NEVER distort public line scores or healthy pools.
+	// Separately track the real latest Panda run timestamp so scheduler rotation still sees unapproved attempts.
+	var latestRealPanda struct {
+		CreatedAt time.Time
+	}
+	hasRealPanda := false
+	realPandaErr := tx.Model(&model.ProbeRun{}).
+		Select("created_at").
+		Where("channel_id = ? AND requested_model = ? AND suite = ?", channelID, targetModel, "panda").
+		Order("created_at DESC").
+		Limit(1).
+		First(&latestRealPanda).Error
+	if realPandaErr == nil {
+		hasRealPanda = true
+	} else if !errors.Is(realPandaErr, gorm.ErrRecordNotFound) {
+		return fmt.Errorf("load latest real panda timestamp: %w", realPandaErr)
 	}
 
 	var recent []model.ProbeRun
-	if err := r.db.WithContext(ctx).
-		Where("channel_id = ? AND requested_model = ?", channelID, targetModel).
+	if err := tx.
+		Where("channel_id = ? AND requested_model = ? AND (suite != ? OR review_status IN ?)", channelID, targetModel, "panda", publicApprovedReviewStatuses).
 		Order("created_at DESC").
 		Limit(12).
 		Find(&recent).Error; err != nil {
@@ -1073,7 +1400,17 @@ func (r *ProbeRunner) updateChannelRollingStateInternal(ctx context.Context, cha
 	}
 	if len(recent) == 0 {
 		if !resetOnEmpty {
-			return nil
+			if !hasRealPanda {
+				return nil
+			}
+			// Keep rotation timestamp up-to-date without altering public status/score.
+			return tx.Model(&model.ChannelConfig{}).
+				Where("id = ?", channelID).
+				Update("last_panda_probed_at", latestRealPanda.CreatedAt).Error
+		}
+		var realPandaAt any
+		if hasRealPanda {
+			realPandaAt = latestRealPanda.CreatedAt
 		}
 		resetUpdates := map[string]any{
 			"last_status":          "pending",
@@ -1087,25 +1424,11 @@ func (r *ProbeRunner) updateChannelRollingStateInternal(ctx context.Context, cha
 			"red_flags_json":       "[]",
 			"last_probed_at":       nil,
 			"last_candy_probed_at": nil,
-			"last_panda_probed_at": nil,
+			"last_panda_probed_at": realPandaAt,
 		}
-		return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			var p model.Sub2GroupPolicy
-			policyQuery := tx.Select("target_model").
-				Where("source_id = ? AND sub2_group_id = ?", ch.SourceID, ch.Sub2GroupID)
-			if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
-				policyQuery = policyQuery.Clauses(clause.Locking{Strength: "SHARE"})
-			}
-			if err := policyQuery.First(&p).Error; err != nil {
-				return err
-			}
-			if strings.TrimSpace(p.TargetModel) != "" && p.TargetModel != targetModel {
-				return nil
-			}
-			return tx.Model(&model.ChannelConfig{}).
-				Where("id = ?", channelID).
-				Updates(resetUpdates).Error
-		})
+		return tx.Model(&model.ChannelConfig{}).
+			Where("id = ?", channelID).
+			Updates(resetUpdates).Error
 	}
 
 	// Count consecutive leading UPSTREAM infra errors (exclude local judge/render/concurrency-wait errors).
@@ -1213,46 +1536,141 @@ func (r *ProbeRunner) updateChannelRollingStateInternal(ctx context.Context, cha
 	} else if resetOnEmpty {
 		updates["last_panda_score"] = 0.0
 	}
-	if latestAnyPanda != nil {
+	if hasRealPanda {
+		updates["last_panda_probed_at"] = latestRealPanda.CreatedAt
+	} else if latestAnyPanda != nil {
 		updates["last_panda_probed_at"] = latestAnyPanda.CreatedAt
 	} else if resetOnEmpty {
 		updates["last_panda_probed_at"] = nil
 	}
 
-	// R1-H05 / R2-H02: Perform authoritative policy TargetModel check + channel UPDATE inside a single
-	// transaction (with FOR SHARE row lock on PostgreSQL; SQLite serializes via MaxOpenConns=1).
-	// Checking policy.TargetModel as the authoritative source prevents stale model A probes from clobbering
-	// a switch to model B, while ensuring valid model B probes ALWAYS succeed even on legacy channels.
-	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var p model.Sub2GroupPolicy
-		policyQuery := tx.Select("target_model").
-			Where("source_id = ? AND sub2_group_id = ?", ch.SourceID, ch.Sub2GroupID)
-		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
-			policyQuery = policyQuery.Clauses(clause.Locking{Strength: "SHARE"})
+	// Caller already holds channel_configs FOR UPDATE + policy FOR SHARE inside tx.
+	res := tx.Model(&model.ChannelConfig{}).
+		Where("id = ?", channelID).
+		Updates(updates)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("channel %d not found when updating rolling state", channelID)
+	}
+	return nil
+}
+
+func evaluateSVGReviewDecision(
+	cfg SVGReviewSettings,
+	cfgLoadFailed bool,
+	attemptNo int,
+	verdict string,
+	outputTokens int,
+	reasoningTokens int,
+	svgValid bool,
+) (string, string) {
+	if cfgLoadFailed {
+		return "pending_review", fmt.Sprintf("读取审核配置异常，保守进入人工审核（输出 %d tokens）", outputTokens)
+	}
+	if !cfg.ReviewEnabled {
+		return "auto_approved", ""
+	}
+	minTok := cfg.AutoApproveMinTokens
+	if minTok <= 0 {
+		minTok = 2000
+	}
+	usageInconsistent := outputTokens > 0 && reasoningTokens > outputTokens
+	if attemptNo >= 2 && cfg.RetryRequireManualReview {
+		switch {
+		case usageInconsistent:
+			return "pending_review", fmt.Sprintf("复测上游 usage 口径异常（输出 %d < 思考 %d），等待人工审核对比", outputTokens, reasoningTokens)
+		case !svgValid:
+			return "pending_review", fmt.Sprintf("复测未生成有效 SVG（输出 %d tokens），等待人工审核对比", outputTokens)
+		case verdict != "pass":
+			return "pending_review", fmt.Sprintf("复测核验未通过（输出 %d tokens），等待人工审核对比", outputTokens)
+		case outputTokens <= minTok:
+			return "pending_review", fmt.Sprintf("复测输出 %d tokens ≤ 阈值 %d，等待人工审核对比", outputTokens, minTok)
+		default:
+			return "pending_review", fmt.Sprintf("复测核验通过且输出 %d tokens > 阈值 %d，等待人工审核后放行", outputTokens, minTok)
 		}
-		if err := policyQuery.First(&p).Error; err != nil {
-			return err
-		}
-		if strings.TrimSpace(p.TargetModel) != "" && p.TargetModel != targetModel {
-			return nil
-		}
-		res := tx.Model(&model.ChannelConfig{}).
-			Where("id = ?", channelID).
-			Updates(updates)
-		if res.Error != nil {
-			return res.Error
-		}
-		if res.RowsAffected == 0 {
-			return fmt.Errorf("channel %d not found when updating rolling state", channelID)
-		}
+	}
+	if usageInconsistent {
+		return "pending_review", fmt.Sprintf("上游 usage 口径异常（输出 %d < 思考 %d），暂不自动放行，进入审核队列", outputTokens, reasoningTokens)
+	}
+	if svgValid && verdict == "pass" && outputTokens > minTok {
+		return "auto_approved", fmt.Sprintf("核验通过且输出 %d tokens > 阈值 %d，自动放行", outputTokens, minTok)
+	}
+	switch {
+	case !svgValid:
+		return "pending_review", fmt.Sprintf("未生成有效 SVG（输出 %d tokens），进入审核队列", outputTokens)
+	case verdict != "pass" && outputTokens <= minTok:
+		return "pending_review", fmt.Sprintf("核验未通过且输出 %d tokens ≤ 阈值 %d，进入审核队列", outputTokens, minTok)
+	case outputTokens <= minTok:
+		return "pending_review", fmt.Sprintf("输出 %d tokens ≤ 阈值 %d，暂不对外放行，进入审核队列", outputTokens, minTok)
+	default:
+		return "pending_review", fmt.Sprintf("核验未通过（输出 %d tokens），暂不对外放行，进入审核队列", outputTokens)
+	}
+}
+
+// applyFinalizedGroupGuardTx acquires an EXCLUSIVE anchor lock (FOR UPDATE on PostgreSQL) on the group's
+// root/parent ProbeRun before inspecting its status so concurrent DecideSVGReview / RejectSVGReviewGroup
+// transactions (which also lock the exact same anchor row first, then re-query all members in a fresh statement)
+// serialize cleanly with ZERO Read-Committed phantom-insert window (H5, R2-H1).
+func applyFinalizedGroupGuardTx(tx *gorm.DB, run *model.ProbeRun, art *model.PandaArtwork, now time.Time) error {
+	if run == nil || run.AttemptNo < 2 {
 		return nil
-	})
+	}
+	parentFinalized := false
+	finalReason := ""
+	if run.ParentRunUID != "" {
+		var parent model.ProbeRun
+		q := tx.Select("id", "review_status").Where("run_uid = ?", run.ParentRunUID)
+		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		err := q.First(&parent).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			parentFinalized = true
+			finalReason = "复测完成时首轮记录已被删除，自动归档隐藏"
+		} else if err != nil {
+			return fmt.Errorf("lock parent review run: %w", err)
+		} else if parent.ReviewStatus != "pending_review" {
+			parentFinalized = true
+			finalReason = fmt.Sprintf("复测完成时所属审核组已由管理员终结（首轮状态：%s），自动归档隐藏", parent.ReviewStatus)
+		}
+	}
+	if !parentFinalized && run.ReviewGroupID != "" {
+		var decidedCnt int64
+		if err := tx.Model(&model.ProbeRun{}).
+			Where("review_group_id = ? AND review_status IN ?", run.ReviewGroupID, []string{"approved", "rejected"}).
+			Count(&decidedCnt).Error; err != nil {
+			return fmt.Errorf("check finalized review group members: %w", err)
+		}
+		if decidedCnt > 0 {
+			parentFinalized = true
+			finalReason = "复测完成时所属审核组已由管理员终结，自动归档隐藏"
+		}
+	}
+	if parentFinalized {
+		run.ReviewStatus = "rejected"
+		run.ReviewReason = finalReason
+		run.ReviewedAt = &now
+		if art != nil {
+			art.ReviewStatus = "rejected"
+			art.ReviewReason = finalReason
+			art.ReviewedAt = &now
+		}
+	}
+	return nil
 }
 
 func newPublicRunUID() string {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
 	return "pr_" + hex.EncodeToString(b)
+}
+
+func newReviewGroupID() string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	return "rev_" + hex.EncodeToString(b)
 }
 
 func (r *ProbeRunner) persistWithRetry(ctx context.Context, runUID string, channelID uint, suite string, totalTokens int, fn func(context.Context) error) error {

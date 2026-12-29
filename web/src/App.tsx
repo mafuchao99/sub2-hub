@@ -44,6 +44,8 @@ import type {
   PublicVirtualLineSummary,
   SVGPromptSelectionMode,
   SVGPromptsOverviewDTO,
+  SVGReviewStatus,
+  SVGReviewsResponseDTO,
   Sub2Group,
   Sub2SourceConfig,
   VirtualLineConfig,
@@ -117,6 +119,22 @@ function mapBackendProbeRun(raw: Record<string, unknown>): ProbeRunRecord {
     httpStatus: Number(raw.httpStatus ?? 0),
     redFlags: Array.isArray(raw.redFlags) ? (raw.redFlags as string[]) : [],
     errorMessage: raw.errorMessage ? String(raw.errorMessage) : undefined,
+    promptId:
+      typeof raw.promptId === 'number' && raw.promptId > 0
+        ? raw.promptId
+        : undefined,
+    promptTitle: raw.promptTitle ? String(raw.promptTitle) : undefined,
+    reviewGroupId: raw.reviewGroupId ? String(raw.reviewGroupId) : undefined,
+    attemptNo:
+      typeof raw.attemptNo === 'number' && raw.attemptNo > 0
+        ? raw.attemptNo
+        : undefined,
+    parentRunUid: raw.parentRunUid ? String(raw.parentRunUid) : undefined,
+    reviewStatus: raw.reviewStatus
+      ? (String(raw.reviewStatus) as SVGReviewStatus)
+      : undefined,
+    reviewReason: raw.reviewReason ? String(raw.reviewReason) : undefined,
+    reviewedAt: raw.reviewedAt ? String(raw.reviewedAt) : undefined,
     createdAt: String(raw.createdAt ?? new Date().toISOString()),
     candySnapshot: candy
       ? {
@@ -216,6 +234,7 @@ export function App() {
   const [svgPrompts, setSvgPrompts] = useState<SVGPromptsOverviewDTO>(
     DEFAULT_SVG_PROMPTS_OVERVIEW
   )
+  const [pendingSvgReviewCount, setPendingSvgReviewCount] = useState<number>(0)
   const [groups, setGroups] = useState<Sub2Group[]>(
     allowDemoFallback ? INITIAL_SUB2_GROUPS : []
   )
@@ -456,6 +475,9 @@ export function App() {
       if (data.svgPrompts) {
         setSvgPrompts(data.svgPrompts as SVGPromptsOverviewDTO)
       }
+      if (typeof data.pendingSvgReviewCount === 'number') {
+        setPendingSvgReviewCount(data.pendingSvgReviewCount)
+      }
       return true
     } catch (err) {
       if (
@@ -585,6 +607,7 @@ export function App() {
       setAdminPublicSummaries(null)
       setVisionJudge(INITIAL_VISION_JUDGE)
       setSvgPrompts(DEFAULT_SVG_PROMPTS_OVERVIEW)
+    setPendingSvgReviewCount(0)
     }
   }
 
@@ -937,6 +960,69 @@ export function App() {
       }
     },
     [embedToken, initialEmbedded, isLiveBackend]
+  )
+
+  const handleFetchSvgReviews = useCallback(
+    async (
+      status: 'pending_review' | 'approved' | 'rejected' | 'all',
+      offset = 0,
+      signal?: AbortSignal
+    ): Promise<SVGReviewsResponseDTO> => {
+      const tok = adminTokenRef.current
+      if (isLiveBackend && tok) {
+        return hubApi.getSvgReviews(tok, status, 15, offset, signal)
+      }
+      return {
+        config: {
+          reviewEnabled: true,
+          autoApproveMinTokens: 2000,
+          retryOnLowTokens: true,
+          retryRequireManualReview: true,
+        },
+        counts: { pending: 0, approved: 0, rejected: 0, total: 0 },
+        pagination: { offset: 0, limit: 15, total: 0, hasMore: false, nextOffset: 0 },
+        groups: [],
+      }
+    },
+    [isLiveBackend]
+  )
+
+  const handleDecideSvgReview = useCallback(
+    async (
+      runUid: string,
+      payload: {
+        decision: 'approve' | 'reject'
+        expectedStatus?: string
+        rejectSiblings?: boolean
+        note?: string
+      }
+    ) => {
+      const tok = adminTokenRef.current
+      if (isLiveBackend && tok) {
+        const epoch = adminSessionEpochRef.current
+        await hubApi.decideSvgReview(tok, runUid, payload)
+        if (epoch !== adminSessionEpochRef.current) return
+        await loadLiveAdmin(tok)
+        if (epoch !== adminSessionEpochRef.current) return
+        void loadLivePublic(tok)
+      }
+    },
+    [isLiveBackend, loadLiveAdmin, loadLivePublic]
+  )
+
+  const handleRejectSvgReviewGroup = useCallback(
+    async (groupId: string) => {
+      const tok = adminTokenRef.current
+      if (isLiveBackend && tok) {
+        const epoch = adminSessionEpochRef.current
+        await hubApi.rejectSvgReviewGroup(tok, groupId)
+        if (epoch !== adminSessionEpochRef.current) return
+        await loadLiveAdmin(tok)
+        if (epoch !== adminSessionEpochRef.current) return
+        void loadLivePublic(tok)
+      }
+    },
+    [isLiveBackend, loadLiveAdmin, loadLivePublic]
   )
 
   const handleTriggerChannelProbe = async (
@@ -1396,6 +1482,7 @@ export function App() {
           sources={sources}
           visionJudge={visionJudge}
           svgPrompts={svgPrompts}
+          pendingSvgReviewCount={pendingSvgReviewCount}
           errorLogs={MOCK_SUB2_ERROR_LOGS}
           probingJobs={probingJobs}
           isLiveBackend={isLiveBackend}
@@ -1469,6 +1556,10 @@ export function App() {
             selectedPromptIds?: number[]
             fixedPromptId?: number
             resetCursor?: boolean
+            reviewEnabled?: boolean
+            autoApproveMinTokens?: number
+            retryOnLowTokens?: boolean
+            retryRequireManualReview?: boolean
           }) => {
             if (isLiveBackend && adminToken) {
               const epoch = adminSessionEpochRef.current
@@ -1493,9 +1584,23 @@ export function App() {
                 sequentialCursor: payload.resetCursor
                   ? 0
                   : prev.config.sequentialCursor,
+                reviewEnabled:
+                  payload.reviewEnabled ?? prev.config.reviewEnabled,
+                autoApproveMinTokens:
+                  payload.autoApproveMinTokens ??
+                  prev.config.autoApproveMinTokens,
+                retryOnLowTokens:
+                  payload.retryOnLowTokens ?? prev.config.retryOnLowTokens,
+                retryRequireManualReview:
+                  payload.retryRequireManualReview ??
+                  prev.config.retryRequireManualReview,
               },
             }))
           }}
+          onFetchSvgReviews={handleFetchSvgReviews}
+          onDecideSvgReview={handleDecideSvgReview}
+          onRejectSvgReviewGroup={handleRejectSvgReviewGroup}
+          onPendingSvgReviewCountChange={setPendingSvgReviewCount}
           onReorderSvgPrompts={async (ids) => {
             if (isLiveBackend && adminToken) {
               const epoch = adminSessionEpochRef.current

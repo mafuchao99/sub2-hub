@@ -543,9 +543,139 @@ func peekFirstNonSpaceByte(br *bufio.Reader) (byte, error) {
 	}
 }
 
+var errUpstreamResponseFailed = errors.New("upstream response failed")
+
+// checkTopLevelFailedResponse catches explicit top-level status="failed" payloads BEFORE protocol
+// dispatch so neither "responses" nor "chat_completions" mode can treat a hybrid failed payload as success,
+// while preserving reported usage, partial output, and secret-scrubbed error details (R2-M3, R2-M4, R4-M1).
+func checkTopLevelFailedResponse(raw []byte, out *OpenAIResponse, secrets ...string) error {
+	// Step 1 (R4-M1): Determine status using a minimal struct so non-standard types on auxiliary fields
+	// (e.g. "output": "partial") can NEVER cause unmarshal failure and bypass the failed check.
+	var statusOnly struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(raw, &statusOnly); err != nil {
+		return nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(statusOnly.Status), "failed") {
+		return nil
+	}
+
+	// Step 2: Best-effort extract auxiliary fields independently; any decode error on one field never alters the failed verdict.
+	var rawFields map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &rawFields)
+
+	var modelStr string
+	if mRaw, ok := rawFields["model"]; ok {
+		_ = json.Unmarshal(mRaw, &modelStr)
+	}
+	var text string
+	if otRaw, ok := rawFields["output_text"]; ok {
+		_ = json.Unmarshal(otRaw, &text)
+		text = strings.TrimSpace(text)
+	}
+	if text == "" {
+		if outRaw, ok := rawFields["output"]; ok {
+			var outputArr []struct {
+				Type    string `json:"type"`
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			}
+			if err := json.Unmarshal(outRaw, &outputArr); err == nil {
+				var sb strings.Builder
+				for _, item := range outputArr {
+					if item.Type != "" && item.Type != "message" {
+						continue
+					}
+					for _, part := range item.Content {
+						if part.Type != "" && part.Type != "output_text" && part.Type != "text" {
+							continue
+						}
+						if part.Text != "" {
+							sb.WriteString(part.Text)
+						}
+					}
+				}
+				text = strings.TrimSpace(sb.String())
+			} else {
+				var outStr string
+				if err2 := json.Unmarshal(outRaw, &outStr); err2 == nil {
+					text = strings.TrimSpace(outStr)
+				}
+			}
+		}
+	}
+	if text == "" {
+		if chRaw, ok := rawFields["choices"]; ok {
+			var choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			}
+			if err := json.Unmarshal(chRaw, &choices); err == nil && len(choices) > 0 {
+				text = strings.TrimSpace(choices[0].Message.Content)
+			}
+		}
+	}
+
+	if out != nil {
+		out.ResponseModel = modelStr
+		out.OutputText = text
+		out.FinishReason = statusOnly.Status
+		if uRaw, ok := rawFields["usage"]; ok {
+			var usage struct {
+				InputTokens             int `json:"input_tokens"`
+				PromptTokens            int `json:"prompt_tokens"`
+				OutputTokens            int `json:"output_tokens"`
+				CompletionTokens        int `json:"completion_tokens"`
+				OutputTokensDetails     struct {
+					ReasoningTokens int `json:"reasoning_tokens"`
+				} `json:"output_tokens_details"`
+				CompletionTokensDetails struct {
+					ReasoningTokens int `json:"reasoning_tokens"`
+				} `json:"completion_tokens_details"`
+			}
+			if err := json.Unmarshal(uRaw, &usage); err == nil {
+				if usage.InputTokens > 0 {
+					out.InputTokens = usage.InputTokens
+				} else {
+					out.InputTokens = usage.PromptTokens
+				}
+				if usage.OutputTokens > 0 {
+					out.OutputTokens = usage.OutputTokens
+				} else {
+					out.OutputTokens = usage.CompletionTokens
+				}
+				if usage.OutputTokensDetails.ReasoningTokens > 0 {
+					out.ReasoningTokens = usage.OutputTokensDetails.ReasoningTokens
+				} else {
+					out.ReasoningTokens = usage.CompletionTokensDetails.ReasoningTokens
+				}
+			}
+		}
+	}
+
+	detail := ""
+	if errRaw, ok := rawFields["error"]; ok && hasNonNullRawJSON(errRaw) {
+		detail = formatRawErrorJSON(errRaw, secrets...)
+	}
+	if detail == "" {
+		detail = "response status=failed"
+	}
+	return fmt.Errorf("%w: %s", errUpstreamResponseFailed, detail)
+}
+
 func parseNonStreamingPayload(rawBody []byte, apiMode string, out *OpenAIResponse, secrets ...string) error {
+	if err := checkTopLevelFailedResponse(rawBody, out, secrets...); err != nil {
+		return err
+	}
 	if apiMode == "responses" {
-		if err := parseResponsesAPI(rawBody, out); err != nil {
+		if err := parseResponsesAPI(rawBody, out, secrets...); err != nil {
+			if errors.Is(err, errUpstreamResponseFailed) {
+				return err
+			}
 			if fallbackErr := parseChatCompletionsAPI(rawBody, out); fallbackErr != nil {
 				if detail := extractJSONErrorOnly(rawBody, secrets...); detail != "" {
 					return fmt.Errorf("upstream error: %s", detail)
@@ -556,7 +686,10 @@ func parseNonStreamingPayload(rawBody []byte, apiMode string, out *OpenAIRespons
 		return nil
 	}
 	if err := parseChatCompletionsAPI(rawBody, out); err != nil {
-		if fallbackErr := parseResponsesAPI(rawBody, out); fallbackErr != nil {
+		if fallbackErr := parseResponsesAPI(rawBody, out, secrets...); fallbackErr != nil {
+			if errors.Is(fallbackErr, errUpstreamResponseFailed) {
+				return fallbackErr
+			}
 			if detail := extractJSONErrorOnly(rawBody, secrets...); detail != "" {
 				return fmt.Errorf("upstream error: %s", detail)
 			}
@@ -1210,11 +1343,12 @@ func truncateCleanError(s string, maxRunes int, secrets ...string) string {
 	return clean
 }
 
-func parseResponsesAPI(raw []byte, out *OpenAIResponse) error {
+func parseResponsesAPI(raw []byte, out *OpenAIResponse, secrets ...string) error {
 	var body struct {
-		Model             string `json:"model"`
-		Status            string `json:"status"`
-		OutputText        string `json:"output_text"`
+		Model             string          `json:"model"`
+		Status            string          `json:"status"`
+		OutputText        string          `json:"output_text"`
+		Error             json.RawMessage `json:"error"`
 		IncompleteDetails *struct {
 			Reason string `json:"reason"`
 		} `json:"incomplete_details"`
@@ -1236,10 +1370,6 @@ func parseResponsesAPI(raw []byte, out *OpenAIResponse) error {
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return fmt.Errorf("decode responses json: %w", err)
 	}
-	// Require actual Responses API structure (output_text or output array) so Chat Completions payloads trigger fallback!
-	if strings.TrimSpace(body.OutputText) == "" && len(body.Output) == 0 {
-		return errors.New("not a responses api payload")
-	}
 
 	text := strings.TrimSpace(body.OutputText)
 	if text == "" {
@@ -1258,6 +1388,32 @@ func parseResponsesAPI(raw []byte, out *OpenAIResponse) error {
 			}
 		}
 		text = strings.TrimSpace(sb.String())
+	}
+
+	// R2-M3 / R2-M4: Always preserve reported model, usage, and partial output even on status=failed,
+	// scrub known secrets BEFORE truncation, and return a non-fallback sentinel error so mixed payloads never pass.
+	if strings.EqualFold(strings.TrimSpace(body.Status), "failed") {
+		if out != nil {
+			out.ResponseModel = body.Model
+			out.OutputText = text
+			out.InputTokens = body.Usage.InputTokens
+			out.OutputTokens = body.Usage.OutputTokens
+			out.ReasoningTokens = body.Usage.OutputTokensDetails.ReasoningTokens
+			out.FinishReason = body.Status
+		}
+		detail := ""
+		if hasNonNullRawJSON(body.Error) {
+			detail = formatRawErrorJSON(body.Error, secrets...)
+		}
+		if detail == "" {
+			detail = "response status=failed"
+		}
+		return fmt.Errorf("%w: %s", errUpstreamResponseFailed, detail)
+	}
+
+	// Require actual Responses API structure (output_text or output array) so Chat Completions payloads trigger fallback!
+	if strings.TrimSpace(body.OutputText) == "" && len(body.Output) == 0 {
+		return errors.New("not a responses api payload")
 	}
 
 	out.ResponseModel = body.Model
@@ -1284,10 +1440,15 @@ func parseChatCompletionsAPI(raw []byte, out *OpenAIResponse) error {
 		} `json:"choices"`
 		Usage struct {
 			PromptTokens            int `json:"prompt_tokens"`
+			InputTokens             int `json:"input_tokens"`
 			CompletionTokens        int `json:"completion_tokens"`
+			OutputTokens            int `json:"output_tokens"`
 			CompletionTokensDetails struct {
 				ReasoningTokens int `json:"reasoning_tokens"`
 			} `json:"completion_tokens_details"`
+			OutputTokensDetails struct {
+				ReasoningTokens int `json:"reasoning_tokens"`
+			} `json:"output_tokens_details"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
@@ -1300,9 +1461,21 @@ func parseChatCompletionsAPI(raw []byte, out *OpenAIResponse) error {
 	out.ResponseModel = body.Model
 	out.OutputText = strings.TrimSpace(body.Choices[0].Message.Content)
 	out.FinishReason = body.Choices[0].FinishReason
-	out.InputTokens = body.Usage.PromptTokens
-	out.OutputTokens = body.Usage.CompletionTokens
-	out.ReasoningTokens = body.Usage.CompletionTokensDetails.ReasoningTokens
+	if body.Usage.PromptTokens > 0 {
+		out.InputTokens = body.Usage.PromptTokens
+	} else {
+		out.InputTokens = body.Usage.InputTokens
+	}
+	if body.Usage.CompletionTokens > 0 {
+		out.OutputTokens = body.Usage.CompletionTokens
+	} else {
+		out.OutputTokens = body.Usage.OutputTokens
+	}
+	if body.Usage.CompletionTokensDetails.ReasoningTokens > 0 {
+		out.ReasoningTokens = body.Usage.CompletionTokensDetails.ReasoningTokens
+	} else {
+		out.ReasoningTokens = body.Usage.OutputTokensDetails.ReasoningTokens
+	}
 	return nil
 }
 

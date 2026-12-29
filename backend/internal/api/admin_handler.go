@@ -19,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"sub2-hub/internal/config"
 	"sub2-hub/internal/crypto"
@@ -413,6 +414,14 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 			"httpStatus":      r.HTTPStatus,
 			"redFlags":        service.ParseStringSliceJSON(r.RedFlagsJSON),
 			"errorMessage":    r.ErrorMessage,
+			"promptId":        r.PromptID,
+			"promptTitle":     r.PromptTitle,
+			"reviewGroupId":   r.ReviewGroupID,
+			"attemptNo":       r.AttemptNo,
+			"parentRunUid":    r.ParentRunUID,
+			"reviewStatus":    r.ReviewStatus,
+			"reviewReason":    r.ReviewReason,
+			"reviewedAt":      r.ReviewedAt,
 			"snapshot":        snapshot,
 			"createdAt":       r.CreatedAt,
 		}
@@ -434,15 +443,22 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load svg prompts configuration"})
 		return
 	}
+	pendingSvgReviewCount, pendingErr := h.countPendingSVGReviewGroups(ctx)
+	if pendingErr != nil {
+		log.Printf("[admin overview] count pending svg reviews failed: %v", pendingErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load pending svg review count"})
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"sources":         sourceDTOs,
-		"groups":          groupDTOs,
-		"virtualLines":    vlineDTOs,
-		"publicSummaries": publicSummaries,
-		"probeRuns":       runDTOs,
-		"visionJudge":     judgeDTO,
-		"svgPrompts":      svgPromptsDTO,
+		"sources":               sourceDTOs,
+		"groups":                groupDTOs,
+		"virtualLines":          vlineDTOs,
+		"publicSummaries":       publicSummaries,
+		"probeRuns":             runDTOs,
+		"visionJudge":           judgeDTO,
+		"svgPrompts":            svgPromptsDTO,
+		"pendingSvgReviewCount": pendingSvgReviewCount,
 	})
 }
 
@@ -1376,8 +1392,12 @@ func (h *AdminHandler) getSVGPromptsDTO(ctx context.Context) (gin.H, error) {
 			return nil, err
 		}
 		cfg = model.SVGPromptConfig{
-			SelectionMode:         "random_all",
-			SelectedPromptIDsJSON: "[]",
+			SelectionMode:            "random_all",
+			SelectedPromptIDsJSON:    "[]",
+			ReviewEnabled:            true,
+			AutoApproveMinTokens:     2000,
+			RetryOnLowTokens:         true,
+			RetryRequireManualReview: true,
 		}
 	}
 	var selectedIDs []uint
@@ -1388,6 +1408,10 @@ func (h *AdminHandler) getSVGPromptsDTO(ctx context.Context) (gin.H, error) {
 	mode := strings.TrimSpace(cfg.SelectionMode)
 	if mode == "" {
 		mode = "random_all"
+	}
+	minTokens := cfg.AutoApproveMinTokens
+	if minTokens <= 0 {
+		minTokens = 2000
 	}
 
 	itemDTOs := make([]gin.H, 0, len(items))
@@ -1405,10 +1429,14 @@ func (h *AdminHandler) getSVGPromptsDTO(ctx context.Context) (gin.H, error) {
 
 	return gin.H{
 		"config": gin.H{
-			"selectionMode":     mode,
-			"selectedPromptIds": selectedIDs,
-			"fixedPromptId":     cfg.FixedPromptID,
-			"sequentialCursor":  cfg.SequentialCursor,
+			"selectionMode":            mode,
+			"selectedPromptIds":        selectedIDs,
+			"fixedPromptId":            cfg.FixedPromptID,
+			"sequentialCursor":         cfg.SequentialCursor,
+			"reviewEnabled":            cfg.ReviewEnabled,
+			"autoApproveMinTokens":     minTokens,
+			"retryOnLowTokens":         cfg.RetryOnLowTokens,
+			"retryRequireManualReview": cfg.RetryRequireManualReview,
 		},
 		"items": itemDTOs,
 	}, nil
@@ -1419,12 +1447,16 @@ func (h *AdminHandler) ensureSVGPromptConfig(ctx context.Context) (*model.SVGPro
 	err := h.db.WithContext(ctx).Order("id ASC").First(&cfg).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		cfg = model.SVGPromptConfig{
-			SelectionMode:         "random_all",
-			SelectedPromptIDsJSON: "[]",
-			FixedPromptID:         0,
-			SequentialCursor:      0,
-			SeededDefaults:        true,
-			UpdatedAt:             time.Now().UTC(),
+			SelectionMode:            "random_all",
+			SelectedPromptIDsJSON:    "[]",
+			FixedPromptID:            0,
+			SequentialCursor:         0,
+			SeededDefaults:           true,
+			ReviewEnabled:            true,
+			AutoApproveMinTokens:     2000,
+			RetryOnLowTokens:         true,
+			RetryRequireManualReview: true,
+			UpdatedAt:                time.Now().UTC(),
 		}
 		if createErr := h.db.WithContext(ctx).Create(&cfg).Error; createErr != nil {
 			return nil, createErr
@@ -1629,10 +1661,14 @@ func (h *AdminHandler) DeleteSVGPrompt(c *gin.Context) {
 
 func (h *AdminHandler) UpdateSVGPromptConfig(c *gin.Context) {
 	var req struct {
-		SelectionMode     *string `json:"selectionMode"`
-		SelectedPromptIDs []uint  `json:"selectedPromptIds"`
-		FixedPromptID     *uint   `json:"fixedPromptId"`
-		ResetCursor       bool    `json:"resetCursor"`
+		SelectionMode            *string `json:"selectionMode"`
+		SelectedPromptIDs        []uint  `json:"selectedPromptIds"`
+		FixedPromptID            *uint   `json:"fixedPromptId"`
+		ResetCursor              bool    `json:"resetCursor"`
+		ReviewEnabled            *bool   `json:"reviewEnabled"`
+		AutoApproveMinTokens     *int    `json:"autoApproveMinTokens"`
+		RetryOnLowTokens         *bool   `json:"retryOnLowTokens"`
+		RetryRequireManualReview *bool   `json:"retryRequireManualReview"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -1676,12 +1712,708 @@ func (h *AdminHandler) UpdateSVGPromptConfig(c *gin.Context) {
 	if req.ResetCursor {
 		updates["sequential_cursor"] = 0
 	}
+	if req.ReviewEnabled != nil {
+		updates["review_enabled"] = *req.ReviewEnabled
+	}
+	if req.AutoApproveMinTokens != nil {
+		if *req.AutoApproveMinTokens < 100 || *req.AutoApproveMinTokens > 100000 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "autoApproveMinTokens must be between 100 and 100000"})
+			return
+		}
+		updates["auto_approve_min_tokens"] = *req.AutoApproveMinTokens
+	}
+	if req.RetryOnLowTokens != nil {
+		updates["retry_on_low_tokens"] = *req.RetryOnLowTokens
+	}
+	if req.RetryRequireManualReview != nil {
+		updates["retry_require_manual_review"] = *req.RetryRequireManualReview
+	}
 
 	if err := h.db.WithContext(ctx).Model(cfg).Updates(updates).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	h.respondSVGPrompts(c)
+}
+
+func (h *AdminHandler) countPendingSVGReviewGroups(ctx context.Context) (int, error) {
+	var cnt int64
+	if err := h.db.WithContext(ctx).
+		Raw("SELECT COUNT(DISTINCT COALESCE(NULLIF(review_group_id, ''), run_uid)) FROM probe_runs WHERE suite = ? AND review_status = ?", "panda", "pending_review").
+		Scan(&cnt).Error; err != nil {
+		return 0, err
+	}
+	return int(cnt), nil
+}
+
+func (h *AdminHandler) ListSVGReviews(c *gin.Context) {
+	statusFilter := strings.TrimSpace(c.DefaultQuery("status", "pending_review"))
+	switch statusFilter {
+	case "pending_review", "approved", "rejected", "all":
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid status filter (expected pending_review, approved, rejected, or all)"})
+		return
+	}
+	limit := 15
+	if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
+		if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 {
+			if parsed > 50 {
+				parsed = 50
+			}
+			limit = parsed
+		}
+	}
+	offset := 0
+	if rawOffset := strings.TrimSpace(c.Query("offset")); rawOffset != "" {
+		if parsed, err := strconv.Atoi(rawOffset); err == nil && parsed >= 0 {
+			offset = parsed
+		}
+	}
+
+	ctx := c.Request.Context()
+	cfg, cfgErr := h.ensureSVGPromptConfig(ctx)
+	if cfgErr != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load review config"})
+		return
+	}
+	minTokens := cfg.AutoApproveMinTokens
+	if minTokens <= 0 {
+		minTokens = 2000
+	}
+
+	// H4 / M4: Aggregate across ALL panda review groups in SQL first (never truncated to latest 300 rows),
+	// then paginate group keys and batch-load ONLY the current page's runs/artworks/artifacts!
+	type groupSummaryRow struct {
+		GroupKey    string `gorm:"column:grp_key"`
+		MaxID       uint   `gorm:"column:max_id"`
+		PendingCnt  int    `gorm:"column:pending_cnt"`
+		ApprovedCnt int    `gorm:"column:approved_cnt"`
+	}
+	var summaryRows []groupSummaryRow
+	if err := h.db.WithContext(ctx).Raw(`
+		SELECT
+			COALESCE(NULLIF(review_group_id, ''), run_uid) AS grp_key,
+			MAX(id) AS max_id,
+			SUM(CASE WHEN review_status = 'pending_review' THEN 1 ELSE 0 END) AS pending_cnt,
+			SUM(CASE WHEN review_status IN ('approved', 'auto_approved', '') OR review_status IS NULL THEN 1 ELSE 0 END) AS approved_cnt
+		FROM probe_runs
+		WHERE suite = ?
+		GROUP BY COALESCE(NULLIF(review_group_id, ''), run_uid)
+		ORDER BY max_id DESC
+	`, "panda").Scan(&summaryRows).Error; err != nil {
+		log.Printf("[admin svg reviews] aggregate review groups failed: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to aggregate svg review groups"})
+		return
+	}
+
+	classifySummary := func(row groupSummaryRow) string {
+		if row.PendingCnt > 0 {
+			return "pending_review"
+		}
+		if row.ApprovedCnt > 0 {
+			return "approved"
+		}
+		return "rejected"
+	}
+
+	var pendingCnt, approvedCnt, rejectedCnt int
+	matchedKeys := make([]string, 0, len(summaryRows))
+	matchedStatus := make(map[string]string, len(summaryRows))
+	for _, row := range summaryRows {
+		st := classifySummary(row)
+		switch st {
+		case "pending_review":
+			pendingCnt++
+		case "approved":
+			approvedCnt++
+		case "rejected":
+			rejectedCnt++
+		}
+		if statusFilter == "all" || statusFilter == st {
+			matchedKeys = append(matchedKeys, row.GroupKey)
+			matchedStatus[row.GroupKey] = st
+		}
+	}
+
+	totalMatched := len(matchedKeys)
+	if offset > totalMatched {
+		offset = totalMatched
+	}
+	end := offset + limit
+	if end > totalMatched {
+		end = totalMatched
+	}
+	pageKeys := matchedKeys[offset:end]
+	hasMore := end < totalMatched
+
+	if len(pageKeys) == 0 {
+		c.JSON(http.StatusOK, gin.H{
+			"config": gin.H{
+				"reviewEnabled":            cfg.ReviewEnabled,
+				"autoApproveMinTokens":     minTokens,
+				"retryOnLowTokens":         cfg.RetryOnLowTokens,
+				"retryRequireManualReview": cfg.RetryRequireManualReview,
+			},
+			"counts": gin.H{
+				"pending":  pendingCnt,
+				"approved": approvedCnt,
+				"rejected": rejectedCnt,
+				"total":    pendingCnt + approvedCnt + rejectedCnt,
+			},
+			"pagination": gin.H{
+				"offset":     offset,
+				"limit":      limit,
+				"total":      totalMatched,
+				"hasMore":    false,
+				"nextOffset": end,
+			},
+			"groups": []gin.H{},
+		})
+		return
+	}
+
+	var pageRuns []model.ProbeRun
+	if err := h.db.WithContext(ctx).
+		Where("suite = ? AND (review_group_id IN ? OR ((review_group_id = '' OR review_group_id IS NULL) AND run_uid IN ?))", "panda", pageKeys, pageKeys).
+		Order("attempt_no ASC, created_at ASC, id ASC").
+		Find(&pageRuns).Error; err != nil {
+		log.Printf("[admin svg reviews] load page runs failed: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load svg review runs"})
+		return
+	}
+
+	allUIDs := make([]string, 0, len(pageRuns))
+	for _, r := range pageRuns {
+		allUIDs = append(allUIDs, r.RunUID)
+	}
+
+	// M5: Propagate DB errors instead of silently returning empty artworks/artifacts.
+	artByUID := make(map[string]model.PandaArtwork, len(allUIDs))
+	artifactByUID := make(map[string]model.ProbeArtifact, len(allUIDs))
+	if len(allUIDs) > 0 {
+		var arts []model.PandaArtwork
+		if err := h.db.WithContext(ctx).Where("run_uid IN ?", allUIDs).Find(&arts).Error; err != nil {
+			log.Printf("[admin svg reviews] load page artworks failed: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load svg review artworks"})
+			return
+		}
+		for _, a := range arts {
+			artByUID[a.RunUID] = a
+		}
+
+		var artifacts []model.ProbeArtifact
+		if err := h.db.WithContext(ctx).
+			Select("run_uid", "prompt", "finish_reason", "audit_error").
+			Where("run_uid IN ?", allUIDs).
+			Find(&artifacts).Error; err != nil {
+			log.Printf("[admin svg reviews] load page artifacts failed: %v", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load svg review artifacts"})
+			return
+		}
+		for _, a := range artifacts {
+			artifactByUID[a.RunUID] = a
+		}
+	}
+
+	runsByGroup := make(map[string][]model.ProbeRun, len(pageKeys))
+	for _, r := range pageRuns {
+		key := strings.TrimSpace(r.ReviewGroupID)
+		if key == "" {
+			key = r.RunUID
+		}
+		runsByGroup[key] = append(runsByGroup[key], r)
+	}
+
+	groupDTOs := make([]gin.H, 0, len(pageKeys))
+	for _, key := range pageKeys {
+		grpRuns := runsByGroup[key]
+		if len(grpRuns) == 0 {
+			continue
+		}
+		sort.Slice(grpRuns, func(i, j int) bool {
+			ai := grpRuns[i].AttemptNo
+			aj := grpRuns[j].AttemptNo
+			if ai <= 0 {
+				ai = 1
+			}
+			if aj <= 0 {
+				aj = 1
+			}
+			if ai != aj {
+				return ai < aj
+			}
+			if !grpRuns[i].CreatedAt.Equal(grpRuns[j].CreatedAt) {
+				return grpRuns[i].CreatedAt.Before(grpRuns[j].CreatedAt)
+			}
+			return grpRuns[i].ID < grpRuns[j].ID
+		})
+
+		first := grpRuns[0]
+		createdAt := first.CreatedAt
+		updatedAt := first.CreatedAt
+		attempts := make([]gin.H, 0, len(grpRuns))
+		for _, r := range grpRuns {
+			if r.CreatedAt.Before(createdAt) {
+				createdAt = r.CreatedAt
+			}
+			if r.CreatedAt.After(updatedAt) {
+				updatedAt = r.CreatedAt
+			}
+			art, hasArt := artByUID[r.RunUID]
+			artifact := artifactByUID[r.RunUID]
+			checks := []probe.PandaCheckItem{}
+			if hasArt && art.ChecksJSON != "" {
+				_ = json.Unmarshal([]byte(art.ChecksJSON), &checks)
+			}
+			// M6: When XML/structural validation failed (no PandaArtwork), fall back to ProbeRun.SnapshotJSON.panda.checks!
+			if len(checks) == 0 && strings.TrimSpace(r.SnapshotJSON) != "" {
+				var snap struct {
+					Panda struct {
+						Checks []probe.PandaCheckItem `json:"checks"`
+					} `json:"panda"`
+				}
+				if err := json.Unmarshal([]byte(r.SnapshotJSON), &snap); err == nil && len(snap.Panda.Checks) > 0 {
+					checks = snap.Panda.Checks
+				}
+			}
+			if checks == nil {
+				checks = []probe.PandaCheckItem{}
+			}
+			attemptNo := r.AttemptNo
+			if attemptNo <= 0 {
+				attemptNo = 1
+			}
+			reviewStatus := r.ReviewStatus
+			if reviewStatus == "" {
+				reviewStatus = "auto_approved"
+			}
+			promptTitle := strings.TrimSpace(r.PromptTitle)
+			if promptTitle == "" && hasArt {
+				promptTitle = strings.TrimSpace(art.SceneTitle)
+			}
+			attempts = append(attempts, gin.H{
+				"runUid":           r.RunUID,
+				"attemptNo":        attemptNo,
+				"parentRunUid":     r.ParentRunUID,
+				"triggerType":      r.TriggerType,
+				"channelId":        r.ChannelID,
+				"channelName":      r.ChannelName,
+				"sub2AccountId":    r.Sub2AccountID,
+				"sub2GroupId":      r.Sub2GroupID,
+				"groupName":        r.GroupName,
+				"baseUrl":          r.BaseURLDisplay,
+				"model":            r.RequestedModel,
+				"effectiveModel":   r.EffectiveModel,
+				"responseModel":    r.ResponseModel,
+				"promptId":         r.PromptID,
+				"promptTitle":      promptTitle,
+				"prompt":           artifact.Prompt,
+				"verdict":          r.Verdict,
+				"totalScore":       r.TotalScore,
+				"metaScore":        r.MetaScore,
+				"pandaScore":       r.PandaScore,
+				"httpStatus":       r.HTTPStatus,
+				"errorMessage":     r.ErrorMessage,
+				"redFlags":         service.ParseStringSliceJSON(r.RedFlagsJSON),
+				"inputTokens":      r.InputTokens,
+				"outputTokens":     r.OutputTokens,
+				"reasoningTokens":  r.ReasoningTokens,
+				"ttftMs":           r.TtftMs,
+				"firstTokenMs":     r.FirstTokenMs,
+				"totalMs":          r.TotalMs,
+				"finishReason":     artifact.FinishReason,
+				"auditError":       artifact.AuditError,
+				"hasArtwork":       hasArt && art.SanitizedSVG != "",
+				"svgElementsCount": art.SVGElementsCount,
+				"sanitizedSvg":     art.SanitizedSVG,
+				"svgBytes":         len(art.SanitizedSVG),
+				"judgeUsed":        art.JudgeUsed,
+				"judgeModel":       art.JudgeModel,
+				"judgeReason":      art.JudgeReason,
+				"checks":           checks,
+				"reviewStatus":     reviewStatus,
+				"reviewReason":     r.ReviewReason,
+				"reviewedAt":       r.ReviewedAt,
+				"createdAt":        r.CreatedAt,
+			})
+		}
+
+		groupDTOs = append(groupDTOs, gin.H{
+			"reviewGroupId": key,
+			"groupName":     first.GroupName,
+			"sub2GroupId":   first.Sub2GroupID,
+			"model":         first.RequestedModel,
+			"status":        matchedStatus[key],
+			"attemptCount":  len(attempts),
+			"createdAt":     createdAt,
+			"updatedAt":     updatedAt,
+			"attempts":      attempts,
+		})
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"config": gin.H{
+			"reviewEnabled":            cfg.ReviewEnabled,
+			"autoApproveMinTokens":     minTokens,
+			"retryOnLowTokens":         cfg.RetryOnLowTokens,
+			"retryRequireManualReview": cfg.RetryRequireManualReview,
+		},
+		"counts": gin.H{
+			"pending":  pendingCnt,
+			"approved": approvedCnt,
+			"rejected": rejectedCnt,
+			"total":    pendingCnt + approvedCnt + rejectedCnt,
+		},
+		"pagination": gin.H{
+			"offset":     offset,
+			"limit":      limit,
+			"total":      totalMatched,
+			"hasMore":    hasMore,
+			"nextOffset": end,
+		},
+		"groups": groupDTOs,
+	})
+}
+
+var (
+	errReviewRunNotFound = errors.New("svg probe run not found")
+	errReviewNoArtwork   = errors.New("svg probe run has no valid artwork")
+	errReviewConflict    = errors.New("svg review status conflict")
+)
+
+func formatFinalReviewReason(existingReason, decisionLabel, note string) string {
+	base := strings.TrimSpace(existingReason)
+	if idx := strings.Index(base, "｜"); idx >= 0 {
+		base = strings.TrimSpace(base[:idx])
+	}
+	suffix := decisionLabel
+	if cleanNote := strings.TrimSpace(note); cleanNote != "" {
+		suffix = decisionLabel + "：" + cleanNote
+	}
+	if base == "" {
+		return suffix
+	}
+	return base + "｜" + suffix
+}
+
+// recomputeChannelsTx recomputes rolling quality/health state for all affected channels inside the
+// caller's DB transaction in deterministic order (R2-H2, R4-M2):
+// pre-locks all distinct sub2_group_policies (id ASC FOR SHARE) BEFORE locking channel_configs (id ASC FOR UPDATE),
+// matching UpdateGroupPolicy's lock order to eliminate PostgreSQL deadlocks even across multi-group batches.
+func (h *AdminHandler) recomputeChannelsTx(tx *gorm.DB, affectedChSet map[uint]struct{}) error {
+	if h.runner == nil || len(affectedChSet) == 0 {
+		return nil
+	}
+	chIDs := make([]uint, 0, len(affectedChSet))
+	for chID := range affectedChSet {
+		if chID > 0 {
+			chIDs = append(chIDs, chID)
+		}
+	}
+	sort.Slice(chIDs, func(i, j int) bool { return chIDs[i] < chIDs[j] })
+	if tx.Dialector != nil && tx.Dialector.Name() == "postgres" && len(chIDs) > 0 {
+		var chMetas []model.ChannelConfig
+		if err := tx.Select("source_id", "sub2_group_id").Where("id IN ?", chIDs).Find(&chMetas).Error; err != nil {
+			return fmt.Errorf("load channel group keys for policy pre-lock: %w", err)
+		}
+		if len(chMetas) > 0 {
+			seenKey := make(map[string]struct{}, len(chMetas))
+			var policyIDs []uint
+			for _, m := range chMetas {
+				k := fmt.Sprintf("%d:%d", m.SourceID, m.Sub2GroupID)
+				if _, ok := seenKey[k]; ok {
+					continue
+				}
+				seenKey[k] = struct{}{}
+				var pid uint
+				if err := tx.Model(&model.Sub2GroupPolicy{}).
+					Select("id").
+					Where("source_id = ? AND sub2_group_id = ?", m.SourceID, m.Sub2GroupID).
+					Scan(&pid).Error; err != nil {
+					return fmt.Errorf("resolve policy id for pre-lock: %w", err)
+				}
+				if pid > 0 {
+					policyIDs = append(policyIDs, pid)
+				}
+			}
+			if len(policyIDs) > 0 {
+				sort.Slice(policyIDs, func(i, j int) bool { return policyIDs[i] < policyIDs[j] })
+				var lockedPolicies []model.Sub2GroupPolicy
+				if err := tx.Select("id").
+					Where("id IN ?", policyIDs).
+					Order("id ASC").
+					Clauses(clause.Locking{Strength: "SHARE"}).
+					Find(&lockedPolicies).Error; err != nil {
+					return fmt.Errorf("pre-lock group policies: %w", err)
+				}
+			}
+		}
+	}
+	for _, chID := range chIDs {
+		if err := h.runner.RecomputeChannelRollingStateTx(tx, chID); err != nil {
+			return fmt.Errorf("recompute channel %d rolling state: %w", chID, err)
+		}
+	}
+	return nil
+}
+
+// lockReviewGroupMembersTx implements two-phase anchor locking (R2-H1):
+// 1. Acquire FOR UPDATE on the group's anchor row (lowest ID / attempt 1), serializing with applyFinalizedGroupGuardTx.
+// 2. After acquiring the anchor lock, run a FRESH statement to fetch & lock ALL group members (including any attempt-2
+//    row committed right before the lock was granted under PostgreSQL READ COMMITTED).
+func lockReviewGroupMembersTx(tx *gorm.DB, reviewGroupID, fallbackRunUID string) ([]model.ProbeRun, error) {
+	isPG := tx.Dialector != nil && tx.Dialector.Name() == "postgres"
+
+	buildScope := func() *gorm.DB {
+		q := tx.Where("suite = ?", "panda")
+		if strings.TrimSpace(reviewGroupID) != "" {
+			return q.Where("review_group_id = ?", reviewGroupID)
+		}
+		return q.Where("run_uid = ?", fallbackRunUID)
+	}
+
+	var anchor model.ProbeRun
+	anchorQ := buildScope().Select("id").Order("id ASC").Limit(1)
+	if isPG {
+		anchorQ = anchorQ.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	if err := anchorQ.First(&anchor).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, errReviewRunNotFound
+		}
+		return nil, err
+	}
+
+	var members []model.ProbeRun
+	membersQ := buildScope().Order("id ASC")
+	if isPG {
+		membersQ = membersQ.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	if err := membersQ.Find(&members).Error; err != nil {
+		return nil, err
+	}
+	return members, nil
+}
+
+func (h *AdminHandler) DecideSVGReview(c *gin.Context) {
+	uid := strings.TrimSpace(c.Param("uid"))
+	if uid == "" || len(uid) > 64 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid run uid"})
+		return
+	}
+	var req struct {
+		Decision       string `json:"decision" binding:"required"`
+		ExpectedStatus string `json:"expectedStatus"`
+		RejectSiblings *bool  `json:"rejectSiblings"`
+		Note           string `json:"note"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid decision payload: " + err.Error()})
+		return
+	}
+	decision := strings.ToLower(strings.TrimSpace(req.Decision))
+	if decision != "approve" && decision != "reject" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "decision must be 'approve' or 'reject'"})
+		return
+	}
+	expectedStatus := strings.TrimSpace(req.ExpectedStatus)
+	note := strings.TrimSpace(req.Note)
+	rejectSiblings := true
+	if req.RejectSiblings != nil {
+		rejectSiblings = *req.RejectSiblings
+	}
+
+	ctx := c.Request.Context()
+	now := time.Now().UTC()
+	nextStatus := "approved"
+	decisionLabel := "管理员人工放行"
+	if decision == "reject" {
+		nextStatus = "rejected"
+		decisionLabel = "管理员人工驳回隐藏"
+	}
+
+	affectedChSet := make(map[uint]struct{})
+	txErr := h.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// H3 / R2-H1: Two-phase anchor lock serializes with attempt-2 persistence and concurrent admins.
+		var probeMeta model.ProbeRun
+		if err := tx.Select("id", "run_uid", "review_group_id").
+			Where("run_uid = ? AND suite = ?", uid, "panda").
+			First(&probeMeta).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errReviewRunNotFound
+			}
+			return err
+		}
+
+		groupRuns, err := lockReviewGroupMembersTx(tx, probeMeta.ReviewGroupID, uid)
+		if err != nil {
+			return err
+		}
+
+		var targetRun *model.ProbeRun
+		for i := range groupRuns {
+			if groupRuns[i].ChannelID > 0 {
+				affectedChSet[groupRuns[i].ChannelID] = struct{}{}
+			}
+			if groupRuns[i].RunUID == uid {
+				targetRun = &groupRuns[i]
+			}
+		}
+		if targetRun == nil {
+			return errReviewRunNotFound
+		}
+
+		// Optimistic concurrency guard: reject stale UI decisions with 409 Conflict.
+		if expectedStatus != "" && targetRun.ReviewStatus != expectedStatus {
+			return errReviewConflict
+		}
+
+		// M5: Distinguish missing artwork (400) from real DB errors (500).
+		if decision == "approve" {
+			var art model.PandaArtwork
+			if err := tx.Select("id", "sanitized_svg").Where("run_uid = ?", uid).First(&art).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return errReviewNoArtwork
+				}
+				return err
+			}
+			if strings.TrimSpace(art.SanitizedSVG) == "" {
+				return errReviewNoArtwork
+			}
+		}
+
+		reasonText := formatFinalReviewReason(targetRun.ReviewReason, decisionLabel, note)
+		updates := map[string]any{
+			"review_status": nextStatus,
+			"review_reason": reasonText,
+			"reviewed_at":   now,
+		}
+		res := tx.Model(&model.ProbeRun{}).Where("id = ?", targetRun.ID).Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errReviewRunNotFound
+		}
+		if err := tx.Model(&model.PandaArtwork{}).Where("run_uid = ?", uid).Updates(updates).Error; err != nil {
+			return err
+		}
+
+		// H3: Mutual exclusion — when approving with rejectSiblings=true, reject ALL non-rejected siblings
+		// (including pending_review and any previously approved sibling) so at most one version per group is public.
+		if decision == "approve" && rejectSiblings && strings.TrimSpace(targetRun.ReviewGroupID) != "" {
+			for _, sib := range groupRuns {
+				if sib.RunUID == uid || sib.ReviewStatus == "rejected" {
+					continue
+				}
+				sibReason := formatFinalReviewReason(sib.ReviewReason, "同组另一版本已人工放行，本版本归档隐藏", "")
+				sibUpdates := map[string]any{
+					"review_status": "rejected",
+					"review_reason": sibReason,
+					"reviewed_at":   now,
+				}
+				if err := tx.Model(&model.ProbeRun{}).Where("id = ?", sib.ID).Updates(sibUpdates).Error; err != nil {
+					return err
+				}
+				if err := tx.Model(&model.PandaArtwork{}).Where("run_uid = ?", sib.RunUID).Updates(sibUpdates).Error; err != nil {
+					return err
+				}
+			}
+		}
+		// H1 / R2-H2: Recompute rolling state for all affected channels ATOMICALLY inside the review transaction!
+		return h.recomputeChannelsTx(tx, affectedChSet)
+	})
+	if txErr != nil {
+		switch {
+		case errors.Is(txErr, errReviewRunNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": "svg probe run not found"})
+		case errors.Is(txErr, errReviewNoArtwork):
+			c.JSON(http.StatusBadRequest, gin.H{"error": "该次探测未生成有效 SVG 作品，无法对外放行"})
+		case errors.Is(txErr, errReviewConflict):
+			c.JSON(http.StatusConflict, gin.H{"error": "该作品的审核状态已被其他操作变更，请刷新后重试"})
+		default:
+			log.Printf("[admin svg review] decide uid=%s failed: %v", uid, txErr)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update svg review status"})
+		}
+		return
+	}
+
+	if h.aggregator != nil {
+		h.aggregator.InvalidateCache()
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":           true,
+		"runUid":       uid,
+		"reviewStatus": nextStatus,
+	})
+}
+
+func (h *AdminHandler) RejectSVGReviewGroup(c *gin.Context) {
+	groupID := strings.TrimSpace(c.Param("groupId"))
+	if groupID == "" || len(groupID) > 64 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid review group id"})
+		return
+	}
+	ctx := c.Request.Context()
+	now := time.Now().UTC()
+	var updated int64
+	affectedChSet := make(map[uint]struct{})
+	if err := h.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Resolve whether groupID matches a review_group_id or a single ungrouped run_uid,
+		// then acquire the two-phase anchor lock so concurrent attempt-2 inserts cannot slip past (R2-H1).
+		var seed model.ProbeRun
+		if err := tx.Select("id", "run_uid", "review_group_id").
+			Where("suite = ? AND (review_group_id = ? OR run_uid = ?)", "panda", groupID, groupID).
+			Order("id ASC").
+			First(&seed).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errReviewRunNotFound
+			}
+			return err
+		}
+		groupRuns, err := lockReviewGroupMembersTx(tx, seed.ReviewGroupID, seed.RunUID)
+		if err != nil {
+			return err
+		}
+		if len(groupRuns) == 0 {
+			return errReviewRunNotFound
+		}
+		for _, r := range groupRuns {
+			if r.ChannelID > 0 {
+				affectedChSet[r.ChannelID] = struct{}{}
+			}
+			reasonText := formatFinalReviewReason(r.ReviewReason, "管理员整组驳回隐藏", "")
+			updates := map[string]any{
+				"review_status": "rejected",
+				"review_reason": reasonText,
+				"reviewed_at":   now,
+			}
+			if err := tx.Model(&model.ProbeRun{}).Where("id = ?", r.ID).Updates(updates).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&model.PandaArtwork{}).Where("run_uid = ?", r.RunUID).Updates(updates).Error; err != nil {
+				return err
+			}
+			updated++
+		}
+		// H1 / R2-H2: Recompute rolling state for all affected channels ATOMICALLY inside the reject-all transaction!
+		return h.recomputeChannelsTx(tx, affectedChSet)
+	}); err != nil {
+		if errors.Is(err, errReviewRunNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "review group not found"})
+			return
+		}
+		log.Printf("[admin svg review] reject group=%s failed: %v", groupID, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to reject svg review group"})
+		return
+	}
+	if h.aggregator != nil {
+		h.aggregator.InvalidateCache()
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ok":       true,
+		"rejected": updated,
+	})
 }
 
 func (h *AdminHandler) ReorderSVGPrompts(c *gin.Context) {
@@ -1928,28 +2660,24 @@ func (h *AdminHandler) deleteProbeRunsAndRecompute(ctx context.Context, targets 
 				end = len(uids)
 			}
 			batch := uids[start:end]
-			if err := tx.Where("run_uid IN ?", batch).Delete(&model.ProbeArtifact{}).Error; err != nil {
+			// H3: Match review transaction table order (probe_runs -> panda_artworks -> probe_artifacts)
+			// to avoid lock-order inversion deadlocks under PostgreSQL concurrency.
+			if err := tx.Where("run_uid IN ?", batch).Delete(&model.ProbeRun{}).Error; err != nil {
 				return err
 			}
 			if err := tx.Where("run_uid IN ?", batch).Delete(&model.PandaArtwork{}).Error; err != nil {
 				return err
 			}
-			if err := tx.Where("run_uid IN ?", batch).Delete(&model.ProbeRun{}).Error; err != nil {
+			if err := tx.Where("run_uid IN ?", batch).Delete(&model.ProbeArtifact{}).Error; err != nil {
 				return err
 			}
 		}
-		return nil
+		// Also recompute affected channels atomically inside the delete transaction (R2-H2).
+		return h.recomputeChannelsTx(tx, affectedChSet)
 	}); err != nil {
 		return 0, 0, err
 	}
 
-	if h.runner != nil {
-		for chID := range affectedChSet {
-			if err := h.runner.RecomputeChannelRollingState(ctx, chID); err != nil {
-				log.Printf("[admin delete runs] recompute rolling state channel=%d failed: %v", chID, err)
-			}
-		}
-	}
 	if h.aggregator != nil {
 		h.aggregator.InvalidateCache()
 	}

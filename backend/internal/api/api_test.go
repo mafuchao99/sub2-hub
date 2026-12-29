@@ -1007,3 +1007,289 @@ func TestAdminDeleteAndBatchDeleteProbeRunsRecomputesState(t *testing.T) {
 	require.NoError(t, gdb.Model(&model.PandaArtwork{}).Count(&artworkCnt).Error)
 	assert.Equal(t, int64(0), artworkCnt, "associated panda_artworks must be deleted")
 }
+
+func TestAdminSVGReviewListDecideAndConfig(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{
+		DatabaseDriver:        "sqlite",
+		DatabaseDSN:           ":memory:",
+		AdminToken:            "test-admin-token-123456",
+		EmbedSecret:           "test-embed-secret-123456",
+		EncryptionKey:         "test-encryption-key-32-bytes!!!!",
+		RequireEmbedToken:     false,
+		AllowedFrameAncestors: "'self'",
+		Location:              time.UTC,
+	}
+	gdb, err := db.Open(cfg)
+	require.NoError(t, err)
+	cipher := crypto.NewCipher(cfg.EncryptionKey)
+	reader := sub2.NewPGReader()
+	t.Cleanup(reader.Close)
+	syncSvc := service.NewSyncService(gdb, cipher, reader)
+	agg := service.NewAggregatorService(gdb, cfg.Location)
+	runner := service.NewProbeRunner(gdb, cipher, reader, probe.NewOpenAIClient(5*time.Second), nil, nil, 2)
+	runner.SetAggregator(agg)
+	pubH := NewPublicHandler(agg)
+	admH := NewAdminHandler(cfg, gdb, cipher, reader, syncSvc, runner, agg)
+	router := NewRouter(cfg, pubH, admH, nil)
+
+	src := model.Sub2Source{Name: "s-rev", Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+	policy := model.Sub2GroupPolicy{
+		SourceID: src.ID, Sub2GroupID: 40, GroupName: "group-40", DisplayAlias: "Group 40", Platform: "openai",
+		Sub2Status: "active", TargetModel: "gpt-6.3-astra", APIMode: "responses", ReasoningEffort: "high",
+		MinReasoningTokens: 80, ScheduleMode: "interval", IntervalMinutes: 60, WindowStart: "09:00", WindowEnd: "23:00",
+		FixedTimesJSON: "[]", ExcludeKeywordsJSON: "[]", NewAPIChannelIDsJSON: "[]",
+		EnablePandaProbe: true, PandaIntervalMinutes: 60, OnlyAPIKey: true, OnlySchedulable: true, Enabled: true,
+	}
+	require.NoError(t, gdb.Create(&policy).Error)
+	now := time.Now().UTC()
+	ch1 := model.ChannelConfig{
+		SourceID: src.ID, Sub2GroupID: 40, Sub2AccountID: 4001, Name: "ch-1", AccountType: "apikey",
+		Sub2Status: "active", Sub2Schedulable: true, Weight: 10, ProbeEnabled: true, LastStatus: "healthy",
+		LastScore: 95, LastProbedModel: "gpt-6.3-astra", LastProbedAt: &now, RedFlagsJSON: "[]",
+	}
+	ch2 := model.ChannelConfig{
+		SourceID: src.ID, Sub2GroupID: 40, Sub2AccountID: 4002, Name: "ch-2", AccountType: "apikey",
+		Sub2Status: "active", Sub2Schedulable: true, Weight: 10, ProbeEnabled: true, LastStatus: "healthy",
+		LastScore: 96, LastProbedModel: "gpt-6.3-astra", LastProbedAt: &now, RedFlagsJSON: "[]",
+	}
+	require.NoError(t, gdb.Create(&ch1).Error)
+	require.NoError(t, gdb.Create(&ch2).Error)
+	line := model.VirtualLine{
+		Slug: "rev-api-line", Name: "Rev API Line", Badge: "Pro", VisibleToPublic: true,
+		HealthyWeightThreshold: 0.7, HealthyScoreThreshold: 85,
+	}
+	require.NoError(t, gdb.Create(&line).Error)
+	require.NoError(t, gdb.Create(&model.VirtualLineBinding{
+		VirtualLineID: line.ID, PolicyID: policy.ID, Sub2GroupID: 40, Weight: 10, IncludeInPublic: true,
+	}).Error)
+
+	// Seed a correlated review pair: Attempt 1 (low tokens) + Attempt 2 (retry on ch2) + 1 failed run without artwork.
+	require.NoError(t, gdb.Create(&model.ProbeRun{
+		RunUID: "rev-a1", SourceID: src.ID, Sub2GroupID: 40, ChannelID: ch1.ID, Sub2AccountID: 4001,
+		ChannelName: "ch-1", GroupName: "group-40", Suite: "panda", TriggerType: "scheduled",
+		RequestedModel: "gpt-6.3-astra", Verdict: "pass", TotalScore: 90, OutputTokens: 1200, ReasoningTokens: 400,
+		PromptID: 1, PromptTitle: "Prompt A", ReviewGroupID: "rev_pair_1", AttemptNo: 1,
+		ReviewStatus: "pending_review", ReviewReason: "输出 1200 tokens <= 2000", RedFlagsJSON: "[]", SnapshotJSON: "{}",
+		CreatedAt: now.Add(-2 * time.Minute),
+	}).Error)
+	require.NoError(t, gdb.Create(&model.PandaArtwork{
+		RunUID: "rev-a1", Sub2GroupID: 40, ChannelID: ch1.ID, Model: "gpt-6.3-astra",
+		SceneTitle: "Prompt A", SceneSubtitle: "sub", RequiredProps: "sub", Passed: true, Score: 90,
+		OutputTokens: 1200, ReasoningTokens: 400, SVGElementsCount: 45,
+		SanitizedSVG: `<svg viewBox="0 0 800 500"><rect width="10" height="10"/></svg>`,
+		ChecksJSON: "[]", PromptID: 1, PromptTitle: "Prompt A", ReviewGroupID: "rev_pair_1", AttemptNo: 1,
+		ReviewStatus: "pending_review", CreatedAt: now.Add(-2 * time.Minute),
+	}).Error)
+	require.NoError(t, gdb.Create(&model.ProbeRun{
+		RunUID: "rev-a2", SourceID: src.ID, Sub2GroupID: 40, ChannelID: ch2.ID, Sub2AccountID: 4002,
+		ChannelName: "ch-2", GroupName: "group-40", Suite: "panda", TriggerType: "review_retry",
+		RequestedModel: "gpt-6.3-astra", Verdict: "pass", TotalScore: 96, OutputTokens: 3400, ReasoningTokens: 520,
+		PromptID: 2, PromptTitle: "Prompt B", ReviewGroupID: "rev_pair_1", AttemptNo: 2, ParentRunUID: "rev-a1",
+		ReviewStatus: "pending_review", ReviewReason: "复测等待人工审核", RedFlagsJSON: "[]", SnapshotJSON: "{}",
+		CreatedAt: now.Add(-1 * time.Minute),
+	}).Error)
+	require.NoError(t, gdb.Create(&model.PandaArtwork{
+		RunUID: "rev-a2", Sub2GroupID: 40, ChannelID: ch2.ID, Model: "gpt-6.3-astra",
+		SceneTitle: "Prompt B", SceneSubtitle: "sub", RequiredProps: "sub", Passed: true, Score: 96,
+		OutputTokens: 3400, ReasoningTokens: 520, SVGElementsCount: 150,
+		SanitizedSVG: `<svg viewBox="0 0 800 500"><circle cx="50" cy="50" r="30"/></svg>`,
+		ChecksJSON: "[]", PromptID: 2, PromptTitle: "Prompt B", ReviewGroupID: "rev_pair_1", AttemptNo: 2, ParentRunUID: "rev-a1",
+		ReviewStatus: "pending_review", CreatedAt: now.Add(-1 * time.Minute),
+	}).Error)
+	require.NoError(t, gdb.Create(&model.ProbeRun{
+		RunUID: "rev-empty", SourceID: src.ID, Sub2GroupID: 40, ChannelID: ch1.ID, Sub2AccountID: 4001,
+		ChannelName: "ch-1", GroupName: "group-40", Suite: "panda", TriggerType: "manual",
+		RequestedModel: "gpt-6.3-astra", Verdict: "infra_error", TotalScore: 0, OutputTokens: 0,
+		ReviewGroupID: "rev_empty_grp", AttemptNo: 1, ReviewStatus: "pending_review",
+		RedFlagsJSON: "[]", SnapshotJSON: "{}", CreatedAt: now,
+	}).Error)
+
+	// 1. List pending reviews -> 2 groups, rev_pair_1 has 2 attempts ordered [1, 2]
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/admin/svg-reviews?status=pending_review", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	var listResp struct {
+		Counts struct {
+			Pending int `json:"pending"`
+		} `json:"counts"`
+		Groups []struct {
+			ReviewGroupID string `json:"reviewGroupId"`
+			Attempts      []struct {
+				RunUID    string `json:"runUid"`
+				AttemptNo int    `json:"attemptNo"`
+			} `json:"attempts"`
+		} `json:"groups"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &listResp))
+	assert.Equal(t, 2, listResp.Counts.Pending)
+	require.Len(t, listResp.Groups, 2)
+	var pairGroupIdx int
+	for i, g := range listResp.Groups {
+		if g.ReviewGroupID == "rev_pair_1" {
+			pairGroupIdx = i
+		}
+	}
+	require.Len(t, listResp.Groups[pairGroupIdx].Attempts, 2)
+	assert.Equal(t, "rev-a1", listResp.Groups[pairGroupIdx].Attempts[0].RunUID)
+	assert.Equal(t, "rev-a2", listResp.Groups[pairGroupIdx].Attempts[1].RunUID)
+
+	// 2. Approving a run with no valid SVG artwork fails with 400
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/svg-reviews/rev-empty/decision", bytes.NewBufferString(`{"decision":"approve"}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+
+	// 3. Approving rev-a2 with rejectSiblings=true releases rev-a2 to public & rejects rev-a1
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/svg-reviews/rev-a2/decision", bytes.NewBufferString(`{"decision":"approve","rejectSiblings":true}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var r1After, r2After model.ProbeRun
+	require.NoError(t, gdb.Where("run_uid = ?", "rev-a1").First(&r1After).Error)
+	require.NoError(t, gdb.Where("run_uid = ?", "rev-a2").First(&r2After).Error)
+	assert.Equal(t, "rejected", r1After.ReviewStatus)
+	assert.Equal(t, "approved", r2After.ReviewStatus)
+
+	// Public artwork endpoint serves rev-a2 now and still 404s rev-a1
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/public/lines/rev-api-line/artworks/rev-a2", nil))
+	assert.Equal(t, http.StatusOK, w.Code)
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/public/lines/rev-api-line/artworks/rev-a1", nil))
+	assert.Equal(t, http.StatusNotFound, w.Code)
+
+	// 4. Reject entire rev_empty_grp
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/svg-reviews/groups/rev_empty_grp/reject-all", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	// 5. Update review config via PUT /api/admin/svg-prompts/config (valid + invalid threshold)
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/api/admin/svg-prompts/config", bytes.NewBufferString(`{"autoApproveMinTokens":50}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, "/api/admin/svg-prompts/config", bytes.NewBufferString(`{"reviewEnabled":true,"autoApproveMinTokens":2500,"retryOnLowTokens":true,"retryRequireManualReview":true}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"autoApproveMinTokens":2500`)
+
+	// 6. H3: Stale expectedStatus returns 409 Conflict; approving rev-a1 with rejectSiblings=true
+	//    mutually excludes already-approved rev-a2 so at most 1 version in the group is public!
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/svg-reviews/rev-a1/decision", bytes.NewBufferString(`{"decision":"approve","expectedStatus":"pending_review","rejectSiblings":true}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusConflict, w.Code, "stale expectedStatus must return 409 Conflict")
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/svg-reviews/rev-a1/decision", bytes.NewBufferString(`{"decision":"approve","expectedStatus":"rejected","rejectSiblings":true}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var r1Mutex, r2Mutex model.ProbeRun
+	require.NoError(t, gdb.Where("run_uid = ?", "rev-a1").First(&r1Mutex).Error)
+	require.NoError(t, gdb.Where("run_uid = ?", "rev-a2").First(&r2Mutex).Error)
+	assert.Equal(t, "approved", r1Mutex.ReviewStatus)
+	assert.Equal(t, "rejected", r2Mutex.ReviewStatus, "mutual exclusion must reject previously approved sibling")
+
+	// H1 / R2-H2: Atomic rolling state recomputation inside the review transaction immediately resets ch2
+	// to pending (score=0) AND revoking rev-a1 immediately resets ch1 & clears stale public scores!
+	var ch2After model.ChannelConfig
+	require.NoError(t, gdb.First(&ch2After, ch2.ID).Error)
+	assert.Equal(t, "pending", ch2After.LastStatus)
+	assert.Equal(t, 0.0, ch2After.LastScore)
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/svg-reviews/rev-a1/decision", bytes.NewBufferString(`{"decision":"reject","expectedStatus":"approved"}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var ch1AfterRevoke model.ChannelConfig
+	require.NoError(t, gdb.First(&ch1AfterRevoke, ch1.ID).Error)
+	assert.Equal(t, "pending", ch1AfterRevoke.LastStatus)
+	assert.Equal(t, 0.0, ch1AfterRevoke.LastScore)
+
+	// R4-L1: Decode /api/public/lines explicitly and assert overallScore, healthyWeightRatio, and models are all cleared.
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/public/lines", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	var pubLinesResp struct {
+		Lines []struct {
+			Slug               string  `json:"slug"`
+			OverallScore       float64 `json:"overallScore"`
+			HealthyWeightRatio float64 `json:"healthyWeightRatio"`
+			Models             []any   `json:"models"`
+		} `json:"lines"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &pubLinesResp))
+	foundRevLine := false
+	for _, l := range pubLinesResp.Lines {
+		if l.Slug == "rev-api-line" {
+			foundRevLine = true
+			assert.Equal(t, 0.0, l.OverallScore, "revoked sole SVG must clear overallScore")
+			assert.Equal(t, 0.0, l.HealthyWeightRatio, "revoked sole SVG must clear healthyWeightRatio")
+			assert.Empty(t, l.Models, "revoked sole SVG must clear public line models")
+		}
+	}
+	assert.True(t, foundRevLine, "expected rev-api-line in public lines response")
+
+	// 7. H4 + M6: Old pending run with SnapshotJSON checks (no artwork) remains visible even after 20 newer auto_approved groups
+	require.NoError(t, gdb.Create(&model.ProbeRun{
+		RunUID: "old-pending-diag", SourceID: src.ID, Sub2GroupID: 40, ChannelID: ch1.ID, Sub2AccountID: 4001,
+		ChannelName: "ch-1", GroupName: "group-40", Suite: "panda", TriggerType: "manual",
+		RequestedModel: "gpt-6.3-astra", Verdict: "degraded", TotalScore: 20, OutputTokens: 300,
+		ReviewGroupID: "rev_old_diag", AttemptNo: 1, ReviewStatus: "pending_review",
+		RedFlagsJSON: `["panda_svg_too_simple"]`,
+		SnapshotJSON: `{"panda":{"checks":[{"label":"矢量复杂度与防敷衍基线","passed":false,"detail":"图元数量不足"}]}}`,
+		CreatedAt:    now.Add(-48 * time.Hour),
+	}).Error)
+	for i := 0; i < 20; i++ {
+		uid := fmt.Sprintf("auto-newer-%d", i)
+		require.NoError(t, gdb.Create(&model.ProbeRun{
+			RunUID: uid, SourceID: src.ID, Sub2GroupID: 40, ChannelID: ch1.ID, Sub2AccountID: 4001,
+			ChannelName: "ch-1", GroupName: "group-40", Suite: "panda", TriggerType: "scheduled",
+			RequestedModel: "gpt-6.3-astra", Verdict: "pass", TotalScore: 95, OutputTokens: 3200,
+			ReviewStatus: "auto_approved", RedFlagsJSON: "[]", SnapshotJSON: "{}",
+			CreatedAt: now.Add(time.Duration(i+1) * time.Minute),
+		}).Error)
+	}
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/admin/svg-reviews?status=pending_review&limit=10&offset=0", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), "old-pending-diag")
+	assert.Contains(t, w.Body.String(), "矢量复杂度与防敷衍基线", "M6: failed run without artwork must still expose SnapshotJSON checks")
+
+	// H4: Pagination metadata on approved tab
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/admin/svg-reviews?status=approved&limit=10&offset=0", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"hasMore":true`)
+	assert.Contains(t, w.Body.String(), `"nextOffset":10`)
+}

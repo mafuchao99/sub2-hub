@@ -525,6 +525,9 @@ func (s *Scheduler) runJobSafely(ctx context.Context, workerID int, job probeJob
 				log.Printf("[scheduler worker-%d] probe done channel=%d suite=%s model=%s verdict=%s http=%d ttft_ms=%d total_ms=%d score=%.1f reasoning=%d",
 					workerID, job.ChannelID, suite, run.RequestedModel, run.Verdict, run.HTTPStatus, run.TtftMs, run.TotalMs, run.TotalScore, run.ReasoningTokens)
 			}
+			if suite == "panda" && s.runner.ShouldScheduleSVGReviewRetry(ctx, run) && ctx.Err() == nil && s.isJobStillAuthorized(ctx, job.Guard, "panda") {
+				s.runSVGReviewRetry(ctx, workerID, job.PolicyID, suiteCycleID, run, job.Guard)
+			}
 		}
 
 		s.releaseQueuedSuites(job.ChannelID, []string{suite})
@@ -638,6 +641,9 @@ func (s *Scheduler) runOneSuiteFallback(ctx context.Context, workerID int, suite
 			log.Printf("[scheduler worker-%d] probe done (%s) channel=%d suite=%s model=%s verdict=%s http=%d ttft_ms=%d total_ms=%d score=%.1f reasoning=%d",
 				workerID, label, fbID, suite, run.RequestedModel, run.Verdict, run.HTTPStatus, run.TtftMs, run.TotalMs, run.TotalScore, run.ReasoningTokens)
 		}
+		if suite == "panda" && s.runner.ShouldScheduleSVGReviewRetry(ctx, run) && ctx.Err() == nil && s.isJobStillAuthorized(ctx, guard, "panda") {
+			s.runSVGReviewRetry(ctx, workerID, policyID, cycleID, run, guard)
+		}
 		return true
 	}
 	if errors.Is(err, ErrProbeInFlight) && ctx.Err() == nil && s.isJobStillAuthorized(ctx, guard, suite) {
@@ -658,6 +664,135 @@ func (s *Scheduler) runOneSuiteFallback(ctx context.Context, workerID int, suite
 		log.Printf("[scheduler worker-%d] probe (%s) channel=%d suite=%s error: %v", workerID, label, fbID, suite, err)
 	}
 	return true
+}
+
+// runSVGReviewRetry triggers at most one alternate-channel, alternate-prompt SVG retry when a scheduled
+// panda probe fell into pending_review (e.g. output_tokens <= threshold or failed verification).
+func (s *Scheduler) runSVGReviewRetry(
+	ctx context.Context,
+	workerID int,
+	policyID uint,
+	cycleID string,
+	firstRun *model.ProbeRun,
+	guard *probeScheduleGuard,
+) {
+	if firstRun == nil || firstRun.AttemptNo > 1 || firstRun.ReviewGroupID == "" {
+		return
+	}
+	// H2: Check upfront whether an alternate enabled SVG prompt exists before traversing channels.
+	hasAltPrompt, altErr := s.runner.HasAlternateSVGPrompt(ctx, firstRun.PromptID)
+	if altErr != nil {
+		log.Printf("[scheduler worker-%d] check alternate svg prompt failed: %v", workerID, altErr)
+		return
+	}
+	if !hasAltPrompt {
+		s.runner.AppendReviewNote(ctx, firstRun.RunUID, "词库暂无其他已启用提示词，未执行换词复测")
+		return
+	}
+	var policy model.Sub2GroupPolicy
+	if err := s.db.WithContext(ctx).First(&policy, policyID).Error; err != nil {
+		return
+	}
+	var channels []model.ChannelConfig
+	if err := s.db.WithContext(ctx).
+		Where("source_id = ? AND sub2_group_id = ?", policy.SourceID, policy.Sub2GroupID).
+		Order("id ASC").
+		Find(&channels).Error; err != nil {
+		return
+	}
+
+	candidates := make([]model.ChannelConfig, 0, len(channels))
+	for _, ch := range channels {
+		if ch.ID == firstRun.ChannelID {
+			continue
+		}
+		if ChannelSkipReason(policy, ch) != "" {
+			continue
+		}
+		candidates = append(candidates, ch)
+	}
+	if len(candidates) == 0 {
+		s.runner.AppendReviewNote(ctx, firstRun.RunUID, "同组暂无其他可用渠道，未执行换渠道复测")
+		return
+	}
+
+	sort.SliceStable(candidates, func(i, j int) bool {
+		hi := candidates[i].LastStatus == "healthy"
+		hj := candidates[j].LastStatus == "healthy"
+		if hi != hj {
+			return hi
+		}
+		ti := candidates[i].LastPandaProbedAt
+		tj := candidates[j].LastPandaProbedAt
+		if ti == nil && tj != nil {
+			return true
+		}
+		if ti != nil && tj == nil {
+			return false
+		}
+		if ti != nil && tj != nil && !ti.Equal(*tj) {
+			return ti.Before(*tj)
+		}
+		return candidates[i].ID < candidates[j].ID
+	})
+
+	guardCheck := func(checkCtx context.Context) bool {
+		return s.isJobStillAuthorized(checkCtx, guard, "panda")
+	}
+
+	executed := false
+	for _, cand := range candidates {
+		if ctx.Err() != nil || !s.isJobStillAuthorized(ctx, guard, "panda") {
+			return
+		}
+		key := fmt.Sprintf("%d:panda", cand.ID)
+		s.qMu.Lock()
+		if _, exists := s.queued[key]; exists {
+			s.qMu.Unlock()
+			continue
+		}
+		s.queued[key] = struct{}{}
+		s.queuedCycle[key] = cycleID
+		s.qMu.Unlock()
+
+		stop := func() bool {
+			defer s.releaseQueuedSuites(cand.ID, []string{"panda"})
+			if !s.isJobStillAuthorized(ctx, guard, "panda") {
+				return true
+			}
+			s.markSuiteAttempted("panda", cand.ID, s.now().UTC())
+			retryRun, retryErr := s.runner.RunChannelProbeWithMeta(ctx, cand.ID, "panda", false, guardCheck, ProbeExecMeta{
+				CycleID:         cycleID,
+				TriggerType:     "review_retry",
+				ExcludePromptID: firstRun.PromptID,
+				ReviewGroupID:   firstRun.ReviewGroupID,
+				AttemptNo:       2,
+				ParentRunUID:    firstRun.RunUID,
+			})
+			if retryErr == nil {
+				executed = true
+				log.Printf("[scheduler worker-%d] svg review retry done group=%s orig_ch=%d retry_ch=%d orig_prompt=%d retry_prompt=%d verdict=%s output_tokens=%d",
+					workerID, firstRun.ReviewGroupID, firstRun.ChannelID, cand.ID, firstRun.PromptID, retryRun.PromptID, retryRun.Verdict, retryRun.OutputTokens)
+				return true
+			}
+			if errors.Is(retryErr, ErrProbeSkipped) || errors.Is(retryErr, ErrProbeInFlight) {
+				return false
+			}
+			executed = true
+			if ctx.Err() == nil {
+				log.Printf("[scheduler worker-%d] svg review retry group=%s retry_ch=%d error: %v",
+					workerID, firstRun.ReviewGroupID, cand.ID, retryErr)
+			}
+			return true
+		}()
+		if stop {
+			break
+		}
+	}
+
+	if !executed && ctx.Err() == nil {
+		s.runner.AppendReviewNote(ctx, firstRun.RunUID, "同组备用渠道当前繁忙或冷却跳过，未执行换渠道复测")
+	}
 }
 
 func (s *Scheduler) markSuiteAttempted(suite string, channelID uint, ts time.Time) {

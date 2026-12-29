@@ -340,11 +340,59 @@ export const hubApi = {
       selectedPromptIds?: number[]
       fixedPromptId?: number
       resetCursor?: boolean
+      reviewEnabled?: boolean
+      autoApproveMinTokens?: number
+      retryOnLowTokens?: boolean
+      retryRequireManualReview?: boolean
     }
   ) {
     return requestJson<import('@/types/monitor').SVGPromptsOverviewDTO>(
       '/api/admin/svg-prompts/config',
       { method: 'PUT', body: JSON.stringify(payload) },
+      token
+    )
+  },
+
+  getSvgReviews(
+    token: string,
+    status: 'pending_review' | 'approved' | 'rejected' | 'all' = 'pending_review',
+    limit = 15,
+    offset = 0,
+    signal?: AbortSignal
+  ) {
+    const qs = new URLSearchParams({
+      status,
+      limit: String(limit),
+      offset: String(offset),
+    })
+    return requestJson<import('@/types/monitor').SVGReviewsResponseDTO>(
+      `/api/admin/svg-reviews?${qs.toString()}`,
+      { method: 'GET', signal },
+      token
+    )
+  },
+
+  decideSvgReview(
+    token: string,
+    runUid: string,
+    payload: {
+      decision: 'approve' | 'reject'
+      expectedStatus?: string
+      rejectSiblings?: boolean
+      note?: string
+    }
+  ) {
+    return requestJson<{ ok: boolean; runUid: string; reviewStatus: string }>(
+      `/api/admin/svg-reviews/${encodeURIComponent(runUid)}/decision`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      token
+    )
+  },
+
+  rejectSvgReviewGroup(token: string, groupId: string) {
+    return requestJson<{ ok: boolean; rejected: number }>(
+      `/api/admin/svg-reviews/groups/${encodeURIComponent(groupId)}/reject-all`,
+      { method: 'POST' },
       token
     )
   },

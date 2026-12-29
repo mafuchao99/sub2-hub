@@ -16,6 +16,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 
 	"sub2-hub/internal/config"
 	"sub2-hub/internal/crypto"
@@ -96,7 +97,7 @@ func TestSyncProbeEligibilityAndPublicDesensitization(t *testing.T) {
 			"output_text": buildValidMockSVG(),
 			"usage": map[string]any{
 				"input_tokens":  320,
-				"output_tokens": 1850,
+				"output_tokens": 2650,
 				"output_tokens_details": map[string]any{
 					"reasoning_tokens": 460,
 				},
@@ -395,7 +396,7 @@ func TestSchedulerCandyAndPandaSequentialAndRotation(t *testing.T) {
 			"output_text": outText,
 			"usage": map[string]any{
 				"input_tokens":  120,
-				"output_tokens": 300,
+				"output_tokens": 2600,
 				"output_tokens_details": map[string]any{
 					"reasoning_tokens": 120,
 				},
@@ -623,7 +624,7 @@ func TestSchedulerMultiCooldownNoStarvationAndRotateFallback(t *testing.T) {
 			"output_text": buildValidMockSVG(),
 			"usage": map[string]any{
 				"input_tokens":  100,
-				"output_tokens": 300,
+				"output_tokens": 2600,
 				"output_tokens_details": map[string]any{
 					"reasoning_tokens": 120,
 				},
@@ -784,7 +785,7 @@ func TestManualProbeGuardrailsAndAggregatorPandaRenormalization(t *testing.T) {
 			"output_text": buildValidMockSVG(),
 			"usage": map[string]any{
 				"input_tokens":  100,
-				"output_tokens": 300,
+				"output_tokens": 2600,
 				"output_tokens_details": map[string]any{
 					"reasoning_tokens": 120,
 				},
@@ -1165,7 +1166,7 @@ func TestSchedulerQueuedJobAbortsOnConfigChangeWindowExitAndFixedExpiry(t *testi
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"model": "gpt-6.3-astra", "status": "completed", "output_text": buildValidMockSVG(),
-			"usage": map[string]any{"input_tokens": 100, "output_tokens": 200, "output_tokens_details": map[string]any{"reasoning_tokens": 120}},
+			"usage": map[string]any{"input_tokens": 100, "output_tokens": 2600, "output_tokens_details": map[string]any{"reasoning_tokens": 120}},
 		})
 	}))
 	defer upstreamSrv.Close()
@@ -1440,7 +1441,7 @@ func TestSelectSVGPromptSelectionModes(t *testing.T) {
 		"fixed_prompt_id": p3.ID,
 	}).Error)
 	for i := 0; i < 4; i++ {
-		spec, selErr := runner.selectSVGPrompt(context.Background(), 0)
+		spec, selErr := runner.selectSVGPrompt(context.Background(), 0, 0)
 		require.NoError(t, selErr)
 		assert.Equal(t, "prompt-3", spec.Prompt)
 	}
@@ -1452,7 +1453,7 @@ func TestSelectSVGPromptSelectionModes(t *testing.T) {
 	}).Error)
 	gotSeq := make([]string, 0, 4)
 	for i := 0; i < 4; i++ {
-		spec, selErr := runner.selectSVGPrompt(context.Background(), 0)
+		spec, selErr := runner.selectSVGPrompt(context.Background(), 0, 0)
 		require.NoError(t, selErr)
 		gotSeq = append(gotSeq, spec.Prompt)
 	}
@@ -1461,7 +1462,7 @@ func TestSelectSVGPromptSelectionModes(t *testing.T) {
 	// 2b. Explicit prompt ID override bypasses global mode and does NOT advance sequential_cursor
 	var cfgBefore model.SVGPromptConfig
 	require.NoError(t, gdb.Order("id ASC").First(&cfgBefore).Error)
-	explicitSpec, selErr := runner.selectSVGPrompt(context.Background(), p4.ID)
+	explicitSpec, selErr := runner.selectSVGPrompt(context.Background(), p4.ID, 0)
 	require.NoError(t, selErr)
 	assert.Equal(t, p4.ID, explicitSpec.PromptID)
 	assert.Equal(t, "prompt-4", explicitSpec.Prompt)
@@ -1469,10 +1470,20 @@ func TestSelectSVGPromptSelectionModes(t *testing.T) {
 	require.NoError(t, gdb.Order("id ASC").First(&cfgAfter).Error)
 	assert.Equal(t, cfgBefore.SequentialCursor, cfgAfter.SequentialCursor)
 
+	// 2c. Exclude prompt ID picks a different enabled prompt without advancing sequential_cursor
+	for i := 0; i < 6; i++ {
+		altSpec, altErr := runner.selectSVGPrompt(context.Background(), 0, p1.ID)
+		require.NoError(t, altErr)
+		assert.NotEqual(t, p1.ID, altSpec.PromptID)
+	}
+	var cfgAfterExclude model.SVGPromptConfig
+	require.NoError(t, gdb.Order("id ASC").First(&cfgAfterExclude).Error)
+	assert.Equal(t, cfgBefore.SequentialCursor, cfgAfterExclude.SequentialCursor)
+
 	// Explicit disabled or missing prompt ID fails fast with ErrProbeSkipped
-	_, selErr = runner.selectSVGPrompt(context.Background(), p2.ID)
+	_, selErr = runner.selectSVGPrompt(context.Background(), p2.ID, 0)
 	require.ErrorIs(t, selErr, ErrProbeSkipped)
-	_, selErr = runner.selectSVGPrompt(context.Background(), 999999)
+	_, selErr = runner.selectSVGPrompt(context.Background(), 999999, 0)
 	require.ErrorIs(t, selErr, ErrProbeSkipped)
 
 	// 3. Random subset mode (only p1 and p4)
@@ -1482,14 +1493,14 @@ func TestSelectSVGPromptSelectionModes(t *testing.T) {
 		"selected_prompt_ids_json": string(subsetJSON),
 	}).Error)
 	for i := 0; i < 12; i++ {
-		spec, selErr := runner.selectSVGPrompt(context.Background(), 0)
+		spec, selErr := runner.selectSVGPrompt(context.Background(), 0, 0)
 		require.NoError(t, selErr)
 		assert.Contains(t, []string{"prompt-1", "prompt-4"}, spec.Prompt)
 	}
 
 	// 4. All disabled -> ErrProbeSkipped (0 spend)
 	require.NoError(t, gdb.Model(&model.SVGPrompt{}).Where("1 = 1").Update("enabled", false).Error)
-	_, selErr = runner.selectSVGPrompt(context.Background(), 0)
+	_, selErr = runner.selectSVGPrompt(context.Background(), 0, 0)
 	require.ErrorIs(t, selErr, ErrProbeSkipped)
 }
 
@@ -2273,7 +2284,7 @@ func TestRound3Regressions(t *testing.T) {
 			"output_text": svg,
 			"usage": map[string]any{
 				"input_tokens":          50,
-				"output_tokens":         200,
+				"output_tokens":         2600,
 				"output_tokens_details": map[string]any{"reasoning_tokens": 120},
 			},
 		})
@@ -2478,7 +2489,7 @@ func TestRound4SplitSecretAndRefreshAuth(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"model": "model-r4", "status": "completed", "output_text": rawOut,
-			"usage": map[string]any{"input_tokens": 20, "output_tokens": 120, "output_tokens_details": map[string]any{"reasoning_tokens": 90}},
+			"usage": map[string]any{"input_tokens": 20, "output_tokens": 2600, "output_tokens_details": map[string]any{"reasoning_tokens": 90}},
 		})
 	}))
 	defer upSrv.Close()
@@ -2772,4 +2783,276 @@ func TestAggregatorRollupStaggeredCandyRoundMergesIntoOneDot(t *testing.T) {
 	assert.Equal(t, "10:00", tl[2].TimeLabel)
 	assert.Equal(t, "fail", tl[2].Status)
 	assert.Contains(t, tl[2].Summary, "本轮错峰多节点汇总（10:00–10:30）")
+}
+
+func TestSVGReviewGateAndAlternateChannelPromptRetry(t *testing.T) {
+	gdb, err := db.Open(&config.Config{
+		DatabaseDriver: "sqlite",
+		DatabaseDSN:    ":memory:",
+	})
+	require.NoError(t, err)
+	cipher := crypto.NewCipher("unit-test-key-32-bytes-minimum!!")
+	encDSN, err := cipher.Encrypt("postgres://sub2_ro:secret@sub2api-postgres:5432/sub2api")
+	require.NoError(t, err)
+
+	// 1st call (ch1): low output_tokens (1200 <= 2000) -> pending_review + triggers retry on ch2 with a different prompt.
+	// 2nd call (ch2): high output_tokens (3200 > 2000) -> still pending_review (retry_require_manual_review=true), NO 3rd call.
+	var callNum atomic.Int32
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := callNum.Add(1)
+		outTok := 1200
+		if n == 2 {
+			outTok = 3200
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":       "gpt-6.3-astra",
+			"status":      "completed",
+			"output_text": buildValidMockSVG(),
+			"usage": map[string]any{
+				"input_tokens":  150,
+				"output_tokens": outTok,
+				"output_tokens_details": map[string]any{
+					"reasoning_tokens": 350,
+				},
+			},
+		})
+	}))
+	defer upstreamSrv.Close()
+
+	src := model.Sub2Source{Name: "rev-sub2", BaseURL: "http://sub2", ReadonlyPGDSNEnc: encDSN, Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+	fakeReader := &fakeSub2Reader{
+		groups: []sub2.GroupMeta{{ID: 88, Name: "group-88", Platform: "openai", Status: "active"}},
+		accounts: []sub2.AccountMeta{
+			{AccountID: 881, GroupID: 88, Name: "ch-A", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURLDisplay: upstreamSrv.URL},
+			{AccountID: 882, GroupID: 88, Name: "ch-B", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURLDisplay: upstreamSrv.URL},
+		},
+		creds: map[int64]*sub2.LiveCredential{
+			881: {AccountID: 881, Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURL: upstreamSrv.URL, APIKey: "sk-a"},
+			882: {AccountID: 882, Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURL: upstreamSrv.URL, APIKey: "sk-b"},
+		},
+	}
+	syncSvc := NewSyncService(gdb, cipher, fakeReader)
+	_, err = syncSvc.SyncSource(context.Background(), src.ID)
+	require.NoError(t, err)
+
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 88).Updates(map[string]any{
+		"target_model":           "gpt-6.3-astra",
+		"schedule_mode":          "interval",
+		"interval_minutes":       120,
+		"enable_panda_probe":     true,
+		"panda_interval_minutes": 60,
+		"panda_sample_mode":      "rotate",
+		"enabled":                true,
+	}).Error)
+	require.NoError(t, gdb.Model(&model.ChannelConfig{}).Where("sub2_group_id = ?", 88).Update("probe_enabled", true).Error)
+
+	vl := model.VirtualLine{
+		Slug: "rev-line", Name: "Rev Line", VisibleToPublic: true,
+		HealthyWeightThreshold: 0.70, HealthyScoreThreshold: 85,
+	}
+	require.NoError(t, gdb.Create(&vl).Error)
+	require.NoError(t, gdb.Create(&model.VirtualLineBinding{
+		VirtualLineID: vl.ID, Sub2GroupID: 88, Weight: 100, IncludeInPublic: true,
+	}).Error)
+
+	agg := NewAggregatorService(gdb, time.UTC)
+	oa := probe.NewOpenAIClientWithOptions(probe.OpenAIClientOptions{
+		Timeout: 5 * time.Second, AllowInsecureHTTP: true, StartGap: 5 * time.Millisecond,
+	})
+	runner := NewProbeRunner(gdb, cipher, fakeReader, oa, nil, nil, 4)
+	runner.SetAggregator(agg)
+	sched := NewScheduler(gdb, runner, syncSvc, time.UTC, 2, 30)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sched.Start(ctx)
+	// Prevent candy from firing during this test by setting LastCandyScheduledAt to now
+	now := time.Now().UTC()
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 88).Update("last_candy_scheduled_at", &now).Error)
+	sched.evaluateDueProbes(ctx, now)
+
+	require.Eventually(t, func() bool {
+		var cnt int64
+		gdb.Model(&model.ProbeRun{}).Where("suite = ?", "panda").Count(&cnt)
+		return cnt == 2
+	}, 5*time.Second, 25*time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+
+	var pandaRuns []model.ProbeRun
+	require.NoError(t, gdb.Where("suite = ?", "panda").Order("attempt_no ASC, id ASC").Find(&pandaRuns).Error)
+	require.Len(t, pandaRuns, 2, "must execute exactly attempt 1 + 1 retry (never infinite loop)")
+
+	r1, r2 := pandaRuns[0], pandaRuns[1]
+	assert.Equal(t, 1, r1.AttemptNo)
+	assert.Equal(t, 2, r2.AttemptNo)
+	assert.Equal(t, "pending_review", r1.ReviewStatus)
+	assert.Equal(t, "pending_review", r2.ReviewStatus)
+	assert.NotEmpty(t, r1.ReviewGroupID)
+	assert.Equal(t, r1.ReviewGroupID, r2.ReviewGroupID, "attempt 1 and 2 must share review_group_id")
+	assert.Equal(t, r1.RunUID, r2.ParentRunUID)
+	assert.NotEqual(t, r1.ChannelID, r2.ChannelID, "retry must switch to a different channel in the same group")
+	assert.NotEqual(t, r1.PromptID, r2.PromptID, "retry must switch to a different SVG prompt")
+	assert.Equal(t, "review_retry", r2.TriggerType)
+
+	// H1: Neither pending_review attempt may leak into public gallery, timeline, score, or healthy channel pool!
+	var ch1State, ch2State model.ChannelConfig
+	require.NoError(t, gdb.First(&ch1State, r1.ChannelID).Error)
+	require.NoError(t, gdb.First(&ch2State, r2.ChannelID).Error)
+	assert.NotEqual(t, "healthy", ch1State.LastStatus, "unapproved panda run must not mark channel healthy")
+	assert.Equal(t, 0.0, ch1State.LastScore, "unapproved panda run must not set public rolling score")
+	assert.NotNil(t, ch1State.LastPandaProbedAt, "real panda probe timestamp must still be recorded for rotation")
+	assert.NotEqual(t, "healthy", ch2State.LastStatus)
+	assert.NotNil(t, ch2State.LastPandaProbedAt)
+
+	pubLines, err := agg.BuildPublicLines(context.Background(), false)
+	require.NoError(t, err)
+	require.Len(t, pubLines, 1)
+	assert.Empty(t, pubLines[0].Models, "line with only pending_review panda runs must not publish fake score or samples")
+	_, err = agg.GetPublicArtwork(context.Background(), "rev-line", r2.RunUID)
+	require.ErrorIs(t, err, ErrPublicArtworkNotFound)
+
+	// Manual probe with <= 2000 tokens also enters pending_review and does NOT trigger auto-retry.
+	manualRun, err := runner.RunChannelProbe(context.Background(), r1.ChannelID, "panda", true)
+	require.NoError(t, err)
+	assert.Equal(t, "pending_review", manualRun.ReviewStatus)
+	assert.Equal(t, 1, manualRun.AttemptNo)
+	assert.False(t, runner.ShouldScheduleSVGReviewRetry(context.Background(), manualRun), "manual low-token SVG probe must NOT auto-retry")
+}
+
+func TestSVGReviewSinglePromptSkipFinalizedGuardAndUsageInconsistency(t *testing.T) {
+	gdb, err := db.Open(&config.Config{
+		DatabaseDriver: "sqlite",
+		DatabaseDSN:    ":memory:",
+	})
+	require.NoError(t, err)
+	cipher := crypto.NewCipher("unit-test-key-32-bytes-minimum!!")
+	encDSN, err := cipher.Encrypt("postgres://sub2_ro:secret@sub2api-postgres:5432/sub2api")
+	require.NoError(t, err)
+
+	// Keep ONLY 1 enabled SVG prompt in the library (H2).
+	require.NoError(t, gdb.Where("1 = 1").Delete(&model.SVGPrompt{}).Error)
+	onlyPrompt := model.SVGPrompt{Title: "唯一词", Content: "draw", Enabled: true, SortOrder: 10}
+	require.NoError(t, gdb.Create(&onlyPrompt).Error)
+
+	var hits atomic.Int32
+	var inconsistentMode atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		outTok, reasonTok := 1200, 300
+		if inconsistentMode.Load() {
+			outTok, reasonTok = 2500, 3000 // M8: reasoning > output!
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "gpt-6.3-astra", "status": "completed", "output_text": buildValidMockSVG(),
+			"usage": map[string]any{"input_tokens": 100, "output_tokens": outTok, "output_tokens_details": map[string]any{"reasoning_tokens": reasonTok}},
+		})
+	}))
+	defer srv.Close()
+
+	src := model.Sub2Source{Name: "s-h2", BaseURL: "http://sub2", ReadonlyPGDSNEnc: encDSN, Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+	fakeReader := &fakeSub2Reader{
+		groups: []sub2.GroupMeta{{ID: 89, Name: "group-89", Platform: "openai", Status: "active"}},
+		accounts: []sub2.AccountMeta{
+			{AccountID: 891, GroupID: 89, Name: "ch-1", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURLDisplay: srv.URL},
+			{AccountID: 892, GroupID: 89, Name: "ch-2", Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURLDisplay: srv.URL},
+		},
+		creds: map[int64]*sub2.LiveCredential{
+			891: {AccountID: 891, Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURL: srv.URL, APIKey: "sk-1"},
+			892: {AccountID: 892, Platform: "openai", AccountType: "apikey", Status: "active", Schedulable: true, BaseURL: srv.URL, APIKey: "sk-2"},
+		},
+	}
+	syncSvc := NewSyncService(gdb, cipher, fakeReader)
+	_, err = syncSvc.SyncSource(context.Background(), src.ID)
+	require.NoError(t, err)
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 89).Updates(map[string]any{
+		"target_model": "gpt-6.3-astra", "schedule_mode": "interval", "interval_minutes": 120,
+		"enable_panda_probe": true, "panda_interval_minutes": 60, "panda_sample_mode": "rotate", "enabled": true,
+	}).Error)
+	require.NoError(t, gdb.Model(&model.ChannelConfig{}).Where("sub2_group_id = ?", 89).Update("probe_enabled", true).Error)
+
+	oa := probe.NewOpenAIClientWithOptions(probe.OpenAIClientOptions{Timeout: 5 * time.Second, AllowInsecureHTTP: true, StartGap: 5 * time.Millisecond})
+	runner := NewProbeRunner(gdb, cipher, fakeReader, oa, nil, nil, 4)
+	sched := NewScheduler(gdb, runner, syncSvc, time.UTC, 2, 30)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sched.Start(ctx)
+	now := time.Now().UTC()
+	require.NoError(t, gdb.Model(&model.Sub2GroupPolicy{}).Where("sub2_group_id = ?", 89).Update("last_candy_scheduled_at", &now).Error)
+	sched.evaluateDueProbes(ctx, now)
+
+	require.Eventually(t, func() bool {
+		var cnt int64
+		gdb.Model(&model.ProbeRun{}).Where("suite = ?", "panda").Count(&cnt)
+		return cnt == 1
+	}, 5*time.Second, 25*time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
+
+	// H2: Single-prompt library must NOT spend a 2nd upstream call repeating the same prompt!
+	assert.Equal(t, int32(1), hits.Load(), "single-prompt library must skip paid retry")
+	var firstRun model.ProbeRun
+	require.NoError(t, gdb.Where("suite = ?", "panda").First(&firstRun).Error)
+	assert.Contains(t, firstRun.ReviewReason, "暂无其他已启用提示词")
+
+	// Add a 2nd prompt so we can test H5 & M8.
+	secondPrompt := model.SVGPrompt{Title: "第二词", Content: "draw2", Enabled: true, SortOrder: 20}
+	require.NoError(t, gdb.Create(&secondPrompt).Error)
+
+	// H5: If parent run was already rejected before attempt 2 starts, attempt 2 aborts with ErrProbeSkipped (0 spend).
+	require.NoError(t, gdb.Model(&firstRun).Update("review_status", "rejected").Error)
+	var ch2 model.ChannelConfig
+	require.NoError(t, gdb.Where("sub2_account_id = ?", 892).First(&ch2).Error)
+	_, retryErr := runner.RunChannelProbeWithMeta(context.Background(), ch2.ID, "panda", false, nil, ProbeExecMeta{
+		TriggerType:     "review_retry",
+		ExcludePromptID: onlyPrompt.ID,
+		ReviewGroupID:   firstRun.ReviewGroupID,
+		AttemptNo:       2,
+		ParentRunUID:    firstRun.RunUID,
+	})
+	require.ErrorIs(t, retryErr, ErrProbeSkipped, "retry for already-rejected parent must abort with 0 spend")
+	assert.Equal(t, int32(1), hits.Load(), "aborted retry must not hit upstream")
+
+	// M8: Contradictory usage (output_tokens=2500 < reasoning_tokens=3000) must NOT auto-approve!
+	inconsistentMode.Store(true)
+	incRun, err := runner.RunChannelProbe(context.Background(), ch2.ID, "panda", true)
+	require.NoError(t, err)
+	assert.Equal(t, "pending_review", incRun.ReviewStatus, "inconsistent usage must never auto-approve")
+	assert.Contains(t, ParseStringSliceJSON(incRun.RedFlagsJSON), "usage_tokens_inconsistent")
+
+	// R2-M2: A scheduled run that entered pending_review due to svg_review_config_error must NEVER trigger paid retry after DB recovers.
+	cfgErrRun := &model.ProbeRun{
+		Suite:         "panda",
+		TriggerType:   "scheduled",
+		AttemptNo:     1,
+		ReviewStatus:  "pending_review",
+		ReviewGroupID: "rev_cfg_err",
+		RedFlagsJSON:  MarshalStringSliceJSON([]string{"svg_review_config_error"}),
+	}
+	assert.False(t, runner.ShouldScheduleSVGReviewRetry(context.Background(), cfgErrRun), "svg_review_config_error must suppress paid retry")
+
+	// R2-H1: applyFinalizedGroupGuardTx archives attempt 2 when parent run was already rejected in DB.
+	attempt2Run := &model.ProbeRun{
+		RunUID:        "att2-guard-test",
+		Suite:         "panda",
+		AttemptNo:     2,
+		ParentRunUID:  firstRun.RunUID,
+		ReviewGroupID: firstRun.ReviewGroupID,
+		ReviewStatus:  "auto_approved",
+	}
+	attempt2Art := &model.PandaArtwork{
+		RunUID:        "att2-guard-test",
+		AttemptNo:     2,
+		ParentRunUID:  firstRun.RunUID,
+		ReviewGroupID: firstRun.ReviewGroupID,
+		ReviewStatus:  "auto_approved",
+	}
+	require.NoError(t, gdb.Transaction(func(tx *gorm.DB) error {
+		return applyFinalizedGroupGuardTx(tx, attempt2Run, attempt2Art, time.Now().UTC())
+	}))
+	assert.Equal(t, "rejected", attempt2Run.ReviewStatus)
+	assert.Equal(t, "rejected", attempt2Art.ReviewStatus)
 }

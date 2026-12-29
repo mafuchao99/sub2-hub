@@ -854,6 +854,12 @@ export function EmbedLineQualityPage({
                 <div className='text-muted-copy flex flex-wrap items-center gap-2.5'>
                   <span className='font-mono'>{selectedSample.fullTime}</span>
                   <span>·</span>
+                  <span>
+                    {selectedSample.outputTokens > 0
+                      ? `输出 ${selectedSample.outputTokens} tokens`
+                      : '输出未上报'}
+                  </span>
+                  <span>·</span>
                   <span>思考 {selectedSample.reasoningTokens} tokens</span>
                   <span>·</span>
                   <span

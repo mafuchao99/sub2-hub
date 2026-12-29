@@ -120,6 +120,10 @@ func Open(cfg *config.Config) (*gorm.DB, error) {
 		return nil, fmt.Errorf("seed default svg prompts: %w", err)
 	}
 
+	if err := backfillSVGReviewDefaults(gdb); err != nil {
+		return nil, fmt.Errorf("backfill svg review defaults: %w", err)
+	}
+
 	// R1-H05 / R2-H02: Backfill LastProbedModel on legacy channel rows from their latest ProbeRun,
 	// or atomically reset to pending when legacy history disagrees with current policy TargetModel.
 	// Fail-closed on DB errors so stale unattributed models never leak into public aggregation.
@@ -288,13 +292,60 @@ func SeedDefaultSVGPrompts(gdb *gorm.DB) error {
 			}
 		}
 		cfg := model.SVGPromptConfig{
-			SelectionMode:         "random_all",
-			SelectedPromptIDsJSON: "[]",
-			FixedPromptID:         0,
-			SequentialCursor:      0,
-			SeededDefaults:        true,
-			UpdatedAt:             now,
+			SelectionMode:            "random_all",
+			SelectedPromptIDsJSON:    "[]",
+			FixedPromptID:            0,
+			SequentialCursor:         0,
+			SeededDefaults:           true,
+			ReviewEnabled:            true,
+			AutoApproveMinTokens:     2000,
+			RetryOnLowTokens:         true,
+			RetryRequireManualReview: true,
+			UpdatedAt:                now,
 		}
 		return tx.Create(&cfg).Error
 	})
+}
+
+func backfillSVGReviewDefaults(gdb *gorm.DB) error {
+	// L4: Legacy rows created before SVG review introduction are explicitly exempted as auto_approved
+	// so upgrades never blank out existing public galleries. Fast-check existence first to avoid full-table writes on every boot.
+	checks := []struct {
+		probeSQL  string
+		updateSQL string
+	}{
+		{
+			probeSQL:  "SELECT 1 FROM probe_runs WHERE review_status IS NULL OR review_status = '' LIMIT 1",
+			updateSQL: "UPDATE probe_runs SET review_status = 'auto_approved' WHERE review_status IS NULL OR review_status = ''",
+		},
+		{
+			probeSQL:  "SELECT 1 FROM panda_artworks WHERE review_status IS NULL OR review_status = '' LIMIT 1",
+			updateSQL: "UPDATE panda_artworks SET review_status = 'auto_approved' WHERE review_status IS NULL OR review_status = ''",
+		},
+		{
+			probeSQL:  "SELECT 1 FROM probe_runs WHERE attempt_no IS NULL OR attempt_no <= 0 LIMIT 1",
+			updateSQL: "UPDATE probe_runs SET attempt_no = 1 WHERE attempt_no IS NULL OR attempt_no <= 0",
+		},
+		{
+			probeSQL:  "SELECT 1 FROM panda_artworks WHERE attempt_no IS NULL OR attempt_no <= 0 LIMIT 1",
+			updateSQL: "UPDATE panda_artworks SET attempt_no = 1 WHERE attempt_no IS NULL OR attempt_no <= 0",
+		},
+		{
+			probeSQL:  "SELECT 1 FROM svg_prompt_configs WHERE auto_approve_min_tokens IS NULL OR auto_approve_min_tokens <= 0 LIMIT 1",
+			updateSQL: "UPDATE svg_prompt_configs SET auto_approve_min_tokens = 2000 WHERE auto_approve_min_tokens IS NULL OR auto_approve_min_tokens <= 0",
+		},
+	}
+	for _, c := range checks {
+		var marker int
+		err := gdb.Raw(c.probeSQL).Scan(&marker).Error
+		if err != nil {
+			return err
+		}
+		if marker == 1 {
+			if err := gdb.Exec(c.updateSQL).Error; err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

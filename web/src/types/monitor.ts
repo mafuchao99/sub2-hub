@@ -311,6 +311,14 @@ export interface ProbeRunRecord {
   httpStatus: number
   redFlags: string[]
   errorMessage?: string
+  promptId?: number
+  promptTitle?: string
+  reviewGroupId?: string
+  attemptNo?: number
+  parentRunUid?: string
+  reviewStatus?: SVGReviewStatus
+  reviewReason?: string
+  reviewedAt?: string
   createdAt: string
   candySnapshot: CandyProblemSnapshot
   toolSnapshot: ToolCallSnapshot
@@ -363,11 +371,104 @@ export interface SVGPromptConfigDTO {
   selectedPromptIds: number[]
   fixedPromptId: number
   sequentialCursor: number
+  reviewEnabled?: boolean
+  autoApproveMinTokens?: number
+  retryOnLowTokens?: boolean
+  retryRequireManualReview?: boolean
 }
 
 export interface SVGPromptsOverviewDTO {
   config: SVGPromptConfigDTO
   items: SVGPromptItem[]
+}
+
+export type SVGReviewStatus =
+  | 'auto_approved'
+  | 'pending_review'
+  | 'approved'
+  | 'rejected'
+
+export interface SVGReviewConfigDTO {
+  reviewEnabled: boolean
+  autoApproveMinTokens: number
+  retryOnLowTokens: boolean
+  retryRequireManualReview: boolean
+}
+
+export interface SVGReviewAttemptDTO {
+  runUid: string
+  attemptNo: number
+  parentRunUid?: string
+  triggerType?: string
+  channelId: number
+  channelName: string
+  sub2AccountId: number
+  sub2GroupId: number
+  groupName: string
+  baseUrl: string
+  model: string
+  effectiveModel?: string
+  responseModel?: string
+  promptId?: number
+  promptTitle?: string
+  prompt?: string
+  verdict: ProbeVerdict
+  totalScore: number
+  metaScore: number
+  pandaScore: number
+  httpStatus: number
+  errorMessage?: string
+  redFlags: string[]
+  inputTokens: number
+  outputTokens: number
+  reasoningTokens: number
+  ttftMs: number
+  firstTokenMs?: number
+  totalMs: number
+  finishReason?: string
+  auditError?: string
+  hasArtwork: boolean
+  svgElementsCount: number
+  sanitizedSvg?: string
+  svgBytes: number
+  judgeUsed: boolean
+  judgeModel?: string
+  judgeReason?: string
+  checks: PandaVerificationCheck[]
+  reviewStatus: SVGReviewStatus
+  reviewReason?: string
+  reviewedAt?: string
+  createdAt: string
+}
+
+export interface SVGReviewGroupDTO {
+  reviewGroupId: string
+  groupName: string
+  sub2GroupId: number
+  model: string
+  status: 'pending_review' | 'approved' | 'rejected'
+  attemptCount: number
+  createdAt: string
+  updatedAt: string
+  attempts: SVGReviewAttemptDTO[]
+}
+
+export interface SVGReviewsResponseDTO {
+  config: SVGReviewConfigDTO
+  counts: {
+    pending: number
+    approved: number
+    rejected: number
+    total: number
+  }
+  pagination?: {
+    offset: number
+    limit: number
+    total: number
+    hasMore: boolean
+    nextOffset: number
+  }
+  groups: SVGReviewGroupDTO[]
 }
 
 export interface ActiveManualProbeJob {

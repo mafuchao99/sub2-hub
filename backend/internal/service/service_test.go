@@ -1440,7 +1440,7 @@ func TestSelectSVGPromptSelectionModes(t *testing.T) {
 		"fixed_prompt_id": p3.ID,
 	}).Error)
 	for i := 0; i < 4; i++ {
-		spec, selErr := runner.selectSVGPrompt(context.Background())
+		spec, selErr := runner.selectSVGPrompt(context.Background(), 0)
 		require.NoError(t, selErr)
 		assert.Equal(t, "prompt-3", spec.Prompt)
 	}
@@ -1452,11 +1452,28 @@ func TestSelectSVGPromptSelectionModes(t *testing.T) {
 	}).Error)
 	gotSeq := make([]string, 0, 4)
 	for i := 0; i < 4; i++ {
-		spec, selErr := runner.selectSVGPrompt(context.Background())
+		spec, selErr := runner.selectSVGPrompt(context.Background(), 0)
 		require.NoError(t, selErr)
 		gotSeq = append(gotSeq, spec.Prompt)
 	}
 	assert.Equal(t, []string{"prompt-1", "prompt-3", "prompt-4", "prompt-1"}, gotSeq)
+
+	// 2b. Explicit prompt ID override bypasses global mode and does NOT advance sequential_cursor
+	var cfgBefore model.SVGPromptConfig
+	require.NoError(t, gdb.Order("id ASC").First(&cfgBefore).Error)
+	explicitSpec, selErr := runner.selectSVGPrompt(context.Background(), p4.ID)
+	require.NoError(t, selErr)
+	assert.Equal(t, p4.ID, explicitSpec.PromptID)
+	assert.Equal(t, "prompt-4", explicitSpec.Prompt)
+	var cfgAfter model.SVGPromptConfig
+	require.NoError(t, gdb.Order("id ASC").First(&cfgAfter).Error)
+	assert.Equal(t, cfgBefore.SequentialCursor, cfgAfter.SequentialCursor)
+
+	// Explicit disabled or missing prompt ID fails fast with ErrProbeSkipped
+	_, selErr = runner.selectSVGPrompt(context.Background(), p2.ID)
+	require.ErrorIs(t, selErr, ErrProbeSkipped)
+	_, selErr = runner.selectSVGPrompt(context.Background(), 999999)
+	require.ErrorIs(t, selErr, ErrProbeSkipped)
 
 	// 3. Random subset mode (only p1 and p4)
 	subsetJSON, _ := json.Marshal([]uint{p1.ID, p2.ID, p4.ID})
@@ -1465,14 +1482,14 @@ func TestSelectSVGPromptSelectionModes(t *testing.T) {
 		"selected_prompt_ids_json": string(subsetJSON),
 	}).Error)
 	for i := 0; i < 12; i++ {
-		spec, selErr := runner.selectSVGPrompt(context.Background())
+		spec, selErr := runner.selectSVGPrompt(context.Background(), 0)
 		require.NoError(t, selErr)
 		assert.Contains(t, []string{"prompt-1", "prompt-4"}, spec.Prompt)
 	}
 
 	// 4. All disabled -> ErrProbeSkipped (0 spend)
 	require.NoError(t, gdb.Model(&model.SVGPrompt{}).Where("1 = 1").Update("enabled", false).Error)
-	_, selErr := runner.selectSVGPrompt(context.Background())
+	_, selErr = runner.selectSVGPrompt(context.Background(), 0)
 	require.ErrorIs(t, selErr, ErrProbeSkipped)
 }
 
@@ -2627,4 +2644,92 @@ func TestRound4SplitSecretAndRefreshAuth(t *testing.T) {
 	require.ErrorIs(t, errRefresh, ErrProbeSkipped, "pausing channel during live credential refresh must abort with ErrProbeSkipped")
 	assert.Equal(t, int32(2), blkReader.calls.Load(), "must have performed both initial and refresh credential reads")
 	assert.Equal(t, int32(0), r3h01UpstreamHits.Load(), "upstream must receive 0 HTTP requests when authorization expires during refresh")
+}
+
+func TestPublicArtworks24hTimelineSampleIDsAndOnDemandFetch(t *testing.T) {
+	gdb, err := db.Open(&config.Config{
+		DatabaseDriver: "sqlite",
+		DatabaseDSN:    ":memory:",
+	})
+	require.NoError(t, err)
+
+	src := model.Sub2Source{Name: "s-art24", BaseURL: "http://sub2", ReadonlyPGDSNEnc: "enc", Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+	policy := model.Sub2GroupPolicy{
+		SourceID: src.ID, Sub2GroupID: 77, GroupName: "g-art", DisplayAlias: "G-Art", Platform: "openai",
+		Sub2Status: "active", TargetModel: "gpt-6.3-astra", APIMode: "responses", ReasoningEffort: "medium",
+		ScheduleMode: "interval", IntervalMinutes: 60, WindowStart: "09:00", WindowEnd: "23:00",
+		FixedTimesJSON: "[]", ExcludeKeywordsJSON: "[]", NewAPIChannelIDsJSON: "[]",
+		EnablePandaProbe: true, PandaIntervalMinutes: 60, OnlyAPIKey: true, OnlySchedulable: true, Enabled: true,
+	}
+	require.NoError(t, gdb.Create(&policy).Error)
+	now := time.Now().UTC()
+	ch := model.ChannelConfig{
+		SourceID: src.ID, Sub2GroupID: 77, Sub2AccountID: 7701, Name: "ch-art", AccountType: "apikey",
+		Sub2Status: "active", Sub2Schedulable: true, Weight: 10, ProbeEnabled: true, LastStatus: "healthy",
+		LastScore: 95, LastProbedModel: "gpt-6.3-astra", LastProbedAt: &now, RedFlagsJSON: "[]",
+	}
+	require.NoError(t, gdb.Create(&ch).Error)
+	line := model.VirtualLine{
+		Slug: "art-line", Name: "Art Line", Badge: "Pro", VisibleToPublic: true,
+		HealthyWeightThreshold: 0.7, HealthyScoreThreshold: 85,
+	}
+	require.NoError(t, gdb.Create(&line).Error)
+	require.NoError(t, gdb.Create(&model.VirtualLineBinding{
+		VirtualLineID: line.ID, PolicyID: policy.ID, Sub2GroupID: 77, Weight: 10, IncludeInPublic: true,
+	}).Error)
+
+	// Create 5 artworks within 24h + 1 artwork 30h ago (outside 24h window but still in timeline).
+	for i := 0; i < 6; i++ {
+		uid := fmt.Sprintf("run-art-%d", i)
+		ts := now.Add(-time.Duration(i*2+1) * time.Hour)
+		if i == 5 {
+			ts = now.Add(-30 * time.Hour)
+		}
+		require.NoError(t, gdb.Create(&model.ProbeRun{
+			RunUID: uid, SourceID: src.ID, Sub2GroupID: 77, ChannelID: ch.ID, Sub2AccountID: 7701,
+			Suite: "panda", TriggerType: "manual", RequestedModel: "gpt-6.3-astra", Verdict: "pass",
+			TotalScore: 95, PandaScore: 95, ReasoningTokens: 300, RedFlagsJSON: "[]", SnapshotJSON: "{}",
+			CreatedAt: ts,
+		}).Error)
+		require.NoError(t, gdb.Create(&model.PandaArtwork{
+			RunUID: uid, Sub2GroupID: 77, ChannelID: ch.ID, Model: "gpt-6.3-astra",
+			SceneTitle: fmt.Sprintf("作品 %d", i), SceneSubtitle: "副标题", RequiredProps: "命题",
+			Passed: true, Score: 95, SVGElementsCount: 40, ReasoningTokens: 300, OutputTokens: 500,
+			SanitizedSVG: fmt.Sprintf("<svg viewBox='0 0 800 500'><rect id='r%d'/></svg>", i),
+			ChecksJSON:   "[]", CreatedAt: ts,
+		}).Error)
+	}
+
+	agg := NewAggregatorService(gdb, time.UTC)
+	lines, err := agg.BuildPublicLines(context.Background(), false)
+	require.NoError(t, err)
+	require.Len(t, lines, 1)
+	require.Len(t, lines[0].Models, 1)
+	m := lines[0].Models[0]
+
+	// 24h window returns the 5 recent artworks (not 3), with SVG inlined for top 3 and lazy for the rest.
+	assert.Equal(t, "24h", m.PandaSamplesWindow)
+	require.Len(t, m.PandaSamples, 5)
+	assert.NotEmpty(t, m.PandaSamples[0].SanitizedSVG)
+	assert.NotEmpty(t, m.PandaSamples[2].SanitizedSVG)
+	assert.Empty(t, m.PandaSamples[3].SanitizedSVG)
+	assert.Empty(t, m.PandaSamples[4].SanitizedSVG)
+
+	// All 6 timeline dots (including the 30h-old one) carry sampleId.
+	require.Len(t, m.PandaTimeline60, 6)
+	for _, dot := range m.PandaTimeline60 {
+		assert.NotEmpty(t, dot.SampleID, "timeline dot %s should carry sampleId", dot.ID)
+	}
+
+	// On-demand GetPublicArtwork loads the 30h-old artwork with full SVG.
+	oldArt, err := agg.GetPublicArtwork(context.Background(), "art-line", "run-art-5")
+	require.NoError(t, err)
+	assert.Equal(t, "run-art-5", oldArt.ID)
+	assert.Contains(t, oldArt.SanitizedSVG, "id='r5'")
+
+	// Excluded channel or hidden line returns ErrPublicArtworkNotFound.
+	require.NoError(t, gdb.Model(&ch).Update("excluded_from_public", true).Error)
+	_, err = agg.GetPublicArtwork(context.Background(), "art-line", "run-art-5")
+	require.ErrorIs(t, err, ErrPublicArtworkNotFound)
 }

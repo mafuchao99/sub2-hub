@@ -31,3 +31,20 @@ func (h *PublicHandler) ListPublicLines(c *gin.Context) {
 		"lines": lines,
 	})
 }
+
+func (h *PublicHandler) GetPublicArtwork(c *gin.Context) {
+	slug := c.Param("slug")
+	uid := c.Param("uid")
+	artwork, err := h.aggregator.GetPublicArtwork(c.Request.Context(), slug, uid)
+	if err != nil {
+		if errors.Is(err, service.ErrPublicArtworkNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "artwork not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load public artwork"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"artwork": artwork,
+	})
+}

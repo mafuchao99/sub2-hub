@@ -209,6 +209,7 @@ export interface PublicModelSummary {
   pandaFailCount: number
   pandaTimeline60: SuiteCheckRecord[]
   pandaSamples: PandaArtworkSample[]
+  pandaSamplesWindow?: '24h' | 'recent'
   latestCandySample?: SanitizedCandySample
 }
 
@@ -372,6 +373,8 @@ export interface SVGPromptsOverviewDTO {
 export interface ActiveManualProbeJob {
   channelId: number
   suite: 'candy' | 'panda'
+  svgPromptId?: number
+  svgPromptTitle?: string
   jobId?: string
   elapsedSec?: number
 }

@@ -788,3 +788,100 @@ func TestAdminManualProbeHTTPDedupAndAccountConflict(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 	bgWG.Wait() // Must return immediately because bgWG.Add(1) was never called after StopBackgroundAdmission.
 }
+
+func TestPublicArtworkEndpointAndManualProbeSVGPromptValidation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{
+		DatabaseDriver:        "sqlite",
+		DatabaseDSN:           ":memory:",
+		AdminToken:            "test-admin-token-123456",
+		EmbedSecret:           "test-embed-secret-123456",
+		EncryptionKey:         "test-encryption-key-32-bytes!!!!",
+		RequireEmbedToken:     false,
+		AllowedFrameAncestors: "'self'",
+		Location:              time.UTC,
+	}
+	gdb, err := db.Open(cfg)
+	require.NoError(t, err)
+	cipher := crypto.NewCipher(cfg.EncryptionKey)
+	reader := sub2.NewPGReader()
+	t.Cleanup(reader.Close)
+	syncSvc := service.NewSyncService(gdb, cipher, reader)
+	agg := service.NewAggregatorService(gdb, cfg.Location)
+	runner := service.NewProbeRunner(gdb, cipher, reader, probe.NewOpenAIClient(5*time.Second), nil, nil, 2)
+	runner.SetAggregator(agg)
+	pubH := NewPublicHandler(agg)
+	admH := NewAdminHandler(cfg, gdb, cipher, reader, syncSvc, runner, agg)
+	router := NewRouter(cfg, pubH, admH, nil)
+
+	src := model.Sub2Source{Name: "s-pub", Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+	policy := model.Sub2GroupPolicy{
+		SourceID: src.ID, Sub2GroupID: 20, GroupName: "group-20", DisplayAlias: "Group 20", Platform: "openai",
+		Sub2Status: "active", TargetModel: "gpt-6.3-astra", APIMode: "responses", ReasoningEffort: "high",
+		MinReasoningTokens: 80, ScheduleMode: "interval", IntervalMinutes: 60, WindowStart: "09:00", WindowEnd: "23:00",
+		FixedTimesJSON: "[]", ExcludeKeywordsJSON: "[]", NewAPIChannelIDsJSON: "[]",
+		EnablePandaProbe: true, PandaIntervalMinutes: 60, OnlyAPIKey: true, OnlySchedulable: true, Enabled: true,
+	}
+	require.NoError(t, gdb.Create(&policy).Error)
+	now := time.Now().UTC()
+	ch := model.ChannelConfig{
+		SourceID: src.ID, Sub2GroupID: 20, Sub2AccountID: 2001, Name: "ch-20", AccountType: "apikey",
+		Sub2Status: "active", Sub2Schedulable: true, Weight: 10, ProbeEnabled: true, LastStatus: "healthy",
+		LastScore: 96, LastProbedModel: "gpt-6.3-astra", LastProbedAt: &now, RedFlagsJSON: "[]",
+	}
+	require.NoError(t, gdb.Create(&ch).Error)
+	line := model.VirtualLine{
+		Slug: "line-art", Name: "Line Art", Badge: "Pro", VisibleToPublic: true,
+		HealthyWeightThreshold: 0.7, HealthyScoreThreshold: 85,
+	}
+	require.NoError(t, gdb.Create(&line).Error)
+	require.NoError(t, gdb.Create(&model.VirtualLineBinding{
+		VirtualLineID: line.ID, PolicyID: policy.ID, Sub2GroupID: 20, Weight: 10, IncludeInPublic: true,
+	}).Error)
+
+	// 1. svgPromptId rejected for non-panda suite
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/admin/channels/%d/probe", ch.ID), bytes.NewBufferString(`{"suite":"candy","svgPromptId":1}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+
+	// 2. Non-existent svgPromptId rejected with 400
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/admin/channels/%d/probe", ch.ID), bytes.NewBufferString(`{"suite":"panda","svgPromptId":99999}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+
+	// 3. Disabled svgPromptId rejected with 400
+	disabledPrompt := model.SVGPrompt{Title: "Disabled", Content: "draw cat", Enabled: false, SortOrder: 999}
+	require.NoError(t, gdb.Create(&disabledPrompt).Error)
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/admin/channels/%d/probe", ch.ID), bytes.NewBufferString(fmt.Sprintf(`{"suite":"panda","svgPromptId":%d}`, disabledPrompt.ID)))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+
+	// 4. Public artwork endpoint serves artwork for visible public line and 404s unknown UIDs
+	require.NoError(t, gdb.Create(&model.PandaArtwork{
+		RunUID: "pub-art-1", Sub2GroupID: ch.Sub2GroupID, ChannelID: ch.ID, Model: "gpt-6.3-astra",
+		SceneTitle: "单车小猫", SceneSubtitle: "副标题", RequiredProps: "单车小猫",
+		Passed: true, Score: 96, SVGElementsCount: 42, ReasoningTokens: 320, OutputTokens: 600,
+		SanitizedSVG: `<svg viewBox="0 0 800 500"><circle cx="50" cy="50" r="20"/></svg>`,
+		ChecksJSON:   "[]", CreatedAt: now,
+	}).Error)
+
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/public/lines/%s/artworks/pub-art-1", line.Slug), nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), "单车小猫")
+	assert.Contains(t, w.Body.String(), "circle")
+
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/public/lines/%s/artworks/missing-uid", line.Slug), nil))
+	assert.Equal(t, http.StatusNotFound, w.Code)
+}

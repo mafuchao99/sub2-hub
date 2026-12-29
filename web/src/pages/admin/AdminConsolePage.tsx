@@ -121,7 +121,8 @@ interface AdminConsolePageProps {
   onTriggerChannelProbe: (
     groupId: number,
     channelId: number,
-    suite?: 'candy' | 'panda'
+    suite?: 'candy' | 'panda',
+    svgPromptId?: number
   ) => void
   onSwitchToEmbedPreview: () => void
 }
@@ -440,6 +441,7 @@ export function AdminConsolePage({
             groups={groups}
             sources={sources}
             probeRuns={probeRuns}
+            svgPrompts={svgPrompts}
             probingJobs={probingJobs}
             isLiveBackend={isLiveBackend}
             syncing={syncing}

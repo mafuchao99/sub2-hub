@@ -5,11 +5,12 @@ import {
   CheckCircle2,
   Eye,
   Layers,
+  Loader2,
   Palette,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Line,
   LineChart,
@@ -31,6 +32,11 @@ import { ModelDetailDrawer } from './ModelDetailDrawer'
 interface EmbedLineQualityPageProps {
   lines: PublicVirtualLineSummary[]
   embedded?: boolean
+  onFetchArtwork?: (
+    slug: string,
+    runUid: string,
+    signal?: AbortSignal
+  ) => Promise<PandaArtworkSample | null>
 }
 
 type TimelineSuiteTab = 'candy' | 'panda'
@@ -38,6 +44,7 @@ type TimelineSuiteTab = 'candy' | 'panda'
 export function EmbedLineQualityPage({
   lines,
   embedded = false,
+  onFetchArtwork,
 }: EmbedLineQualityPageProps) {
   // P1-23: Prefer the first public line that actually has probed model data so an empty first line
   // never traps users out of switching to populated lines.
@@ -55,6 +62,12 @@ export function EmbedLineQualityPage({
   } | null>(null)
   const [previewArtwork, setPreviewArtwork] =
     useState<PandaArtworkSample | null>(null)
+  const [loadedArtworks, setLoadedArtworks] = useState<
+    Record<string, PandaArtworkSample>
+  >({})
+  const [loadingArtworkId, setLoadingArtworkId] = useState<string | null>(null)
+  const [artworkError, setArtworkError] = useState<string>('')
+  const artworkAbortRef = useRef<AbortController | null>(null)
   const [detailOpen, setDetailOpen] = useState(false)
 
   useEffect(() => {
@@ -75,8 +88,11 @@ export function EmbedLineQualityPage({
   )
 
   useEffect(() => {
+    artworkAbortRef.current?.abort()
+    setLoadingArtworkId(null)
     setSelectedModelIdx(0)
     setHoveredDot(null)
+    setArtworkError('')
   }, [activeLine?.slug])
 
   // P1-24: Support multi-model lines deterministically while keeping single-model layout unchanged.
@@ -89,7 +105,65 @@ export function EmbedLineQualityPage({
     } else {
       setSelectedSampleId('')
     }
+    setArtworkError('')
   }, [activeLine?.slug, selectedModelIdx, activeModel?.model, activeModel?.pandaSamples.length])
+
+  useEffect(() => {
+    return () => {
+      artworkAbortRef.current?.abort()
+    }
+  }, [])
+
+  const fetchFullArtwork = useCallback(
+    async (
+      slug: string,
+      sampleId: string,
+      openModal: boolean,
+      localFallback?: PandaArtworkSample
+    ) => {
+      const cached = loadedArtworks[sampleId]
+      if (cached && cached.sanitizedSvg) {
+        setArtworkError('')
+        if (openModal) setPreviewArtwork(cached)
+        return
+      }
+      if (localFallback && (localFallback.sanitizedSvg || !onFetchArtwork)) {
+        setArtworkError('')
+        if (openModal) setPreviewArtwork(localFallback)
+        return
+      }
+      if (!onFetchArtwork) {
+        if (openModal && localFallback) setPreviewArtwork(localFallback)
+        return
+      }
+
+      artworkAbortRef.current?.abort()
+      const ctrl = new AbortController()
+      artworkAbortRef.current = ctrl
+      setLoadingArtworkId(sampleId)
+      setArtworkError('')
+      try {
+        const fetched = await onFetchArtwork(slug, sampleId, ctrl.signal)
+        if (ctrl.signal.aborted) return
+        if (fetched) {
+          setLoadedArtworks((prev) => ({ ...prev, [sampleId]: fetched }))
+          if (openModal) setPreviewArtwork(fetched)
+        } else {
+          setArtworkError('该次探测未找到可展示的完整作品')
+        }
+      } catch (err) {
+        if (ctrl.signal.aborted) return
+        setArtworkError(
+          err instanceof Error ? `作品加载失败：${err.message}` : '作品加载失败'
+        )
+      } finally {
+        if (!ctrl.signal.aborted) {
+          setLoadingArtworkId((prev) => (prev === sampleId ? null : prev))
+        }
+      }
+    },
+    [loadedArtworks, onFetchArtwork]
+  )
 
   useEffect(() => {
     if (!hoveredDot) return
@@ -161,10 +235,19 @@ export function EmbedLineQualityPage({
       ? activeModel.candyTimeline60
       : activeModel.pandaTimeline60
 
-  const selectedSample =
+  const rawSelectedSample =
     activeModel.pandaSamples.find((s) => s.id === selectedSampleId) ??
     activeModel.pandaSamples[0] ??
     null
+  const selectedSample = rawSelectedSample
+    ? loadedArtworks[rawSelectedSample.id]
+      ? {
+          ...rawSelectedSample,
+          ...loadedArtworks[rawSelectedSample.id],
+          label: rawSelectedSample.label,
+        }
+      : rawSelectedSample
+    : null
 
   const firstTrendTime = activeModel.qualityTrend24[0]?.time ?? '--:--'
   const lastTrendTime =
@@ -538,6 +621,11 @@ export function EmbedLineQualityPage({
                     setHoveredDot({ record: item, anchorPct })
                   }
 
+                  const canOpenSample =
+                    activeSuite === 'panda' && Boolean(item.sampleId)
+                  const isDotLoading =
+                    canOpenSample && loadingArtworkId === item.sampleId
+
                   return (
                     <button
                       key={item.id}
@@ -549,13 +637,26 @@ export function EmbedLineQualityPage({
                       onClick={(e) => {
                         showTooltipForTarget(e.currentTarget)
                         if (activeSuite === 'panda' && item.sampleId) {
-                          setSelectedSampleId(item.sampleId)
+                          const existing = activeModel.pandaSamples.find(
+                            (s) => s.id === item.sampleId
+                          )
+                          if (existing) {
+                            setSelectedSampleId(existing.id)
+                          }
+                          void fetchFullArtwork(
+                            activeLine.slug,
+                            item.sampleId,
+                            true,
+                            existing
+                          )
                         }
                       }}
-                      aria-label={`${item.fullTime} ${item.status === 'pass' ? '通过' : item.status === 'fail' ? '未通过' : '异常'} ${item.score}分`}
+                      aria-label={`${item.fullTime} ${item.status === 'pass' ? '通过' : item.status === 'fail' ? '未通过' : '异常'} ${item.score}分${canOpenSample ? '，点击查看完整作品' : ''}`}
                       className={cn(
                         'h-4 w-full rounded-[4px] transition-transform duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500',
                         blockColor,
+                        canOpenSample && 'cursor-pointer',
+                        isDotLoading && 'animate-pulse ring-2 ring-indigo-500/70',
                         hoveredDot?.record.id === item.id &&
                           'scale-115 ring-2 ring-slate-900/20 dark:ring-white/40'
                       )}
@@ -606,9 +707,25 @@ export function EmbedLineQualityPage({
                     {hoveredDot.record.reasoningTokens} tokens
                   </span>
                 </div>
+                {activeSuite === 'panda' && hoveredDot.record.sampleId && (
+                  <div className='mt-1.5 flex items-center justify-between border-t pt-1.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-400'>
+                    <span>
+                      {loadingArtworkId === hoveredDot.record.sampleId
+                        ? '正在加载完整作品...'
+                        : '点击方块查看完整作品'}
+                    </span>
+                    <ArrowUpRight className='h-3 w-3' />
+                  </div>
+                )}
               </div>
             )}
           </div>
+
+          {artworkError && (
+            <div className='mt-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-700 dark:text-amber-300'>
+              {artworkError}
+            </div>
+          )}
 
           <div className='text-muted-copy mt-3.5 flex flex-wrap items-center justify-between gap-2 text-[11px]'>
             <span className='font-mono'>
@@ -686,21 +803,51 @@ export function EmbedLineQualityPage({
               <div
                 role='button'
                 tabIndex={0}
-                onClick={() => setPreviewArtwork(selectedSample)}
+                onClick={() => {
+                  void fetchFullArtwork(
+                    activeLine.slug,
+                    selectedSample.id,
+                    true,
+                    selectedSample
+                  )
+                }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ')
-                    setPreviewArtwork(selectedSample)
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    void fetchFullArtwork(
+                      activeLine.slug,
+                      selectedSample.id,
+                      true,
+                      selectedSample
+                    )
+                  }
                 }}
                 className='group relative cursor-pointer overflow-hidden rounded-xl'
               >
-                <PandaArtworkCanvas
-                  themeKey={selectedSample.themeKey}
-                  title={selectedSample.title}
-                  subtitle={selectedSample.subtitle}
-                  edition={selectedSample.edition}
-                  sanitizedSvg={selectedSample.sanitizedSvg}
-                  interactive
-                />
+                {onFetchArtwork && !selectedSample.sanitizedSvg ? (
+                  <div className='bg-muted-surface/60 text-muted-copy flex aspect-[16/10.2] flex-col items-center justify-center gap-2 rounded-2xl border text-xs'>
+                    {loadingArtworkId === selectedSample.id ? (
+                      <>
+                        <Loader2 className='h-5 w-5 animate-spin text-indigo-500' />
+                        <span>正在加载完整动态 SVG 作品...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Palette className='h-5 w-5 text-indigo-500/80' />
+                        <span>点击加载该历史创作的完整动态 SVG 作品</span>
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  <PandaArtworkCanvas
+                    themeKey={selectedSample.themeKey}
+                    title={selectedSample.title}
+                    subtitle={selectedSample.subtitle}
+                    edition={selectedSample.edition}
+                    sanitizedSvg={selectedSample.sanitizedSvg}
+                    interactive
+                  />
+                )}
               </div>
 
               <div className='mt-3 flex flex-wrap items-center justify-between gap-2 px-1 text-xs'>
@@ -731,9 +878,19 @@ export function EmbedLineQualityPage({
                 </div>
                 <button
                   type='button'
-                  onClick={() => setPreviewArtwork(selectedSample)}
+                  onClick={() => {
+                    void fetchFullArtwork(
+                      activeLine.slug,
+                      selectedSample.id,
+                      true,
+                      selectedSample
+                    )
+                  }}
                   className='text-foreground hover:bg-muted-surface inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition-colors'
                 >
+                  {loadingArtworkId === selectedSample.id ? (
+                    <Loader2 className='h-3.5 w-3.5 animate-spin text-indigo-500' />
+                  ) : null}
                   查看完整作品
                   <ArrowUpRight className='h-3.5 w-3.5' />
                 </button>
@@ -741,37 +898,75 @@ export function EmbedLineQualityPage({
             </div>
 
             <div className='flex flex-col justify-between gap-3 lg:col-span-3'>
-              <div className='grid grid-cols-3 gap-2.5 lg:grid-cols-1'>
-                {activeModel.pandaSamples.map((sample, idx) => {
+              <div className='flex gap-2.5 overflow-x-auto pb-1 lg:max-h-[430px] lg:flex-col lg:overflow-x-visible lg:overflow-y-auto lg:pr-1 lg:pb-0'>
+                {activeModel.pandaSamples.map((rawSample, idx) => {
+                  const cached = loadedArtworks[rawSample.id]
+                  const sample = cached
+                    ? { ...rawSample, ...cached, label: rawSample.label }
+                    : rawSample
                   const isSelected = sample.id === selectedSample.id
+                  const hasSvgPreview = Boolean(
+                    sample.sanitizedSvg || !onFetchArtwork
+                  )
+                  const displayTitle =
+                    sample.title && sample.title !== sample.label
+                      ? sample.title
+                      : sample.label
                   return (
                     <button
                       key={sample.id}
                       type='button'
-                      onClick={() => setSelectedSampleId(sample.id)}
+                      onClick={() => {
+                        setSelectedSampleId(sample.id)
+                        if (!sample.sanitizedSvg && onFetchArtwork) {
+                          void fetchFullArtwork(
+                            activeLine.slug,
+                            sample.id,
+                            false,
+                            sample
+                          )
+                        }
+                      }}
                       className={cn(
-                        'bg-card-surface flex flex-col gap-2 rounded-2xl border p-2.5 text-left transition-all lg:flex-row lg:items-center lg:gap-3',
+                        'bg-card-surface flex w-40 shrink-0 flex-col gap-2 rounded-2xl border p-2.5 text-left transition-all lg:w-full lg:flex-row lg:items-center lg:gap-3',
                         isSelected
                           ? 'border-emerald-500/50 bg-emerald-500/[0.04] shadow-xs'
                           : 'hover:border-slate-300 dark:hover:border-slate-700'
                       )}
                     >
                       <div className='w-full shrink-0 overflow-hidden rounded-lg lg:w-16'>
-                        <PandaArtworkCanvas
-                          themeKey={sample.themeKey}
-                          title={sample.title}
-                          subtitle={sample.subtitle}
-                          edition={sample.edition}
-                          sanitizedSvg={sample.sanitizedSvg}
-                          compact
-                          interactive={false}
-                        />
+                        {hasSvgPreview ? (
+                          <PandaArtworkCanvas
+                            themeKey={sample.themeKey}
+                            title={sample.title}
+                            subtitle={sample.subtitle}
+                            edition={sample.edition}
+                            sanitizedSvg={sample.sanitizedSvg}
+                            compact
+                            interactive={false}
+                          />
+                        ) : (
+                          <div className='bg-muted-surface/75 flex aspect-[16/10] flex-col items-center justify-center gap-0.5 rounded-lg border border-slate-200/70 dark:border-slate-700/70'>
+                            {loadingArtworkId === sample.id ? (
+                              <Loader2 className='h-3.5 w-3.5 animate-spin text-indigo-500' />
+                            ) : (
+                              <Palette className='h-3.5 w-3.5 text-indigo-500/80' />
+                            )}
+                            <span className='text-muted-copy font-mono text-[9px] tabular-nums'>
+                              {sample.score}分
+                            </span>
+                          </div>
+                        )}
                       </div>
                       <div className='min-w-0 flex-1'>
                         <div className='flex items-center gap-1.5 text-xs font-semibold'>
-                          <span className='truncate'>{sample.label}</span>
+                          <span className='truncate' title={displayTitle}>
+                            {displayTitle}
+                          </span>
                           {idx === 0 && (
-                            <span className='h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500' />
+                            <span className='inline-flex shrink-0 items-center rounded bg-emerald-500/12 px-1 py-0.2 text-[9px] font-medium text-emerald-700 dark:text-emerald-300'>
+                              最新
+                            </span>
                           )}
                         </div>
                         <div className='text-muted-copy mt-0.5 text-[11px] tabular-nums'>
@@ -793,8 +988,12 @@ export function EmbedLineQualityPage({
               </div>
 
               <div className='text-muted-copy px-1 text-[11px] leading-relaxed'>
-                <div>保留近期 {activeModel.pandaSamples.length} 份创作</div>
-                <div>点击大画布可查看随机命题、视觉裁判评分与源码</div>
+                <div>
+                  {activeModel.pandaSamplesWindow === 'recent'
+                    ? `保留近期 ${activeModel.pandaSamples.length} 份创作`
+                    : `最近 24 小时 · 共 ${activeModel.pandaSamples.length} 份创作`}
+                </div>
+                <div>点击时间线方块或画布可查看随机命题、视觉裁判评分与源码</div>
               </div>
             </div>
           </div>

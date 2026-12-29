@@ -72,6 +72,26 @@ export const hubApi = {
     })
   },
 
+  getPublicArtwork(
+    slug: string,
+    runUid: string,
+    embedToken?: string,
+    signal?: AbortSignal
+  ) {
+    const headers: Record<string, string> = {}
+    if (embedToken) {
+      headers['X-Embed-Token'] = embedToken
+    }
+    return requestJson<{ artwork: import('@/types/monitor').PandaArtworkSample }>(
+      `/api/public/lines/${encodeURIComponent(slug)}/artworks/${encodeURIComponent(runUid)}`,
+      {
+        method: 'GET',
+        headers,
+        signal,
+      }
+    )
+  },
+
   getAdminOverview(token: string, signal?: AbortSignal) {
     return requestJson<Record<string, unknown>>(
       '/api/admin/overview',
@@ -143,13 +163,20 @@ export const hubApi = {
     id: number,
     suite: 'candy' | 'panda',
     force = true,
-    async = true
+    async = true,
+    svgPromptId?: number
   ) {
+    const payload: Record<string, unknown> = { suite, force, async }
+    if (suite === 'panda' && svgPromptId && svgPromptId > 0) {
+      payload.svgPromptId = svgPromptId
+    }
     return requestJson<{
       jobId?: string
       status?: 'running' | 'done' | 'error'
       runUid?: string
       suite: string
+      svgPromptId?: number
+      svgPromptTitle?: string
       verdict?: string
       totalScore?: number
       reasoningTokens?: number
@@ -157,7 +184,7 @@ export const hubApi = {
       errorMessage?: string
     }>(
       `/api/admin/channels/${id}/probe`,
-      { method: 'POST', body: JSON.stringify({ suite, force, async }) },
+      { method: 'POST', body: JSON.stringify(payload) },
       token
     )
   },

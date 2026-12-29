@@ -46,6 +46,7 @@ func NewRouter(
 	pub.Use(EmbedTokenMiddleware(cfg.EmbedSecret, cfg.RequireEmbedToken))
 	{
 		pub.GET("/lines", publicHandler.ListPublicLines)
+		pub.GET("/lines/:slug/artworks/:uid", publicHandler.GetPublicArtwork)
 	}
 
 	// Admin management API

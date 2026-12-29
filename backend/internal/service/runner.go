@@ -31,6 +31,7 @@ var (
 type ProbeExecMeta struct {
 	CycleID     string
 	TriggerType string // "scheduled" | "manual" | "fallback"
+	SVGPromptID uint   // optional: pin a specific SVGPrompt ID for manual panda probes
 }
 
 // ProbeRunner executes point-to-point Candy and Panda verification probes against individual upstream channels.
@@ -490,9 +491,23 @@ func (r *ProbeRunner) isAutoProbeStillEnabled(ctx context.Context, sourceID, pol
 	return ChannelSkipReason(p, ch) == ""
 }
 
-func (r *ProbeRunner) selectSVGPrompt(ctx context.Context) (probe.PandaPromptSpec, error) {
+func (r *ProbeRunner) selectSVGPrompt(ctx context.Context, explicitPromptID uint) (probe.PandaPromptSpec, error) {
 	r.promptMu.Lock()
 	defer r.promptMu.Unlock()
+
+	if explicitPromptID > 0 {
+		var chosen model.SVGPrompt
+		if err := r.db.WithContext(ctx).First(&chosen, explicitPromptID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return probe.PandaPromptSpec{}, fmt.Errorf("%w: 指定的 SVG 提示词 #%d 不存在", ErrProbeSkipped, explicitPromptID)
+			}
+			return probe.PandaPromptSpec{}, fmt.Errorf("load explicit svg prompt: %w", err)
+		}
+		if !chosen.Enabled {
+			return probe.PandaPromptSpec{}, fmt.Errorf("%w: 指定的 SVG 提示词 #%d 已停用", ErrProbeSkipped, explicitPromptID)
+		}
+		return probe.BuildCustomSVGPromptSpec(chosen.ID, chosen.Title, chosen.Content), nil
+	}
 
 	var enabled []model.SVGPrompt
 	if err := r.db.WithContext(ctx).
@@ -594,7 +609,7 @@ func (r *ProbeRunner) runPandaProbe(
 	postWaitAuth func(context.Context) error,
 	origDSNEnc string,
 ) (*model.ProbeRun, error) {
-	spec, err := r.selectSVGPrompt(ctx)
+	spec, err := r.selectSVGPrompt(ctx, meta.SVGPromptID)
 	if err != nil {
 		return nil, err
 	}

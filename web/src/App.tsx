@@ -39,6 +39,7 @@ import { EmbedLineQualityPage } from '@/pages/embed/EmbedLineQualityPage'
 import type {
   ActiveManualProbeJob,
   GroupProbeConfig,
+  PandaArtworkSample,
   ProbeRunRecord,
   PublicVirtualLineSummary,
   SVGPromptSelectionMode,
@@ -239,6 +240,7 @@ export function App() {
   // R3-M02: Track whether current public load or preview state relied on an admin session so logout cancels/wipes it
   // without disturbing independent URL embed_token views.
   const publicAdminPreviewRef = useRef(false)
+  const previewEmbedTokenRef = useRef<string>('')
   const adminReqSeqRef = useRef(0)
   // R2-M01: Monotonic session epoch bumped on logout/login so in-flight PATCH/save requests completing
   // after logout NEVER invoke loadLiveAdmin with a stale token or mutate wiped admin state.
@@ -329,6 +331,7 @@ export function App() {
               adminEpoch !== adminSessionEpochRef.current
             )
               return
+            previewEmbedTokenRef.current = issued.embedToken
             const res = await hubApi.getPublicLines(
               issued.embedToken,
               controller.signal
@@ -547,8 +550,11 @@ export function App() {
       publicReqSeqRef.current++
       publicAbortRef.current?.abort()
       publicAdminPreviewRef.current = false
+      previewEmbedTokenRef.current = ''
       setPublicLoading(false)
       setLivePublicLines(null)
+    } else {
+      previewEmbedTokenRef.current = ''
     }
     for (const ctrl of probePollControllersRef.current.values()) {
       ctrl.abort()
@@ -885,16 +891,73 @@ export function App() {
     )
   }
 
+  const handleFetchPublicArtwork = useCallback(
+    async (
+      slug: string,
+      runUid: string,
+      signal?: AbortSignal
+    ): Promise<PandaArtworkSample | null> => {
+      if (!isLiveBackend) return null
+      const tokenToUse = embedToken ?? (previewEmbedTokenRef.current || undefined)
+      try {
+        const res = await hubApi.getPublicArtwork(slug, runUid, tokenToUse, signal)
+        return res.artwork ?? null
+      } catch (err) {
+        if (signal?.aborted) throw err
+        const errMsg = err instanceof Error ? err.message : ''
+        const isAuthRetryable =
+          errMsg.trim().toLowerCase() === 'missing embed_token' ||
+          errMsg.trim().toLowerCase().includes('embed_token')
+        const effectiveAdminToken = adminTokenRef.current
+        const adminEpoch = adminSessionEpochRef.current
+        if (
+          !embedToken &&
+          !initialEmbedded &&
+          effectiveAdminToken &&
+          isAuthRetryable
+        ) {
+          const issued = await hubApi.issueEmbedToken(
+            effectiveAdminToken,
+            600,
+            signal
+          )
+          if (signal?.aborted || adminEpoch !== adminSessionEpochRef.current) {
+            return null
+          }
+          previewEmbedTokenRef.current = issued.embedToken
+          const res = await hubApi.getPublicArtwork(
+            slug,
+            runUid,
+            issued.embedToken,
+            signal
+          )
+          return res.artwork ?? null
+        }
+        throw err
+      }
+    },
+    [embedToken, initialEmbedded, isLiveBackend]
+  )
+
   const handleTriggerChannelProbe = async (
     policyId: number,
     channelId: number,
-    suite: 'candy' | 'panda' = 'candy'
+    suite: 'candy' | 'panda' = 'candy',
+    svgPromptId?: number
   ) => {
     const group = groups.find(
       (g) => g.id === policyId || g.channels.some((ch) => ch.id === channelId)
     )
     const channel = group?.channels.find((ch) => ch.id === channelId)
     if (!group || !channel) return
+
+    const pinnedPrompt =
+      suite === 'panda' && svgPromptId
+        ? svgPrompts.items.find((p) => p.id === svgPromptId)
+        : undefined
+    const pinnedPromptLabel = pinnedPrompt
+      ? pinnedPrompt.title.trim() || pinnedPrompt.content.slice(0, 18)
+      : ''
 
     probePollControllersRef.current.get(channelId)?.abort()
     const pollController = new AbortController()
@@ -903,10 +966,21 @@ export function App() {
 
     setProbingJobs((prev) => ({
       ...prev,
-      [channelId]: { channelId, suite, elapsedSec: 0 },
+      [channelId]: {
+        channelId,
+        suite,
+        svgPromptId: pinnedPrompt?.id,
+        svgPromptTitle: pinnedPromptLabel || undefined,
+        elapsedSec: 0,
+      },
     }))
     setActionBanner(null)
-    const suiteLabel = suite === 'panda' ? 'SVG 创作' : '糖果答题'
+    const suiteLabel =
+      suite === 'panda'
+        ? pinnedPromptLabel
+          ? `SVG 创作 · ${pinnedPromptLabel}`
+          : 'SVG 创作'
+        : '糖果答题'
     try {
       if (isLiveBackend && adminToken) {
         const res = await hubApi.triggerChannelProbe(
@@ -914,7 +988,8 @@ export function App() {
           channelId,
           suite,
           true,
-          true
+          true,
+          suite === 'panda' ? svgPromptId : undefined
         )
         if (epoch !== adminSessionEpochRef.current || pollController.signal.aborted)
           return
@@ -927,7 +1002,14 @@ export function App() {
           if (isOwner()) {
             setProbingJobs((prev) => ({
               ...prev,
-              [channelId]: { channelId, suite, jobId: res.jobId, elapsedSec: 0 },
+              [channelId]: {
+                channelId,
+                suite,
+                svgPromptId: pinnedPrompt?.id,
+                svgPromptTitle: pinnedPromptLabel || undefined,
+                jobId: res.jobId,
+                elapsedSec: 0,
+              },
             }))
             setActionBanner({
               type: 'ok',
@@ -962,6 +1044,8 @@ export function App() {
                     [channelId]: {
                       channelId,
                       suite,
+                      svgPromptId: pinnedPrompt?.id,
+                      svgPromptTitle: pinnedPromptLabel || undefined,
                       jobId: res.jobId,
                       elapsedSec: sec,
                     },
@@ -1260,6 +1344,7 @@ export function App() {
           <EmbedLineQualityPage
             lines={publicSummaries}
             embedded={simulateEmbedded}
+            onFetchArtwork={isLiveBackend ? handleFetchPublicArtwork : undefined}
           />
         )
       ) : isLiveBackend && (!adminToken || adminAuthError) ? (

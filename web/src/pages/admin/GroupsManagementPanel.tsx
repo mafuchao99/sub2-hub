@@ -3,6 +3,7 @@ import {
   Brain,
   Candy,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Cpu,
   Filter,
@@ -18,16 +19,19 @@ import {
   Settings2,
   ShieldAlert,
   ShieldCheck,
+  Shuffle,
   Sparkles,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ScorePill, StatusBadge } from '@/components/ui/status-badge'
 import { UptimeBar } from '@/components/ui/uptime-bar'
 import { cn } from '@/lib/utils'
 import type {
   ActiveManualProbeJob,
   ProbeRunRecord,
+  SVGPromptSelectionMode,
+  SVGPromptsOverviewDTO,
   Sub2Group,
   Sub2SourceConfig,
   UpstreamChannel,
@@ -49,6 +53,7 @@ interface GroupsManagementPanelProps {
   groups: Sub2Group[]
   sources: Sub2SourceConfig[]
   probeRuns: ProbeRunRecord[]
+  svgPrompts: SVGPromptsOverviewDTO
   probingJobs: Record<number, ActiveManualProbeJob>
   isLiveBackend: boolean
   syncing: boolean
@@ -61,8 +66,18 @@ interface GroupsManagementPanelProps {
   onTriggerChannelProbe: (
     groupId: number,
     channelId: number,
-    suite?: 'candy' | 'panda'
+    suite?: 'candy' | 'panda',
+    svgPromptId?: number
   ) => void
+}
+
+const SELECTED_GROUP_STORAGE_KEY = 'sub2_hub_admin_selected_group_id'
+
+const SVG_MODE_LABELS: Record<SVGPromptSelectionMode, string> = {
+  random_all: '完全随机',
+  sequential: '顺序轮换',
+  random_subset: '指定范围随机',
+  fixed: '固定单条',
 }
 
 const CATEGORY_ORDER: Record<ChannelCategory, number> = {
@@ -75,6 +90,7 @@ export function GroupsManagementPanel({
   groups,
   sources,
   probeRuns,
+  svgPrompts,
   probingJobs,
   isLiveBackend,
   syncing,
@@ -88,11 +104,73 @@ export function GroupsManagementPanel({
 }: GroupsManagementPanelProps) {
   const [groupFilter, setGroupFilter] = useState<GroupFilterTab>('all')
   const [groupSearch, setGroupSearch] = useState('')
-  const [selectedGroupId, setSelectedGroupId] = useState<number>(
-    groups[0]?.id ?? 0
-  )
+  const [selectedGroupId, setSelectedGroupId] = useState<number>(() => {
+    try {
+      const saved = sessionStorage.getItem(SELECTED_GROUP_STORAGE_KEY)
+      const parsed = saved ? Number(saved) : 0
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 0
+    } catch {
+      return 0
+    }
+  })
   const [channelFilter, setChannelFilter] = useState<ChannelFilterTab>('all')
   const [channelSearch, setChannelSearch] = useState('')
+  const [svgMenuChannelId, setSvgMenuChannelId] = useState<number | null>(null)
+  const [svgMenuSearch, setSvgMenuSearch] = useState('')
+  const svgMenuRef = useRef<HTMLDivElement | null>(null)
+
+  const enabledSvgPrompts = useMemo(
+    () => svgPrompts.items.filter((item) => item.enabled),
+    [svgPrompts.items]
+  )
+
+  const filteredMenuPrompts = useMemo(() => {
+    const q = svgMenuSearch.trim().toLowerCase()
+    if (!q) return enabledSvgPrompts
+    return enabledSvgPrompts.filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) ||
+        item.content.toLowerCase().includes(q)
+    )
+  }, [enabledSvgPrompts, svgMenuSearch])
+
+  useEffect(() => {
+    if (svgMenuChannelId === null) return
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        svgMenuRef.current &&
+        !svgMenuRef.current.contains(e.target as Node)
+      ) {
+        setSvgMenuChannelId(null)
+        setSvgMenuSearch('')
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSvgMenuChannelId(null)
+        setSvgMenuSearch('')
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [svgMenuChannelId])
+
+  const handleSelectGroup = (groupId: number) => {
+    setSelectedGroupId(groupId)
+    setChannelFilter('all')
+    setChannelSearch('')
+    setSvgMenuChannelId(null)
+    setSvgMenuSearch('')
+    try {
+      sessionStorage.setItem(SELECTED_GROUP_STORAGE_KEY, String(groupId))
+    } catch {
+      // ignore storage errors in restricted contexts
+    }
+  }
 
   const enabledSourceNames = useMemo(
     () =>
@@ -551,11 +629,7 @@ export function GroupsManagementPanel({
                   <button
                     key={item.group.id}
                     type='button'
-                    onClick={() => {
-                      setSelectedGroupId(item.group.id)
-                      setChannelFilter('all')
-                      setChannelSearch('')
-                    }}
+                    onClick={() => handleSelectGroup(item.group.id)}
                     className={cn(
                       'group relative flex w-full flex-col gap-1.5 px-3.5 py-2.5 text-left',
                       selected
@@ -789,7 +863,7 @@ export function GroupsManagementPanel({
               </div>
 
               {/* 组内上游渠道列表卡片 */}
-              <div className='bg-card-surface overflow-hidden rounded-2xl border shadow-2xs'>
+              <div className='bg-card-surface rounded-2xl border shadow-2xs'>
                 {/* 筛选与搜索工具栏 */}
                 <div className='flex flex-col gap-2.5 border-b px-4 py-3 sm:flex-row sm:items-center sm:justify-between'>
                   <div className='flex flex-wrap items-center gap-1 rounded-xl border bg-slate-100/80 p-1 text-xs dark:bg-slate-900/70'>
@@ -1061,32 +1135,174 @@ export function GroupsManagementPanel({
                                         {isProbingCandy ? elapsedLabel : '测糖果'}
                                       </button>
 
-                                      <button
-                                        type='button'
-                                        disabled={isProbingAny}
-                                        title='立即发起一次动态 SVG 创作探测'
-                                        onClick={() =>
-                                          onTriggerChannelProbe(
-                                            activeItem.group.id,
-                                            channel.id,
-                                            'panda'
-                                          )
+                                      <div
+                                        ref={
+                                          svgMenuChannelId === channel.id
+                                            ? svgMenuRef
+                                            : undefined
                                         }
-                                        className={cn(
-                                          'bg-card-surface inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap shadow-2xs',
-                                          isProbingPanda
-                                            ? 'border-indigo-400/70 bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300'
-                                            : 'hover:border-indigo-400/80 hover:bg-indigo-50 hover:text-indigo-700 hover:shadow-xs dark:hover:border-indigo-500/50 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-300',
-                                          'disabled:opacity-55'
-                                        )}
+                                        className='relative inline-flex items-stretch'
                                       >
-                                        {isProbingPanda ? (
-                                          <Loader2 className='h-3 w-3 animate-spin text-indigo-500' />
-                                        ) : (
-                                          <Palette className='h-3 w-3 text-indigo-500' />
+                                        <button
+                                          type='button'
+                                          disabled={isProbingAny}
+                                          title={`立即发起一次动态 SVG 创作探测（当前策略：${SVG_MODE_LABELS[svgPrompts.config.selectionMode] ?? '完全随机'}）`}
+                                          onClick={() => {
+                                            setSvgMenuChannelId(null)
+                                            setSvgMenuSearch('')
+                                            onTriggerChannelProbe(
+                                              activeItem.group.id,
+                                              channel.id,
+                                              'panda'
+                                            )
+                                          }}
+                                          className={cn(
+                                            'bg-card-surface inline-flex items-center gap-1 rounded-l-lg border px-2.5 py-1.5 text-[11px] font-medium whitespace-nowrap shadow-2xs',
+                                            isProbingPanda
+                                              ? 'border-indigo-400/70 bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300'
+                                              : 'hover:border-indigo-400/80 hover:bg-indigo-50 hover:text-indigo-700 hover:shadow-xs dark:hover:border-indigo-500/50 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-300',
+                                            'disabled:opacity-55'
+                                          )}
+                                        >
+                                          {isProbingPanda ? (
+                                            <Loader2 className='h-3 w-3 animate-spin text-indigo-500' />
+                                          ) : (
+                                            <Palette className='h-3 w-3 text-indigo-500' />
+                                          )}
+                                          {isProbingPanda ? elapsedLabel : '测 SVG'}
+                                        </button>
+
+                                        <button
+                                          type='button'
+                                          disabled={isProbingAny}
+                                          aria-label='选择指定词库提示词进行 SVG 探测'
+                                          aria-expanded={
+                                            svgMenuChannelId === channel.id
+                                          }
+                                          title='指定词库提示词探测 SVG'
+                                          onClick={() => {
+                                            setSvgMenuChannelId((prev) =>
+                                              prev === channel.id
+                                                ? null
+                                                : channel.id
+                                            )
+                                            setSvgMenuSearch('')
+                                          }}
+                                          className={cn(
+                                            'bg-card-surface inline-flex items-center justify-center rounded-r-lg border border-l-0 px-1.5 py-1.5 text-slate-500 shadow-2xs transition-colors',
+                                            svgMenuChannelId === channel.id
+                                              ? 'border-indigo-400/80 bg-indigo-50 text-indigo-700 dark:border-indigo-500/60 dark:bg-indigo-500/15 dark:text-indigo-300'
+                                              : 'hover:border-indigo-400/80 hover:bg-indigo-50 hover:text-indigo-700 dark:hover:border-indigo-500/50 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-300',
+                                            'disabled:opacity-55'
+                                          )}
+                                        >
+                                          <ChevronDown className='h-3 w-3' />
+                                        </button>
+
+                                        {svgMenuChannelId === channel.id && (
+                                          <div className='bg-card-surface absolute top-full right-0 z-40 mt-1.5 w-72 overflow-hidden rounded-xl border shadow-xl'>
+                                            <div className='border-b p-1.5'>
+                                              <button
+                                                type='button'
+                                                onClick={() => {
+                                                  setSvgMenuChannelId(null)
+                                                  setSvgMenuSearch('')
+                                                  onTriggerChannelProbe(
+                                                    activeItem.group.id,
+                                                    channel.id,
+                                                    'panda'
+                                                  )
+                                                }}
+                                                className='hover:bg-muted-surface flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors'
+                                              >
+                                                <span className='inline-flex items-center gap-1.5 font-medium'>
+                                                  <Shuffle className='h-3.5 w-3.5 text-indigo-500' />
+                                                  按当前词库策略探测
+                                                </span>
+                                                <span className='text-muted-copy rounded bg-slate-100 px-1.5 py-0.5 text-[10px] dark:bg-slate-800'>
+                                                  {SVG_MODE_LABELS[
+                                                    svgPrompts.config
+                                                      .selectionMode
+                                                  ] ?? '完全随机'}
+                                                </span>
+                                              </button>
+                                            </div>
+
+                                            {enabledSvgPrompts.length > 5 && (
+                                              <div className='border-b px-2 py-1.5'>
+                                                <div className='relative'>
+                                                  <Search className='text-muted-copy pointer-events-none absolute top-1/2 left-2 h-3 w-3 -translate-y-1/2' />
+                                                  <input
+                                                    type='text'
+                                                    value={svgMenuSearch}
+                                                    onChange={(e) =>
+                                                      setSvgMenuSearch(
+                                                        e.target.value
+                                                      )
+                                                    }
+                                                    placeholder='筛选词库提示词...'
+                                                    className='bg-muted-surface/60 w-full rounded-lg border py-1 pr-2 pl-6.5 text-[11px] outline-none focus:border-indigo-400'
+                                                  />
+                                                </div>
+                                              </div>
+                                            )}
+
+                                            <div className='max-h-60 overflow-y-auto p-1.5'>
+                                              <div className='text-muted-copy px-2 py-1 text-[10px] font-medium'>
+                                                指定词库提示词（共{' '}
+                                                {enabledSvgPrompts.length}{' '}
+                                                条已启用）
+                                              </div>
+                                              {filteredMenuPrompts.length ===
+                                              0 ? (
+                                                <div className='text-muted-copy px-2 py-4 text-center text-[11px]'>
+                                                  {enabledSvgPrompts.length ===
+                                                  0
+                                                    ? '词库暂无已启用提示词'
+                                                    : '没有匹配的提示词'}
+                                                </div>
+                                              ) : (
+                                                filteredMenuPrompts.map(
+                                                  (prompt) => {
+                                                    const title =
+                                                      prompt.title.trim() ||
+                                                      prompt.content.slice(
+                                                        0,
+                                                        20
+                                                      )
+                                                    return (
+                                                      <button
+                                                        key={prompt.id}
+                                                        type='button'
+                                                        onClick={() => {
+                                                          setSvgMenuChannelId(
+                                                            null
+                                                          )
+                                                          setSvgMenuSearch('')
+                                                          onTriggerChannelProbe(
+                                                            activeItem.group.id,
+                                                            channel.id,
+                                                            'panda',
+                                                            prompt.id
+                                                          )
+                                                        }}
+                                                        className='hover:bg-indigo-50/80 dark:hover:bg-indigo-500/15 flex w-full flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left transition-colors'
+                                                      >
+                                                        <span className='truncate text-xs font-medium'>
+                                                          {title}
+                                                        </span>
+                                                        <span className='text-muted-copy line-clamp-1 text-[10px]'>
+                                                          {prompt.content}
+                                                        </span>
+                                                      </button>
+                                                    )
+                                                  }
+                                                )
+                                              )}
+                                            </div>
+                                          </div>
                                         )}
-                                        {isProbingPanda ? elapsedLabel : '测 SVG'}
-                                      </button>
+                                      </div>
 
                                       <button
                                         type='button'

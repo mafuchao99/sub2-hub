@@ -102,6 +102,7 @@ type PublicModelSummaryDTO struct {
 	PandaFailCount         int                       `json:"pandaFailCount"`
 	PandaTimeline60        []PublicSuiteCheckDTO     `json:"pandaTimeline60"`
 	PandaSamples           []PublicPandaSampleDTO    `json:"pandaSamples"`
+	PandaSamplesWindow     string                    `json:"pandaSamplesWindow,omitempty"`
 	LatestCandySample      *PublicCandySampleDTO     `json:"latestCandySample,omitempty"`
 }
 
@@ -124,6 +125,16 @@ type PublicVirtualLineDTO struct {
 // ErrPublicCacheContended is returned when concurrent visibility/exclusion invalidations outlast
 // all rebuild retries so BuildPublicLines fails closed instead of returning a known-stale snapshot (R2-H05).
 var ErrPublicCacheContended = errors.New("public line summary temporarily unavailable due to concurrent visibility changes")
+
+// ErrPublicArtworkNotFound is returned when a requested public artwork does not exist or is not visible on the line.
+var ErrPublicArtworkNotFound = errors.New("public artwork not found")
+
+const (
+	publicArtworkWindow         = 24 * time.Hour
+	publicArtworkMaxCount       = 24
+	publicArtworkFallbackCount  = 3
+	publicArtworkInlineSVGCount = 3
+)
 
 type publicRebuildCall struct {
 	visVersion uint64
@@ -574,53 +585,63 @@ func (a *AggregatorService) buildGroupModelSummary(
 	reverseRuns(candyRuns)
 	reverseRuns(pandaRuns)
 
-	// Load latest 3 artworks for active pool & current model.
+	// Load artworks from the last 24h (capped for payload safety); fall back to latest 3 when 24h has fewer.
+	cutoff24h := time.Now().UTC().Add(-publicArtworkWindow)
 	var artworks []model.PandaArtwork
 	if err := a.db.WithContext(ctx).
-		Where("channel_id IN ? AND model = ?", poolIDs, policy.TargetModel).
+		Where("channel_id IN ? AND model = ? AND created_at >= ?", poolIDs, policy.TargetModel, cutoff24h).
 		Order("created_at DESC").
-		Limit(3).
+		Limit(publicArtworkMaxCount).
 		Find(&artworks).Error; err != nil {
 		return PublicModelSummaryDTO{}, err
 	}
-	sampleIDSet := make(map[string]struct{}, len(artworks))
+	pandaSamplesWindow := "24h"
+	if len(artworks) < publicArtworkFallbackCount {
+		var fallbackArtworks []model.PandaArtwork
+		if err := a.db.WithContext(ctx).
+			Where("channel_id IN ? AND model = ?", poolIDs, policy.TargetModel).
+			Order("created_at DESC").
+			Limit(publicArtworkFallbackCount).
+			Find(&fallbackArtworks).Error; err != nil {
+			return PublicModelSummaryDTO{}, err
+		}
+		if len(fallbackArtworks) > len(artworks) {
+			artworks = fallbackArtworks
+			pandaSamplesWindow = "recent"
+		}
+	}
+
+	sampleIDSet := make(map[string]struct{}, len(artworks)+len(pandaRuns))
 	pandaSamples := make([]PublicPandaSampleDTO, 0, len(artworks))
 	for idx, art := range artworks {
 		sampleIDSet[art.RunUID] = struct{}{}
-		tLocal := art.CreatedAt.In(a.location)
-		var checks []probe.PandaCheckItem
-		_ = json.Unmarshal([]byte(art.ChecksJSON), &checks)
 		label := "历史样本"
 		if idx == 0 {
 			label = "最新样本"
 		}
-		safeJudgeReason := sanitizePublicText(art.JudgeReason)
-		safeSVG := art.SanitizedSVG
-		if probe.ContainsKnownSecret(safeSVG) {
-			safeSVG = probe.ScrubSecrets(safeSVG)
+		pandaSamples = append(pandaSamples, buildPublicPandaSampleDTO(art, a.location, label, idx < publicArtworkInlineSVGCount))
+	}
+
+	// Also mark all pandaRuns that have persisted artworks so clicking any historical SVG timeline dot can open the modal.
+	if len(pandaRuns) > 0 {
+		runUIDs := make([]string, 0, len(pandaRuns))
+		for _, r := range pandaRuns {
+			if _, ok := sampleIDSet[r.RunUID]; !ok && r.RunUID != "" {
+				runUIDs = append(runUIDs, r.RunUID)
+			}
 		}
-		pandaSamples = append(pandaSamples, PublicPandaSampleDTO{
-			ID:               art.RunUID,
-			Label:            label,
-			CreatedAt:        art.CreatedAt.Format(time.RFC3339),
-			TimeShort:        tLocal.Format("15:04"),
-			FullTime:         tLocal.Format("2006/01/02 15:04:05"),
-			Model:            art.Model,
-			Passed:           art.Passed,
-			Score:            art.Score,
-			Title:            sanitizePublicText(art.SceneTitle),
-			Subtitle:         sanitizePublicText(art.SceneSubtitle),
-			RequiredProps:    sanitizePublicText(art.RequiredProps),
-			ReasoningTokens:  art.ReasoningTokens,
-			OutputTokens:     art.OutputTokens,
-			SVGElementsCount: art.SVGElementsCount,
-			SanitizedSVG:     safeSVG,
-			JudgeUsed:        art.JudgeUsed,
-			JudgeModel:       art.JudgeModel,
-			JudgeReason:      safeJudgeReason,
-			StatusReason:     deriveArtworkStatusReason(art, checks),
-			Checks:           sanitizePublicChecks(checks),
-		})
+		if len(runUIDs) > 0 {
+			var existingUIDs []string
+			if err := a.db.WithContext(ctx).
+				Model(&model.PandaArtwork{}).
+				Where("run_uid IN ? AND channel_id IN ? AND model = ?", runUIDs, poolIDs, policy.TargetModel).
+				Pluck("run_uid", &existingUIDs).Error; err != nil {
+				return PublicModelSummaryDTO{}, err
+			}
+			for _, uid := range existingUIDs {
+				sampleIDSet[uid] = struct{}{}
+			}
+		}
 	}
 
 	candyTimeline, candyPass := rollupSuiteTimeline(candyRuns, a.location, nil, line, 30)
@@ -723,8 +744,199 @@ func (a *AggregatorService) buildGroupModelSummary(
 		PandaFailCount:         len(pandaTimeline) - pandaPass,
 		PandaTimeline60:        pandaTimeline,
 		PandaSamples:           pandaSamples,
+		PandaSamplesWindow:     pandaSamplesWindow,
 		LatestCandySample:      latestCandy,
 	}, nil
+}
+
+func buildPublicPandaSampleDTO(
+	art model.PandaArtwork,
+	loc *time.Location,
+	label string,
+	inlineSVG bool,
+) PublicPandaSampleDTO {
+	tLocal := art.CreatedAt.In(loc)
+	var checks []probe.PandaCheckItem
+	_ = json.Unmarshal([]byte(art.ChecksJSON), &checks)
+	safeJudgeReason := sanitizePublicText(art.JudgeReason)
+	safeSVG := ""
+	if inlineSVG {
+		safeSVG = art.SanitizedSVG
+		if probe.ContainsKnownSecret(safeSVG) {
+			safeSVG = probe.ScrubSecrets(safeSVG)
+		}
+	}
+	return PublicPandaSampleDTO{
+		ID:               art.RunUID,
+		Label:            label,
+		CreatedAt:        art.CreatedAt.Format(time.RFC3339),
+		TimeShort:        tLocal.Format("15:04"),
+		FullTime:         tLocal.Format("2006/01/02 15:04:05"),
+		Model:            art.Model,
+		Passed:           art.Passed,
+		Score:            art.Score,
+		Title:            sanitizePublicText(art.SceneTitle),
+		Subtitle:         sanitizePublicText(art.SceneSubtitle),
+		RequiredProps:    sanitizePublicText(art.RequiredProps),
+		ReasoningTokens:  art.ReasoningTokens,
+		OutputTokens:     art.OutputTokens,
+		SVGElementsCount: art.SVGElementsCount,
+		SanitizedSVG:     safeSVG,
+		JudgeUsed:        art.JudgeUsed,
+		JudgeModel:       art.JudgeModel,
+		JudgeReason:      safeJudgeReason,
+		StatusReason:     deriveArtworkStatusReason(art, checks),
+		Checks:           sanitizePublicChecks(checks),
+	}
+}
+
+// GetPublicArtwork loads a single sanitized artwork by public line slug and run_uid, enforcing the
+// exact same public line visibility, source enablement, channel exclusion, and target-model rules as BuildPublicLines.
+func (a *AggregatorService) GetPublicArtwork(ctx context.Context, slug, runUID string) (*PublicPandaSampleDTO, error) {
+	cleanSlug := strings.TrimSpace(slug)
+	cleanUID := strings.TrimSpace(runUID)
+	if cleanSlug == "" || cleanUID == "" {
+		return nil, ErrPublicArtworkNotFound
+	}
+
+	var line model.VirtualLine
+	if err := a.db.WithContext(ctx).
+		Where("slug = ? AND visible_to_public = ?", cleanSlug, true).
+		First(&line).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrPublicArtworkNotFound
+		}
+		return nil, err
+	}
+
+	var sources []model.Sub2Source
+	if err := a.db.WithContext(ctx).Where("enabled = ?", true).Find(&sources).Error; err != nil {
+		return nil, err
+	}
+	enabledSources := make(map[uint]bool, len(sources))
+	for _, s := range sources {
+		enabledSources[s.ID] = true
+	}
+
+	var bindings []model.VirtualLineBinding
+	if err := a.db.WithContext(ctx).
+		Where("virtual_line_id = ? AND include_in_public = ?", line.ID, true).
+		Order("id ASC").
+		Find(&bindings).Error; err != nil {
+		return nil, err
+	}
+	if len(bindings) == 0 {
+		return nil, ErrPublicArtworkNotFound
+	}
+
+	var policies []model.Sub2GroupPolicy
+	if err := a.db.WithContext(ctx).Order("id ASC").Find(&policies).Error; err != nil {
+		return nil, err
+	}
+	var channels []model.ChannelConfig
+	if err := a.db.WithContext(ctx).Order("id ASC").Find(&channels).Error; err != nil {
+		return nil, err
+	}
+
+	policyByID := make(map[uint]model.Sub2GroupPolicy, len(policies))
+	policyByGroup := make(map[int64]model.Sub2GroupPolicy, len(policies))
+	for _, p := range policies {
+		policyByID[p.ID] = p
+		if prev, exists := policyByGroup[p.Sub2GroupID]; exists && prev.SourceID != p.SourceID {
+			continue
+		}
+		policyByGroup[p.Sub2GroupID] = p
+	}
+	channelsByGroupKey := make(map[string][]model.ChannelConfig)
+	for _, ch := range channels {
+		if enabledSources[ch.SourceID] {
+			k := fmt.Sprintf("%d:%d", ch.SourceID, ch.Sub2GroupID)
+			channelsByGroupKey[k] = append(channelsByGroupKey[k], ch)
+		}
+	}
+
+	// Collect allowed (channelID -> allowed targetModels) across the line's active public pools.
+	allowedModelsByCh := make(map[uint]map[string]bool)
+	for _, b := range bindings {
+		var (
+			policy model.Sub2GroupPolicy
+			ok     bool
+		)
+		if b.PolicyID > 0 {
+			policy, ok = policyByID[b.PolicyID]
+		} else {
+			policy, ok = policyByGroup[b.Sub2GroupID]
+		}
+		if !ok || !enabledSources[policy.SourceID] || strings.EqualFold(policy.Sub2Status, "removed") {
+			continue
+		}
+		groupChannels := channelsByGroupKey[fmt.Sprintf("%d:%d", policy.SourceID, policy.Sub2GroupID)]
+		active := make([]model.ChannelConfig, 0, len(groupChannels))
+		for _, ch := range groupChannels {
+			if ChannelSkipReason(policy, ch) == "" &&
+				!ch.ExcludedFromPublic &&
+				ch.LastProbedAt != nil &&
+				ch.LastStatus != "skipped" &&
+				ch.LastStatus != "pending" &&
+				(policy.TargetModel == "" || ch.LastProbedModel == policy.TargetModel) {
+				active = append(active, ch)
+			}
+		}
+		if len(active) == 0 {
+			continue
+		}
+
+		groupTotalW := 0
+		groupHealthyW := 0
+		healthy := make([]model.ChannelConfig, 0, len(active))
+		for _, ch := range active {
+			w := ch.Weight
+			if w <= 0 {
+				w = 1
+			}
+			groupTotalW += w
+			if ch.LastStatus == "healthy" {
+				groupHealthyW += w
+				healthy = append(healthy, ch)
+			}
+		}
+		healthyRatio := 0.0
+		if groupTotalW > 0 {
+			healthyRatio = float64(groupHealthyW) / float64(groupTotalW)
+		}
+		pool := active
+		if healthyRatio >= line.HealthyWeightThreshold && len(healthy) > 0 {
+			pool = healthy
+		}
+		for _, ch := range pool {
+			if allowedModelsByCh[ch.ID] == nil {
+				allowedModelsByCh[ch.ID] = make(map[string]bool)
+			}
+			allowedModelsByCh[ch.ID][policy.TargetModel] = true
+		}
+	}
+
+	if len(allowedModelsByCh) == 0 {
+		return nil, ErrPublicArtworkNotFound
+	}
+
+	var art model.PandaArtwork
+	if err := a.db.WithContext(ctx).
+		Where("run_uid = ?", cleanUID).
+		First(&art).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrPublicArtworkNotFound
+		}
+		return nil, err
+	}
+
+	allowedModels, chAllowed := allowedModelsByCh[art.ChannelID]
+	if !chAllowed || (!allowedModels[art.Model] && !allowedModels[""]) {
+		return nil, ErrPublicArtworkNotFound
+	}
+
+	dto := buildPublicPandaSampleDTO(art, a.location, "历史样本", true)
+	return &dto, nil
 }
 
 // extractPublicCandySample strictly uses predefined safe copy (NEVER leaks raw upstream HTTP errors or URLs).

@@ -33,6 +33,8 @@ type manualProbeJob struct {
 	JobID           string     `json:"jobId"`
 	ChannelID       uint       `json:"channelId"`
 	Suite           string     `json:"suite"`
+	SVGPromptID     uint       `json:"svgPromptId,omitempty"`
+	SVGPromptTitle  string     `json:"svgPromptTitle,omitempty"`
 	Status          string     `json:"status"` // "running" | "done" | "error"
 	HTTPStatus      int        `json:"httpStatus,omitempty"`
 	RunUID          string     `json:"runUid,omitempty"`
@@ -850,9 +852,10 @@ func (h *AdminHandler) TriggerChannelProbe(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Suite string `json:"suite"`
-		Force bool   `json:"force"`
-		Async bool   `json:"async"`
+		Suite       string `json:"suite"`
+		Force       bool   `json:"force"`
+		Async       bool   `json:"async"`
+		SVGPromptID uint   `json:"svgPromptId"`
 	}
 	// P0-03: Reject malformed non-empty JSON bodies with 400 while preserving empty-body default ("candy").
 	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
@@ -866,6 +869,27 @@ func (h *AdminHandler) TriggerChannelProbe(c *gin.Context) {
 	if suite != "candy" && suite != "panda" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("unsupported probe suite %q", suite)})
 		return
+	}
+	svgPromptTitle := ""
+	if req.SVGPromptID > 0 {
+		if suite != "panda" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "svgPromptId is only supported for panda suite"})
+			return
+		}
+		var prompt model.SVGPrompt
+		if err := h.db.WithContext(c.Request.Context()).First(&prompt, req.SVGPromptID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("指定的 SVG 提示词 #%d 不存在", req.SVGPromptID)})
+				return
+			}
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load svg prompt"})
+			return
+		}
+		if !prompt.Enabled {
+			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("指定的 SVG 提示词 #%d 已停用", req.SVGPromptID)})
+			return
+		}
+		svgPromptTitle = strings.TrimSpace(prompt.Title)
 	}
 
 	if req.Async {
@@ -895,12 +919,14 @@ func (h *AdminHandler) TriggerChannelProbe(c *gin.Context) {
 				snap := *existing
 				h.jobsMu.Unlock()
 				c.JSON(http.StatusAccepted, gin.H{
-					"jobId":        snap.JobID,
-					"status":       snap.Status,
-					"channelId":    snap.ChannelID,
-					"suite":        snap.Suite,
-					"startedAt":    snap.StartedAt,
-					"deduplicated": true,
+					"jobId":          snap.JobID,
+					"status":         snap.Status,
+					"channelId":      snap.ChannelID,
+					"suite":          snap.Suite,
+					"svgPromptId":    snap.SVGPromptID,
+					"svgPromptTitle": snap.SVGPromptTitle,
+					"startedAt":      snap.StartedAt,
+					"deduplicated":   true,
 				})
 				return
 			}
@@ -918,11 +944,13 @@ func (h *AdminHandler) TriggerChannelProbe(c *gin.Context) {
 
 		jobID := newManualJobID()
 		job := &manualProbeJob{
-			JobID:     jobID,
-			ChannelID: id,
-			Suite:     suite,
-			Status:    "running",
-			StartedAt: now,
+			JobID:          jobID,
+			ChannelID:      id,
+			Suite:          suite,
+			SVGPromptID:    req.SVGPromptID,
+			SVGPromptTitle: svgPromptTitle,
+			Status:         "running",
+			StartedAt:      now,
 		}
 		h.manualJobs[jobID] = job
 		h.activeByChanSuite[chanSuiteKey] = jobID
@@ -971,6 +999,7 @@ func (h *AdminHandler) TriggerChannelProbe(c *gin.Context) {
 
 			run, runErr := h.runner.RunChannelProbeWithMeta(bgCtx, id, suite, req.Force, nil, service.ProbeExecMeta{
 				TriggerType: "manual",
+				SVGPromptID: req.SVGPromptID,
 			})
 			doneAt := time.Now().UTC()
 			h.jobsMu.Lock()
@@ -1006,11 +1035,13 @@ func (h *AdminHandler) TriggerChannelProbe(c *gin.Context) {
 		}()
 
 		c.JSON(http.StatusAccepted, gin.H{
-			"jobId":     jobID,
-			"status":    "running",
-			"channelId": id,
-			"suite":     suite,
-			"startedAt": now,
+			"jobId":          jobID,
+			"status":         "running",
+			"channelId":      id,
+			"suite":          suite,
+			"svgPromptId":    req.SVGPromptID,
+			"svgPromptTitle": svgPromptTitle,
+			"startedAt":      now,
 		})
 		return
 	}
@@ -1055,6 +1086,7 @@ func (h *AdminHandler) TriggerChannelProbe(c *gin.Context) {
 
 	run, err := h.runner.RunChannelProbeWithMeta(c.Request.Context(), id, suite, req.Force, nil, service.ProbeExecMeta{
 		TriggerType: "manual",
+		SVGPromptID: req.SVGPromptID,
 	})
 	if err != nil {
 		if errors.Is(err, service.ErrProbeInFlight) {
@@ -1104,6 +1136,8 @@ func (h *AdminHandler) GetProbeJob(c *gin.Context) {
 		"jobId":           snap.JobID,
 		"channelId":       snap.ChannelID,
 		"suite":           snap.Suite,
+		"svgPromptId":     snap.SVGPromptID,
+		"svgPromptTitle":  snap.SVGPromptTitle,
 		"status":          snap.Status,
 		"httpStatus":      snap.HTTPStatus,
 		"runUid":          snap.RunUID,

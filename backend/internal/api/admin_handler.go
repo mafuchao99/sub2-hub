@@ -2003,6 +2003,14 @@ func (h *AdminHandler) BatchDeleteProbeRuns(c *gin.Context) {
 			cleanUIDs = append(cleanUIDs, u)
 		}
 	}
+	if len(req.RunUIDs) > 0 && len(cleanUIDs) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "runUids contains no valid run ids"})
+		return
+	}
+	if len(cleanUIDs) > 500 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "too many runUids in a single request (max 500)"})
+		return
+	}
 	suite := strings.TrimSpace(req.Suite)
 	verdict := strings.TrimSpace(req.Verdict)
 

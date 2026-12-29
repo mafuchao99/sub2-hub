@@ -1089,9 +1089,23 @@ func (r *ProbeRunner) updateChannelRollingStateInternal(ctx context.Context, cha
 			"last_candy_probed_at": nil,
 			"last_panda_probed_at": nil,
 		}
-		return r.db.WithContext(ctx).Model(&model.ChannelConfig{}).
-			Where("id = ?", channelID).
-			Updates(resetUpdates).Error
+		return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var p model.Sub2GroupPolicy
+			policyQuery := tx.Select("target_model").
+				Where("source_id = ? AND sub2_group_id = ?", ch.SourceID, ch.Sub2GroupID)
+			if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+				policyQuery = policyQuery.Clauses(clause.Locking{Strength: "SHARE"})
+			}
+			if err := policyQuery.First(&p).Error; err != nil {
+				return err
+			}
+			if strings.TrimSpace(p.TargetModel) != "" && p.TargetModel != targetModel {
+				return nil
+			}
+			return tx.Model(&model.ChannelConfig{}).
+				Where("id = ?", channelID).
+				Updates(resetUpdates).Error
+		})
 	}
 
 	// Count consecutive leading UPSTREAM infra errors (exclude local judge/render/concurrency-wait errors).

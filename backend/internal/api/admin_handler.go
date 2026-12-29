@@ -334,11 +334,11 @@ func (h *AdminHandler) GetOverview(c *gin.Context) {
 
 	// Query candy and panda runs separately so high-frequency candy runs never push low-frequency panda SVG runs out of view.
 	var candyRuns []model.ProbeRun
-	if err := h.db.WithContext(ctx).Where("suite = ?", "candy").Order("created_at DESC").Limit(50).Find(&candyRuns).Error; err != nil {
+	if err := h.db.WithContext(ctx).Where("suite = ?", "candy").Order("created_at DESC").Limit(60).Find(&candyRuns).Error; err != nil {
 		log.Printf("[admin overview] query candy runs error: %v", err)
 	}
 	var pandaRuns []model.ProbeRun
-	if err := h.db.WithContext(ctx).Where("suite = ?", "panda").Order("created_at DESC").Limit(25).Find(&pandaRuns).Error; err != nil {
+	if err := h.db.WithContext(ctx).Where("suite = ?", "panda").Order("created_at DESC").Limit(50).Find(&pandaRuns).Error; err != nil {
 		log.Printf("[admin overview] query panda runs error: %v", err)
 	}
 	runs := make([]model.ProbeRun, 0, len(candyRuns)+len(pandaRuns))
@@ -1895,6 +1895,162 @@ func (h *AdminHandler) GetRunArtwork(c *gin.Context) {
 		"finishReason":     artifact.FinishReason,
 		"auditError":       artifact.AuditError,
 		"createdAt":        createdAt,
+	})
+}
+
+func (h *AdminHandler) deleteProbeRunsAndRecompute(ctx context.Context, targets []model.ProbeRun) (int, int, error) {
+	if len(targets) == 0 {
+		return 0, 0, nil
+	}
+	uids := make([]string, 0, len(targets))
+	seenUID := make(map[string]struct{}, len(targets))
+	affectedChSet := make(map[uint]struct{})
+	for _, r := range targets {
+		if r.RunUID != "" {
+			if _, ok := seenUID[r.RunUID]; !ok {
+				seenUID[r.RunUID] = struct{}{}
+				uids = append(uids, r.RunUID)
+			}
+		}
+		if r.ChannelID > 0 {
+			affectedChSet[r.ChannelID] = struct{}{}
+		}
+	}
+	if len(uids) == 0 {
+		return 0, 0, nil
+	}
+
+	const chunkSize = 500
+	if err := h.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for start := 0; start < len(uids); start += chunkSize {
+			end := start + chunkSize
+			if end > len(uids) {
+				end = len(uids)
+			}
+			batch := uids[start:end]
+			if err := tx.Where("run_uid IN ?", batch).Delete(&model.ProbeArtifact{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("run_uid IN ?", batch).Delete(&model.PandaArtwork{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("run_uid IN ?", batch).Delete(&model.ProbeRun{}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return 0, 0, err
+	}
+
+	if h.runner != nil {
+		for chID := range affectedChSet {
+			if err := h.runner.RecomputeChannelRollingState(ctx, chID); err != nil {
+				log.Printf("[admin delete runs] recompute rolling state channel=%d failed: %v", chID, err)
+			}
+		}
+	}
+	if h.aggregator != nil {
+		h.aggregator.InvalidateCache()
+	}
+	return len(uids), len(affectedChSet), nil
+}
+
+func (h *AdminHandler) DeleteProbeRun(c *gin.Context) {
+	uid := strings.TrimSpace(c.Param("uid"))
+	if uid == "" || len(uid) > 64 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid run uid"})
+		return
+	}
+	ctx := c.Request.Context()
+	var run model.ProbeRun
+	if err := h.db.WithContext(ctx).Select("id", "run_uid", "channel_id").Where("run_uid = ?", uid).First(&run).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "probe run not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load probe run"})
+		return
+	}
+	deleted, affected, err := h.deleteProbeRunsAndRecompute(ctx, []model.ProbeRun{run})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete probe run: " + err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"deleted":          deleted,
+		"affectedChannels": affected,
+	})
+}
+
+func (h *AdminHandler) BatchDeleteProbeRuns(c *gin.Context) {
+	var req struct {
+		RunUIDs   []string `json:"runUids"`
+		Suite     string   `json:"suite"`
+		Verdict   string   `json:"verdict"`
+		GroupID   int64    `json:"groupId"`
+		ChannelID uint     `json:"channelId"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid batch delete payload: " + err.Error()})
+		return
+	}
+
+	cleanUIDs := make([]string, 0, len(req.RunUIDs))
+	for _, u := range req.RunUIDs {
+		u = strings.TrimSpace(u)
+		if u != "" && len(u) <= 64 {
+			cleanUIDs = append(cleanUIDs, u)
+		}
+	}
+	suite := strings.TrimSpace(req.Suite)
+	verdict := strings.TrimSpace(req.Verdict)
+
+	if suite != "" && suite != "candy" && suite != "panda" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("unsupported suite %q", suite)})
+		return
+	}
+	if verdict != "" && verdict != "pass" && verdict != "warn" && verdict != "degraded" && verdict != "infra_error" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("unsupported verdict %q", verdict)})
+		return
+	}
+	if len(cleanUIDs) == 0 && suite == "" && verdict == "" && req.GroupID <= 0 && req.ChannelID == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "at least one runUid or filter criterion is required"})
+		return
+	}
+
+	ctx := c.Request.Context()
+	q := h.db.WithContext(ctx).Model(&model.ProbeRun{}).Select("id", "run_uid", "channel_id")
+	if len(cleanUIDs) > 0 {
+		q = q.Where("run_uid IN ?", cleanUIDs)
+	}
+	if suite != "" {
+		q = q.Where("suite = ?", suite)
+	}
+	if verdict != "" {
+		q = q.Where("verdict = ?", verdict)
+	}
+	if req.GroupID > 0 {
+		q = q.Where("sub2_group_id = ?", req.GroupID)
+	}
+	if req.ChannelID > 0 {
+		q = q.Where("channel_id = ?", req.ChannelID)
+	}
+
+	var targets []model.ProbeRun
+	if err := q.Find(&targets).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to query probe runs"})
+		return
+	}
+
+	deleted, affected, err := h.deleteProbeRunsAndRecompute(ctx, targets)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to batch delete probe runs: " + err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"deleted":          deleted,
+		"affectedChannels": affected,
 	})
 }
 

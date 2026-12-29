@@ -2733,3 +2733,43 @@ func TestPublicArtworks24hTimelineSampleIDsAndOnDemandFetch(t *testing.T) {
 	_, err = agg.GetPublicArtwork(context.Background(), "art-line", "run-art-5")
 	require.ErrorIs(t, err, ErrPublicArtworkNotFound)
 }
+
+func TestAggregatorRollupStaggeredCandyRoundMergesIntoOneDot(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	line := model.VirtualLine{HealthyWeightThreshold: 0.70, HealthyScoreThreshold: 85}
+	base := time.Date(2026, 12, 29, 8, 0, 0, 0, loc).UTC()
+
+	// Round 1 (120m interval, 4 staggered channels at 08:00, 08:30, 09:00, 09:30)
+	// with an interleaved manual probe at 08:45, followed by Round 2 at 10:00 & 10:30.
+	runs := []model.ProbeRun{
+		{RunUID: "r1-ch1", ChannelID: 1, Suite: "candy", CycleID: "p1-c-1", TriggerType: "scheduled", Verdict: "pass", TotalScore: 98, ReasoningTokens: 400, CreatedAt: base},
+		{RunUID: "r1-ch2", ChannelID: 2, Suite: "candy", CycleID: "p1-c-2", TriggerType: "scheduled", Verdict: "pass", TotalScore: 96, ReasoningTokens: 380, CreatedAt: base.Add(30 * time.Minute)},
+		{RunUID: "manual-1", ChannelID: 1, Suite: "candy", CycleID: "", TriggerType: "manual", Verdict: "pass", TotalScore: 100, ReasoningTokens: 420, CreatedAt: base.Add(45 * time.Minute)},
+		{RunUID: "r1-ch3", ChannelID: 3, Suite: "candy", CycleID: "p1-c-3", TriggerType: "scheduled", Verdict: "pass", TotalScore: 94, ReasoningTokens: 360, CreatedAt: base.Add(60 * time.Minute)},
+		{RunUID: "r1-ch4", ChannelID: 4, Suite: "candy", CycleID: "p1-c-4", TriggerType: "scheduled", Verdict: "degraded", TotalScore: 60, ReasoningTokens: 20, CreatedAt: base.Add(90 * time.Minute)},
+		// Round 2: ch1 cycles back -> starts a new round; 1 pass + 1 degraded => 50% < 70% => fail (yellow)
+		{RunUID: "r2-ch1", ChannelID: 1, Suite: "candy", CycleID: "p1-c-5", TriggerType: "scheduled", Verdict: "pass", TotalScore: 95, ReasoningTokens: 350, CreatedAt: base.Add(120 * time.Minute)},
+		{RunUID: "r2-ch2", ChannelID: 2, Suite: "candy", CycleID: "p1-c-6", TriggerType: "scheduled", Verdict: "degraded", TotalScore: 55, ReasoningTokens: 10, CreatedAt: base.Add(150 * time.Minute)},
+	}
+
+	tl, passCnt := rollupSuiteTimelineWithWindow(runs, loc, nil, line, 30, 120*time.Minute)
+	require.Len(t, tl, 3, "2 staggered rounds + 1 manual spot-check must produce 3 timeline dots")
+	assert.Equal(t, 2, passCnt)
+
+	// Dot 0: Round 1 (3/4 = 75% pass, avg score = 87.0 >= 85 -> pass)
+	assert.Equal(t, "08:00", tl[0].TimeLabel)
+	assert.Equal(t, "pass", tl[0].Status)
+	assert.Equal(t, 87.0, tl[0].Score)
+	assert.Contains(t, tl[0].Summary, "本轮错峰多节点汇总（08:00–09:30）")
+	assert.Contains(t, tl[0].Summary, "通过率 75%")
+	assert.NotContains(t, tl[0].Summary, "4 个", "must not leak exact upstream channel count")
+
+	// Dot 1: Interleaved manual run stays distinct
+	assert.Equal(t, "08:45", tl[1].TimeLabel)
+	assert.Equal(t, "pass", tl[1].Status)
+
+	// Dot 2: Round 2 (1/2 = 50% -> fail)
+	assert.Equal(t, "10:00", tl[2].TimeLabel)
+	assert.Equal(t, "fail", tl[2].Status)
+	assert.Contains(t, tl[2].Summary, "本轮错峰多节点汇总（10:00–10:30）")
+}

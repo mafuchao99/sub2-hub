@@ -73,6 +73,8 @@ func NewRouter(
 		admin.PUT("/svg-prompts/:id", adminHandler.UpdateSVGPrompt)
 		admin.DELETE("/svg-prompts/:id", adminHandler.DeleteSVGPrompt)
 		admin.GET("/runs/:uid/artwork", adminHandler.GetRunArtwork)
+		admin.DELETE("/runs/:uid", adminHandler.DeleteProbeRun)
+		admin.POST("/runs/batch-delete", adminHandler.BatchDeleteProbeRuns)
 		admin.POST("/embed-token", adminHandler.IssueEmbedToken)
 	}
 

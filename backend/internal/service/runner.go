@@ -1015,7 +1015,34 @@ func (r *ProbeRunner) loadVisionJudgeSettings(ctx context.Context) (probe.Vision
 // updateChannelRollingState serializes per-channel rolling state recomputation
 // and verifies live policy.TargetModel inside the commit transaction with conditional WHERE
 // so in-flight runs from a previous model can NEVER race past an admin model switch (P0-05, R1-H05).
+// RecomputeChannelRollingState refreshes (or resets to pending if no runs remain) a channel's rolling status
+// for its policy's current target model, e.g. after admin deletes historical probe runs.
+func (r *ProbeRunner) RecomputeChannelRollingState(ctx context.Context, channelID uint) error {
+	var ch model.ChannelConfig
+	if err := r.db.WithContext(ctx).Select("id", "source_id", "sub2_group_id").First(&ch, channelID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	var livePolicy model.Sub2GroupPolicy
+	if err := r.db.WithContext(ctx).
+		Select("target_model").
+		Where("source_id = ? AND sub2_group_id = ?", ch.SourceID, ch.Sub2GroupID).
+		First(&livePolicy).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	return r.updateChannelRollingStateInternal(ctx, channelID, livePolicy.TargetModel, true)
+}
+
 func (r *ProbeRunner) updateChannelRollingState(ctx context.Context, channelID uint, targetModel string) error {
+	return r.updateChannelRollingStateInternal(ctx, channelID, targetModel, false)
+}
+
+func (r *ProbeRunner) updateChannelRollingStateInternal(ctx context.Context, channelID uint, targetModel string, resetOnEmpty bool) error {
 	chMu := r.getChannelStateMutex(channelID)
 	chMu.Lock()
 	defer chMu.Unlock()
@@ -1045,7 +1072,26 @@ func (r *ProbeRunner) updateChannelRollingState(ctx context.Context, channelID u
 		return err
 	}
 	if len(recent) == 0 {
-		return nil
+		if !resetOnEmpty {
+			return nil
+		}
+		resetUpdates := map[string]any{
+			"last_status":          "pending",
+			"last_score":           0.0,
+			"last_meta_score":      0.0,
+			"last_logic_score":     0.0,
+			"last_panda_score":     0.0,
+			"avg_reasoning_tokens": 0,
+			"avg_ttft_ms":          0,
+			"model_match_rate":     0.0,
+			"red_flags_json":       "[]",
+			"last_probed_at":       nil,
+			"last_candy_probed_at": nil,
+			"last_panda_probed_at": nil,
+		}
+		return r.db.WithContext(ctx).Model(&model.ChannelConfig{}).
+			Where("id = ?", channelID).
+			Updates(resetUpdates).Error
 	}
 
 	// Count consecutive leading UPSTREAM infra errors (exclude local judge/render/concurrency-wait errors).
@@ -1138,16 +1184,25 @@ func (r *ProbeRunner) updateChannelRollingState(ctx context.Context, channelID u
 	}
 	if len(validRuns) > 0 {
 		updates["model_match_rate"] = roundFloat1(float64(matchCount) / float64(len(validRuns)) * 100)
+	} else if resetOnEmpty {
+		updates["model_match_rate"] = 0.0
 	}
 	if latestValidCandy != nil {
 		updates["last_logic_score"] = latestValidCandy.LogicScore
 		updates["last_candy_probed_at"] = latestValidCandy.CreatedAt
+	} else if resetOnEmpty {
+		updates["last_logic_score"] = 0.0
+		updates["last_candy_probed_at"] = nil
 	}
 	if latestValidPanda != nil {
 		updates["last_panda_score"] = latestValidPanda.PandaScore
+	} else if resetOnEmpty {
+		updates["last_panda_score"] = 0.0
 	}
 	if latestAnyPanda != nil {
 		updates["last_panda_probed_at"] = latestAnyPanda.CreatedAt
+	} else if resetOnEmpty {
+		updates["last_panda_probed_at"] = nil
 	}
 
 	// R1-H05 / R2-H02: Perform authoritative policy TargetModel check + channel UPDATE inside a single

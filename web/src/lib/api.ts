@@ -226,6 +226,31 @@ export const hubApi = {
     )
   },
 
+  deleteProbeRun(token: string, runUid: string) {
+    return requestJson<{ deleted: number; affectedChannels: number }>(
+      `/api/admin/runs/${encodeURIComponent(runUid)}`,
+      { method: 'DELETE' },
+      token
+    )
+  },
+
+  batchDeleteProbeRuns(
+    token: string,
+    payload: {
+      runUids?: string[]
+      suite?: 'candy' | 'panda'
+      verdict?: string
+      groupId?: number
+      channelId?: number
+    }
+  ) {
+    return requestJson<{ deleted: number; affectedChannels: number }>(
+      '/api/admin/runs/batch-delete',
+      { method: 'POST', body: JSON.stringify(payload) },
+      token
+    )
+  },
+
   upsertVirtualLine(token: string, payload: Record<string, unknown>) {
     return requestJson<{ ok: boolean; id: number }>(
       '/api/admin/virtual-lines',

@@ -7,10 +7,12 @@ import {
   Eye,
   FileWarning,
   Layers,
+  Loader2,
   Palette,
   RefreshCw,
   Server,
   Sparkles,
+  Trash2,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { ScorePill, StatusBadge } from '@/components/ui/status-badge'
@@ -80,6 +82,14 @@ interface AdminConsolePageProps {
     runUid: string,
     signal?: AbortSignal
   ) => Promise<RunArtworkDTO | null>
+  onDeleteProbeRun?: (runUid: string) => Promise<void>
+  onBatchDeleteProbeRuns?: (payload: {
+    runUids?: string[]
+    suite?: 'candy' | 'panda'
+    verdict?: string
+    groupId?: number
+    channelId?: number
+  }) => Promise<{ deleted: number; affectedChannels: number }>
   onSaveSource?: (payload: {
     id?: number
     name: string
@@ -159,6 +169,8 @@ export function AdminConsolePage({
   onReorderSvgPrompts,
   onResetDefaultSvgPrompts,
   onFetchRunArtwork,
+  onDeleteProbeRun,
+  onBatchDeleteProbeRuns,
   onSaveSource,
   onSyncSource,
   onSaveVisionJudge,
@@ -179,6 +191,14 @@ export function AdminConsolePage({
   const [suiteFilter, setSuiteFilter] = useState<'all' | 'candy' | 'panda'>(
     'all'
   )
+  const [selectedRunIds, setSelectedRunIds] = useState<string[]>([])
+  const [deletingRuns, setDeletingRuns] = useState(false)
+  const [confirmDeleteRunId, setConfirmDeleteRunId] = useState<string | null>(
+    null
+  )
+  const [confirmBatchAction, setConfirmBatchAction] = useState<
+    'selected' | 'infra_error' | null
+  >(null)
   const [syncing, setSyncing] = useState(false)
   const [syncToast, setSyncToast] = useState<string | null>(null)
   // P1-29: Explicitly track which source is being edited (or 'new' for adding another source).
@@ -244,6 +264,93 @@ export function AdminConsolePage({
       verdictFilter === 'all' ? true : r.verdict === verdictFilter
     return suiteMatch && verdictMatch
   })
+
+  useEffect(() => {
+    const validIds = new Set(probeRuns.map((r) => r.id))
+    setSelectedRunIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id))
+      return next.length === prev.length ? prev : next
+    })
+  }, [probeRuns])
+
+  const filteredRunIds = filteredRuns.map((r) => r.id)
+  const selectedFilteredCount = filteredRunIds.filter((id) =>
+    selectedRunIds.includes(id)
+  ).length
+  const allFilteredSelected =
+    filteredRunIds.length > 0 && selectedFilteredCount === filteredRunIds.length
+
+  const toggleRunSelected = (runId: string) => {
+    setSelectedRunIds((prev) =>
+      prev.includes(runId)
+        ? prev.filter((id) => id !== runId)
+        : [...prev, runId]
+    )
+  }
+
+  const toggleSelectAllFiltered = () => {
+    if (allFilteredSelected) {
+      const drop = new Set(filteredRunIds)
+      setSelectedRunIds((prev) => prev.filter((id) => !drop.has(id)))
+    } else {
+      setSelectedRunIds((prev) =>
+        Array.from(new Set([...prev, ...filteredRunIds]))
+      )
+    }
+  }
+
+  const handleDeleteSingleRun = async (runUid: string): Promise<boolean> => {
+    if (!onDeleteProbeRun) return false
+    setDeletingRuns(true)
+    try {
+      await onDeleteProbeRun(runUid)
+      setSelectedRunIds((prev) => prev.filter((id) => id !== runUid))
+      setConfirmDeleteRunId(null)
+      showToast('已删除该条探测记录并刷新时间线与渠道状态')
+      return true
+    } catch (err) {
+      showToast(
+        `删除失败：${err instanceof Error ? err.message : String(err)}`
+      )
+      return false
+    } finally {
+      setDeletingRuns(false)
+    }
+  }
+
+  const handleConfirmBatchDelete = async () => {
+    if (!onBatchDeleteProbeRuns || !confirmBatchAction) return
+    setDeletingRuns(true)
+    try {
+      let res: { deleted: number; affectedChannels: number }
+      if (confirmBatchAction === 'selected') {
+        const targetIds = filteredRunIds.filter((id) =>
+          selectedRunIds.includes(id)
+        )
+        res = await onBatchDeleteProbeRuns({ runUids: targetIds })
+        setSelectedRunIds((prev) =>
+          prev.filter((id) => !targetIds.includes(id))
+        )
+      } else {
+        res = await onBatchDeleteProbeRuns({
+          verdict: 'infra_error',
+          suite: suiteFilter === 'all' ? undefined : suiteFilter,
+        })
+      }
+      setConfirmBatchAction(null)
+      showToast(
+        res.deleted > 0
+          ? `已清理 ${res.deleted} 条探测记录，并重新计算 ${res.affectedChannels} 个渠道状态与时间线`
+          : '没有符合条件的记录需要清理'
+      )
+    } catch (err) {
+      showToast(
+        `批量删除失败：${err instanceof Error ? err.message : String(err)}`
+      )
+    } finally {
+      setDeletingRuns(false)
+    }
+  }
 
   const handleSyncFromSub2 = async (sourceId?: number) => {
     setSyncing(true)
@@ -511,7 +618,11 @@ export function AdminConsolePage({
                     <button
                       key={opt.v}
                       type='button'
-                      onClick={() => setSuiteFilter(opt.v)}
+                      onClick={() => {
+                        setSuiteFilter(opt.v)
+                        setConfirmBatchAction(null)
+                        setConfirmDeleteRunId(null)
+                      }}
                       className={cn(
                         'rounded-lg px-2.5 py-1 font-medium',
                         suiteFilter === opt.v
@@ -534,7 +645,11 @@ export function AdminConsolePage({
                     <button
                       key={opt.v}
                       type='button'
-                      onClick={() => setVerdictFilter(opt.v)}
+                      onClick={() => {
+                        setVerdictFilter(opt.v)
+                        setConfirmBatchAction(null)
+                        setConfirmDeleteRunId(null)
+                      }}
                       className={cn(
                         'rounded-lg px-2.5 py-1 font-medium',
                         verdictFilter === opt.v
@@ -549,10 +664,126 @@ export function AdminConsolePage({
               </div>
             </div>
 
+            {(onBatchDeleteProbeRuns || onDeleteProbeRun) && (
+              <div className='bg-muted-surface/40 flex flex-wrap items-center justify-between gap-2 border-b px-5 py-2.5 text-xs'>
+                <div className='flex flex-wrap items-center gap-2'>
+                  <span className='text-muted-copy'>
+                    当前筛选共{' '}
+                    <span className='text-foreground font-mono font-medium'>
+                      {filteredRuns.length}
+                    </span>{' '}
+                    条
+                    {selectedFilteredCount > 0
+                      ? ` · 已勾选 ${selectedFilteredCount} 条`
+                      : ''}
+                  </span>
+                  {selectedFilteredCount > 0 && onBatchDeleteProbeRuns && (
+                    confirmBatchAction === 'selected' ? (
+                      <div className='inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px]'>
+                        <span className='font-medium text-rose-700 dark:text-rose-300'>
+                          确认删除所选 {selectedFilteredCount} 条记录？
+                        </span>
+                        <button
+                          type='button'
+                          disabled={deletingRuns}
+                          onClick={() => void handleConfirmBatchDelete()}
+                          className='rounded bg-rose-600 px-2 py-0.5 font-medium text-white hover:bg-rose-500 disabled:opacity-50'
+                        >
+                          {deletingRuns ? '删除中...' : '确认删除'}
+                        </button>
+                        <button
+                          type='button'
+                          disabled={deletingRuns}
+                          onClick={() => setConfirmBatchAction(null)}
+                          className='text-muted-copy hover:text-foreground px-1'
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type='button'
+                        disabled={deletingRuns}
+                        onClick={() => setConfirmBatchAction('selected')}
+                        className='inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-500/20 disabled:opacity-50 dark:text-rose-300'
+                      >
+                        <Trash2 className='h-3 w-3' />
+                        删除所选 ({selectedFilteredCount})
+                      </button>
+                    )
+                  )}
+                </div>
+
+                {onBatchDeleteProbeRuns && (
+                  confirmBatchAction === 'infra_error' ? (
+                    <div className='inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-[11px]'>
+                      <span className='font-medium text-rose-700 dark:text-rose-300'>
+                        确认清理全部
+                        {suiteFilter === 'panda'
+                          ? ' SVG '
+                          : suiteFilter === 'candy'
+                            ? '糖果'
+                            : ''}
+                        异常（红色）记录？
+                      </span>
+                      <button
+                        type='button'
+                        disabled={deletingRuns}
+                        onClick={() => void handleConfirmBatchDelete()}
+                        className='rounded bg-rose-600 px-2 py-0.5 font-medium text-white hover:bg-rose-500 disabled:opacity-50'
+                      >
+                        {deletingRuns ? '清理中...' : '确认清理'}
+                      </button>
+                      <button
+                        type='button'
+                        disabled={deletingRuns}
+                        onClick={() => setConfirmBatchAction(null)}
+                        className='text-muted-copy hover:text-foreground px-1'
+                      >
+                        取消
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type='button'
+                      disabled={deletingRuns}
+                      onClick={() => setConfirmBatchAction('infra_error')}
+                      className='bg-card-surface text-muted-copy hover:border-rose-400/70 hover:bg-rose-50 hover:text-rose-700 dark:hover:bg-rose-500/15 dark:hover:text-rose-300 inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50'
+                      title='清理历史测试期间产生的全部红色异常（infra_error）记录，并重新计算时间线与渠道状态'
+                    >
+                      {deletingRuns ? (
+                        <Loader2 className='h-3 w-3 animate-spin' />
+                      ) : (
+                        <Trash2 className='h-3 w-3 text-rose-500' />
+                      )}
+                      清理全部
+                      {suiteFilter === 'panda'
+                        ? ' SVG '
+                        : suiteFilter === 'candy'
+                          ? '糖果'
+                          : ''}
+                      异常记录
+                    </button>
+                  )
+                )}
+              </div>
+            )}
+
             <div className='overflow-x-auto'>
               <table className='w-full text-left text-xs'>
                 <thead>
                   <tr className='text-muted-copy border-b text-[11px]'>
+                    {onBatchDeleteProbeRuns && (
+                      <th className='w-10 py-2.5 pl-4 pr-1 font-medium'>
+                        <input
+                          type='checkbox'
+                          aria-label='全选当前列表探测记录'
+                          checked={allFilteredSelected}
+                          onChange={toggleSelectAllFiltered}
+                          className='h-3.5 w-3.5 cursor-pointer rounded border-slate-300 accent-emerald-600'
+                        />
+                      </th>
+                    )}
                     <th className='px-4 py-2.5 font-medium'>时间</th>
                     <th className='px-4 py-2.5 font-medium'>探测套件</th>
                     <th className='px-4 py-2.5 font-medium'>上游渠道 / 分组</th>
@@ -561,14 +792,14 @@ export function AdminConsolePage({
                     <th className='px-4 py-2.5 font-medium'>总分</th>
                     <th className='px-4 py-2.5 font-medium'>思考 Tokens</th>
                     <th className='px-4 py-2.5 font-medium'>首包 / 首字</th>
-                    <th className='px-4 py-2.5 text-right font-medium'>快照</th>
+                    <th className='px-4 py-2.5 text-right font-medium'>操作</th>
                   </tr>
                 </thead>
                 <tbody className='divide-y'>
                   {filteredRuns.length === 0 ? (
                     <tr>
                       <td
-                        colSpan={9}
+                        colSpan={onBatchDeleteProbeRuns ? 10 : 9}
                         className='text-muted-copy px-4 py-10 text-center text-xs'
                       >
                         当前筛选条件下暂无探测记录。
@@ -577,6 +808,7 @@ export function AdminConsolePage({
                   ) : (
                     filteredRuns.map((run) => {
                       const isPanda = run.suite === 'panda'
+                      const isChecked = selectedRunIds.includes(run.id)
                       return (
                         <tr
                           key={run.id}
@@ -588,8 +820,25 @@ export function AdminConsolePage({
                               setSelectedRun(run)
                             }
                           }}
-                          className='group cursor-pointer transition-colors hover:bg-sky-50/60 focus-visible:bg-sky-50/80 focus-visible:outline-none dark:hover:bg-sky-500/[0.06]'
+                          className={cn(
+                            'group cursor-pointer transition-colors hover:bg-sky-50/60 focus-visible:bg-sky-50/80 focus-visible:outline-none dark:hover:bg-sky-500/[0.06]',
+                            isChecked && 'bg-rose-500/[0.04]'
+                          )}
                         >
+                          {onBatchDeleteProbeRuns && (
+                            <td
+                              className='py-3 pl-4 pr-1'
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <input
+                                type='checkbox'
+                                aria-label={`选择记录 ${run.id}`}
+                                checked={isChecked}
+                                onChange={() => toggleRunSelected(run.id)}
+                                className='h-3.5 w-3.5 cursor-pointer rounded border-slate-300 accent-emerald-600'
+                              />
+                            </td>
+                          )}
                           <td className='text-muted-copy px-4 py-3 whitespace-nowrap tabular-nums'>
                             {formatDateTime(run.createdAt)}
                           </td>
@@ -679,10 +928,57 @@ export function AdminConsolePage({
                               '0 ms'
                             )}
                           </td>
-                          <td className='px-4 py-3 text-right whitespace-nowrap'>
-                            <span className='inline-flex items-center gap-0.5 font-medium text-sky-600 transition-transform group-hover:translate-x-0.5 group-hover:text-sky-700 dark:text-sky-400 dark:group-hover:text-sky-300'>
-                              {isPanda ? '查看 SVG →' : '查看详情 →'}
-                            </span>
+                          <td
+                            className='px-4 py-3 text-right whitespace-nowrap'
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <div className='inline-flex items-center justify-end gap-2'>
+                              <button
+                                type='button'
+                                onClick={() => setSelectedRun(run)}
+                                className='inline-flex items-center gap-0.5 font-medium text-sky-600 transition-transform group-hover:translate-x-0.5 group-hover:text-sky-700 dark:text-sky-400 dark:group-hover:text-sky-300'
+                              >
+                                {isPanda ? '查看 SVG →' : '查看详情 →'}
+                              </button>
+                              {onDeleteProbeRun &&
+                                (confirmDeleteRunId === run.id ? (
+                                  <span className='inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 text-[10px]'>
+                                    <button
+                                      type='button'
+                                      disabled={deletingRuns}
+                                      onClick={() =>
+                                        void handleDeleteSingleRun(run.id)
+                                      }
+                                      className='font-semibold text-rose-600 hover:underline disabled:opacity-50 dark:text-rose-400'
+                                    >
+                                      删
+                                    </button>
+                                    <button
+                                      type='button'
+                                      disabled={deletingRuns}
+                                      onClick={() =>
+                                        setConfirmDeleteRunId(null)
+                                      }
+                                      className='text-muted-copy hover:text-foreground'
+                                    >
+                                      取消
+                                    </button>
+                                  </span>
+                                ) : (
+                                  <button
+                                    type='button'
+                                    disabled={deletingRuns}
+                                    onClick={() =>
+                                      setConfirmDeleteRunId(run.id)
+                                    }
+                                    title='删除该条探测记录'
+                                    aria-label={`删除探测记录 ${run.id}`}
+                                    className='text-muted-copy hover:bg-rose-500/10 hover:text-rose-600 rounded p-1 transition-colors dark:hover:text-rose-400'
+                                  >
+                                    <Trash2 className='h-3.5 w-3.5' />
+                                  </button>
+                                ))}
+                            </div>
                           </td>
                         </tr>
                       )
@@ -1018,6 +1314,16 @@ export function AdminConsolePage({
         run={selectedRun}
         onClose={() => setSelectedRun(null)}
         onFetchArtwork={onFetchRunArtwork}
+        onDeleteRun={
+          onDeleteProbeRun
+            ? async (runUid) => {
+                const ok = await handleDeleteSingleRun(runUid)
+                if (!ok) {
+                  throw new Error('delete failed')
+                }
+              }
+            : undefined
+        }
       />
 
       <ProbeConfigModal

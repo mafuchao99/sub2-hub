@@ -885,3 +885,125 @@ func TestPublicArtworkEndpointAndManualProbeSVGPromptValidation(t *testing.T) {
 	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/public/lines/%s/artworks/missing-uid", line.Slug), nil))
 	assert.Equal(t, http.StatusNotFound, w.Code)
 }
+
+func TestAdminDeleteAndBatchDeleteProbeRunsRecomputesState(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{
+		DatabaseDriver:        "sqlite",
+		DatabaseDSN:           ":memory:",
+		AdminToken:            "test-admin-token-123456",
+		EmbedSecret:           "test-embed-secret-123456",
+		EncryptionKey:         "test-encryption-key-32-bytes!!!!",
+		RequireEmbedToken:     false,
+		AllowedFrameAncestors: "'self'",
+		Location:              time.UTC,
+	}
+	gdb, err := db.Open(cfg)
+	require.NoError(t, err)
+	cipher := crypto.NewCipher(cfg.EncryptionKey)
+	reader := sub2.NewPGReader()
+	t.Cleanup(reader.Close)
+	syncSvc := service.NewSyncService(gdb, cipher, reader)
+	agg := service.NewAggregatorService(gdb, cfg.Location)
+	runner := service.NewProbeRunner(gdb, cipher, reader, probe.NewOpenAIClient(5*time.Second), nil, nil, 2)
+	runner.SetAggregator(agg)
+	pubH := NewPublicHandler(agg)
+	admH := NewAdminHandler(cfg, gdb, cipher, reader, syncSvc, runner, agg)
+	router := NewRouter(cfg, pubH, admH, nil)
+
+	src := model.Sub2Source{Name: "s-del", Enabled: true}
+	require.NoError(t, gdb.Create(&src).Error)
+	policy := model.Sub2GroupPolicy{
+		SourceID: src.ID, Sub2GroupID: 30, GroupName: "group-30", DisplayAlias: "Group 30", Platform: "openai",
+		Sub2Status: "active", TargetModel: "gpt-6.3-astra", APIMode: "responses", ReasoningEffort: "high",
+		MinReasoningTokens: 80, ScheduleMode: "interval", IntervalMinutes: 60, WindowStart: "09:00", WindowEnd: "23:00",
+		FixedTimesJSON: "[]", ExcludeKeywordsJSON: "[]", NewAPIChannelIDsJSON: "[]",
+		EnablePandaProbe: true, PandaIntervalMinutes: 60, OnlyAPIKey: true, OnlySchedulable: true, Enabled: true,
+	}
+	require.NoError(t, gdb.Create(&policy).Error)
+	now := time.Now().UTC()
+	ch := model.ChannelConfig{
+		SourceID: src.ID, Sub2GroupID: 30, Sub2AccountID: 3001, Name: "ch-30", AccountType: "apikey",
+		Sub2Status: "active", Sub2Schedulable: true, Weight: 10, ProbeEnabled: true, LastStatus: "offline",
+		LastScore: 0, LastProbedModel: "gpt-6.3-astra", LastProbedAt: &now, RedFlagsJSON: "[]",
+	}
+	require.NoError(t, gdb.Create(&ch).Error)
+
+	// Seed 1 good panda run + 2 red infra_error panda runs + 1 candy run.
+	require.NoError(t, gdb.Create(&model.ProbeRun{
+		RunUID: "del-pass-1", SourceID: src.ID, Sub2GroupID: 30, ChannelID: ch.ID, Sub2AccountID: 3001,
+		Suite: "panda", RequestedModel: "gpt-6.3-astra", Verdict: "pass", TotalScore: 95, MetaScore: 100, PandaScore: 95,
+		ReasoningTokens: 300, RedFlagsJSON: "[]", SnapshotJSON: "{}", CreatedAt: now.Add(-3 * time.Hour),
+	}).Error)
+	require.NoError(t, gdb.Create(&model.PandaArtwork{
+		RunUID: "del-pass-1", Sub2GroupID: 30, ChannelID: ch.ID, Model: "gpt-6.3-astra",
+		SceneTitle: "good", SceneSubtitle: "good", RequiredProps: "good", Passed: true, Score: 95,
+		SanitizedSVG: "<svg viewBox='0 0 800 500'/>", ChecksJSON: "[]", CreatedAt: now.Add(-3 * time.Hour),
+	}).Error)
+	for i := 1; i <= 2; i++ {
+		uid := fmt.Sprintf("del-err-%d", i)
+		require.NoError(t, gdb.Create(&model.ProbeRun{
+			RunUID: uid, SourceID: src.ID, Sub2GroupID: 30, ChannelID: ch.ID, Sub2AccountID: 3001,
+			Suite: "panda", RequestedModel: "gpt-6.3-astra", Verdict: "infra_error", TotalScore: 0,
+			RedFlagsJSON: "[]", SnapshotJSON: "{}", CreatedAt: now.Add(-time.Duration(i) * time.Hour),
+		}).Error)
+		require.NoError(t, gdb.Create(&model.ProbeArtifact{
+			RunUID: uid, ChannelID: ch.ID, Suite: "panda", Prompt: "p", RawOutput: "", AuditError: "timeout", CreatedAt: now,
+		}).Error)
+	}
+	require.NoError(t, gdb.Create(&model.ProbeRun{
+		RunUID: "del-candy-1", SourceID: src.ID, Sub2GroupID: 30, ChannelID: ch.ID, Sub2AccountID: 3001,
+		Suite: "candy", RequestedModel: "gpt-6.3-astra", Verdict: "infra_error", TotalScore: 0,
+		RedFlagsJSON: "[]", SnapshotJSON: "{}", CreatedAt: now.Add(-10 * time.Minute),
+	}).Error)
+
+	// 1. Empty batch delete rejected with 400
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/runs/batch-delete", bytes.NewBufferString(`{}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+
+	// 2. Batch delete only panda infra_error runs
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/admin/runs/batch-delete", bytes.NewBufferString(`{"suite":"panda","verdict":"infra_error"}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	assert.Contains(t, w.Body.String(), `"deleted":2`)
+
+	var artCnt int64
+	require.NoError(t, gdb.Model(&model.ProbeArtifact{}).Count(&artCnt).Error)
+	assert.Equal(t, int64(0), artCnt, "associated probe_artifacts must be deleted")
+
+	// 3. Single delete remaining candy infra_error -> channel rolling state recomputes to healthy (95)
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodDelete, "/api/admin/runs/del-candy-1", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var updatedCh model.ChannelConfig
+	require.NoError(t, gdb.First(&updatedCh, ch.ID).Error)
+	assert.Equal(t, "healthy", updatedCh.LastStatus)
+	assert.Equal(t, 95.0, updatedCh.LastScore)
+
+	// 4. Deleting the last remaining run resets channel cleanly to pending
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodDelete, "/api/admin/runs/del-pass-1", nil)
+	req.Header.Set("Authorization", "Bearer "+cfg.AdminToken)
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var resetCh model.ChannelConfig
+	require.NoError(t, gdb.First(&resetCh, ch.ID).Error)
+	assert.Equal(t, "pending", resetCh.LastStatus)
+	assert.Equal(t, 0.0, resetCh.LastScore)
+	assert.Nil(t, resetCh.LastProbedAt)
+
+	var artworkCnt int64
+	require.NoError(t, gdb.Model(&model.PandaArtwork{}).Count(&artworkCnt).Error)
+	assert.Equal(t, int64(0), artworkCnt, "associated panda_artworks must be deleted")
+}

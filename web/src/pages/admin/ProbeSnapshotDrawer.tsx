@@ -9,6 +9,7 @@ import {
   FileText,
   Loader2,
   Palette,
+  Trash2,
   X,
   XCircle,
 } from 'lucide-react'
@@ -25,6 +26,7 @@ interface ProbeSnapshotDrawerProps {
     runUid: string,
     signal?: AbortSignal
   ) => Promise<RunArtworkDTO | null>
+  onDeleteRun?: (runUid: string) => Promise<void>
 }
 
 const RED_FLAG_LABELS: Record<string, string> = {
@@ -48,6 +50,7 @@ export function ProbeSnapshotDrawer({
   run,
   onClose,
   onFetchArtwork,
+  onDeleteRun,
 }: ProbeSnapshotDrawerProps) {
   const [artwork, setArtwork] = useState<RunArtworkDTO | null>(null)
   const [artworkLoading, setArtworkLoading] = useState(false)
@@ -56,6 +59,8 @@ export function ProbeSnapshotDrawer({
   const [showRawOutput, setShowRawOutput] = useState(false)
   const [showPrompt, setShowPrompt] = useState(false)
   const [copiedRaw, setCopiedRaw] = useState(false)
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [deleting, setDeleting] = useState(false)
   const artworkCacheRef = useRef<Map<string, RunArtworkDTO>>(new Map())
 
   useEffect(() => {
@@ -64,6 +69,8 @@ export function ProbeSnapshotDrawer({
     setShowRawOutput(false)
     setShowPrompt(false)
     setCopiedRaw(false)
+    setConfirmDelete(false)
+    setDeleting(false)
     if (!run || run.suite !== 'panda' || !onFetchArtwork) {
       setArtwork(null)
       setArtworkLoading(false)
@@ -189,14 +196,59 @@ export function ProbeSnapshotDrawer({
               · {formatDateTime(run.createdAt)}
             </p>
           </div>
-          <button
-            type='button'
-            onClick={onClose}
-            className='text-muted-copy hover:bg-muted-surface rounded-lg p-1.5'
-            aria-label='关闭快照'
-          >
-            <X className='h-4 w-4' />
-          </button>
+          <div className='flex shrink-0 items-center gap-1.5'>
+            {onDeleteRun &&
+              (confirmDelete ? (
+                <div className='flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2 py-1 text-[11px]'>
+                  <button
+                    type='button'
+                    disabled={deleting}
+                    onClick={async () => {
+                      setDeleting(true)
+                      try {
+                        await onDeleteRun(run.id)
+                        onClose()
+                      } catch {
+                        // parent toast reports the error; keep drawer open
+                      } finally {
+                        setDeleting(false)
+                        setConfirmDelete(false)
+                      }
+                    }}
+                    className='font-semibold text-rose-600 hover:underline disabled:opacity-50 dark:text-rose-400'
+                  >
+                    {deleting ? '删除中...' : '确认删除'}
+                  </button>
+                  <span className='text-muted-copy'>/</span>
+                  <button
+                    type='button'
+                    disabled={deleting}
+                    onClick={() => setConfirmDelete(false)}
+                    className='text-muted-copy hover:text-foreground'
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type='button'
+                  onClick={() => setConfirmDelete(true)}
+                  className='text-muted-copy hover:bg-rose-500/10 hover:text-rose-600 inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors dark:hover:text-rose-400'
+                  title='删除此条探测记录（同时移除时间线与样本室展示）'
+                >
+                  <Trash2 className='h-3.5 w-3.5' />
+                  删除
+                </button>
+              ))}
+            <button
+              type='button'
+              onClick={onClose}
+              className='text-muted-copy hover:bg-muted-surface rounded-lg p-1.5'
+              aria-label='关闭快照'
+            >
+              <X className='h-4 w-4' />
+            </button>
+          </div>
         </div>
 
         <div className='flex-1 space-y-5 overflow-y-auto px-5 py-5'>

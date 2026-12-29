@@ -1526,6 +1526,53 @@ export function App() {
             }
           }}
           onFetchRunArtwork={handleFetchRunArtwork}
+          onDeleteProbeRun={async (runUid) => {
+            if (isLiveBackend && adminToken) {
+              const epoch = adminSessionEpochRef.current
+              await hubApi.deleteProbeRun(adminToken, runUid)
+              if (epoch !== adminSessionEpochRef.current) return
+              await loadLiveAdmin(adminToken)
+              if (epoch !== adminSessionEpochRef.current) return
+              void loadLivePublic(adminToken)
+              return
+            }
+            setProbeRuns((prev) => prev.filter((r) => r.id !== runUid))
+          }}
+          onBatchDeleteProbeRuns={async (payload) => {
+            if (isLiveBackend && adminToken) {
+              const epoch = adminSessionEpochRef.current
+              const res = await hubApi.batchDeleteProbeRuns(adminToken, payload)
+              if (epoch !== adminSessionEpochRef.current) return res
+              await loadLiveAdmin(adminToken)
+              if (epoch !== adminSessionEpochRef.current) return res
+              void loadLivePublic(adminToken)
+              return res
+            }
+            const uidSet = new Set(payload.runUids ?? [])
+            let removed = 0
+            setProbeRuns((prev) => {
+              const kept = prev.filter((r) => {
+                const matchUid = uidSet.size === 0 || uidSet.has(r.id)
+                const matchSuite = !payload.suite || r.suite === payload.suite
+                const matchVerdict =
+                  !payload.verdict || r.verdict === payload.verdict
+                const matchGroup =
+                  !payload.groupId || r.sub2GroupId === payload.groupId
+                const matchChannel =
+                  !payload.channelId || r.channelId === payload.channelId
+                const shouldDel =
+                  matchUid &&
+                  matchSuite &&
+                  matchVerdict &&
+                  matchGroup &&
+                  matchChannel
+                if (shouldDel) removed++
+                return !shouldDel
+              })
+              return kept
+            })
+            return { deleted: removed, affectedChannels: 0 }
+          }}
           onSaveSource={async (payload) => {
             const epoch = adminSessionEpochRef.current
             const saved = await hubApi.upsertSource(adminToken, payload)

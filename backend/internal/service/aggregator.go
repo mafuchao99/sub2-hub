@@ -525,7 +525,7 @@ func (a *AggregatorService) buildGroupModelSummary(
 		Select("id", "run_uid", "channel_id", "suite", "cycle_id", "trigger_type", "verdict", "total_score", "reasoning_tokens", "red_flags_json", "created_at").
 		Where("channel_id IN ? AND suite = ? AND requested_model = ?", poolIDs, "candy", policy.TargetModel).
 		Order("created_at DESC").
-		Limit(240).
+		Limit(360).
 		Find(&candyRuns).Error; err != nil {
 		return PublicModelSummaryDTO{}, err
 	}
@@ -644,8 +644,19 @@ func (a *AggregatorService) buildGroupModelSummary(
 		}
 	}
 
-	candyTimeline, candyPass := rollupSuiteTimeline(candyRuns, a.location, nil, line, 30)
-	pandaTimeline, pandaPass := rollupSuiteTimeline(pandaRuns, a.location, sampleIDSet, line, 30)
+	var candyRoundWindow time.Duration
+	if NormalizeCandyPacingMode(policy.CandyPacingMode) == "stagger" &&
+		(policy.ScheduleMode == "interval" || policy.ScheduleMode == "window") {
+		_, estCycleMin, _ := CandyScheduleStats(policy, len(pool))
+		if estCycleMin < 5 {
+			estCycleMin = 5
+		}
+		// Include a small 2m execution/jitter grace; distinct-channel check still starts a new round immediately when any channel cycles back.
+		candyRoundWindow = time.Duration(estCycleMin)*time.Minute + 2*time.Minute
+	}
+
+	candyTimeline, candyPass := rollupSuiteTimelineWithWindow(candyRuns, a.location, nil, line, 30, candyRoundWindow)
+	pandaTimeline, pandaPass := rollupSuiteTimelineWithWindow(pandaRuns, a.location, sampleIDSet, line, 30, 0)
 
 	merged := make([]model.ProbeRun, 0, len(candyRuns)+len(pandaRuns))
 	merged = append(merged, candyRuns...)
@@ -665,7 +676,7 @@ func (a *AggregatorService) buildGroupModelSummary(
 			reasoningOKCount++
 		}
 	}
-	trend := rollupTrendPoints(merged, a.location, 24)
+	trend := rollupTrendPointsWithWindow(merged, a.location, 24, candyRoundWindow)
 
 	recentAvg := score
 	if len(trend) > 0 {
@@ -1095,61 +1106,130 @@ func resolveLineStatus(healthyRatio, score, weightThreshold, scoreThreshold floa
 const publicRollupWindow = 3 * time.Minute
 
 type runCluster struct {
-	start       time.Time
-	cycleID     string
-	triggerType string
-	items       []model.ProbeRun
+	start         time.Time
+	end           time.Time
+	suite         string
+	cycleID       string
+	cycleIDs      map[string]bool
+	channelIDs    map[uint]bool
+	triggerType   string
+	staggerMerged bool
+	items         []model.ProbeRun
 }
 
 // clusterProbeRuns groups runs by exact CycleID (even when interleaved by manual spot-checks, R1-H03),
 // keeps manual runs isolated, and falls back to the 3-minute window for legacy CycleID=="" rows.
 func clusterProbeRuns(runs []model.ProbeRun) []runCluster {
+	return clusterProbeRunsWithWindow(runs, 0)
+}
+
+// clusterProbeRunsWithWindow extends clusterProbeRuns so that when candyRoundWindow > 0 (stagger mode),
+// scheduled candy runs from distinct upstream channels within one scheduling round merge into a single
+// cluster, while keeping manual spot-checks isolated.
+func clusterProbeRunsWithWindow(runs []model.ProbeRun, candyRoundWindow time.Duration) []runCluster {
 	clusters := make([]runCluster, 0, len(runs))
 	byCycleIdx := make(map[string]int)
+	activeCandyRoundIdx := -1
+
+	newCluster := func(r model.ProbeRun) runCluster {
+		cl := runCluster{
+			start:       r.CreatedAt,
+			end:         r.CreatedAt,
+			suite:       r.Suite,
+			cycleID:     r.CycleID,
+			triggerType: r.TriggerType,
+			items:       []model.ProbeRun{r},
+		}
+		if r.CycleID != "" {
+			cl.cycleIDs = map[string]bool{r.CycleID: true}
+		}
+		if r.ChannelID > 0 {
+			cl.channelIDs = map[uint]bool{r.ChannelID: true}
+		}
+		return cl
+	}
+
+	appendToCluster := func(idx int, r model.ProbeRun, staggerMerge bool) {
+		cl := &clusters[idx]
+		cl.items = append(cl.items, r)
+		if r.CreatedAt.After(cl.end) {
+			cl.end = r.CreatedAt
+		}
+		if staggerMerge {
+			cl.staggerMerged = true
+		}
+		if r.CycleID != "" {
+			if cl.cycleIDs == nil {
+				cl.cycleIDs = make(map[string]bool)
+			}
+			cl.cycleIDs[r.CycleID] = true
+			byCycleIdx[r.CycleID] = idx
+		}
+		if r.ChannelID > 0 {
+			if cl.channelIDs == nil {
+				cl.channelIDs = make(map[uint]bool)
+			}
+			cl.channelIDs[r.ChannelID] = true
+		}
+	}
 
 	for _, r := range runs {
 		if r.TriggerType == "manual" {
-			clusters = append(clusters, runCluster{
-				start:       r.CreatedAt,
-				cycleID:     r.CycleID,
-				triggerType: r.TriggerType,
-				items:       []model.ProbeRun{r},
-			})
+			clusters = append(clusters, newCluster(r))
 			continue
 		}
+
+		// In stagger mode, merge scheduled candy runs from distinct channels within one full interval round.
+		if candyRoundWindow > 0 && r.Suite == "candy" {
+			if r.CycleID != "" {
+				if idx, ok := byCycleIdx[r.CycleID]; ok {
+					appendToCluster(idx, r, clusters[idx].staggerMerged)
+					continue
+				}
+			}
+			if activeCandyRoundIdx >= 0 {
+				cl := &clusters[activeCandyRoundIdx]
+				sameRoundWindow := r.CreatedAt.Sub(cl.start) < candyRoundWindow
+				distinctChannel := r.ChannelID == 0 || !cl.channelIDs[r.ChannelID]
+				if sameRoundWindow && distinctChannel {
+					appendToCluster(activeCandyRoundIdx, r, true)
+					continue
+				}
+			}
+			idx := len(clusters)
+			clusters = append(clusters, newCluster(r))
+			activeCandyRoundIdx = idx
+			if r.CycleID != "" {
+				byCycleIdx[r.CycleID] = idx
+			}
+			continue
+		}
+
 		if r.CycleID != "" {
 			if idx, ok := byCycleIdx[r.CycleID]; ok {
-				clusters[idx].items = append(clusters[idx].items, r)
+				appendToCluster(idx, r, false)
 				continue
 			}
-			byCycleIdx[r.CycleID] = len(clusters)
-			clusters = append(clusters, runCluster{
-				start:       r.CreatedAt,
-				cycleID:     r.CycleID,
-				triggerType: r.TriggerType,
-				items:       []model.ProbeRun{r},
-			})
+			idx := len(clusters)
+			clusters = append(clusters, newCluster(r))
+			byCycleIdx[r.CycleID] = idx
 			continue
 		}
 		// Legacy historical run without CycleID: merge into last non-manual legacy cluster within 3m.
 		mergedLegacy := false
 		for i := len(clusters) - 1; i >= 0; i-- {
 			cl := &clusters[i]
-			if cl.triggerType == "manual" || cl.cycleID != "" {
+			if cl.triggerType == "manual" || cl.cycleID != "" || cl.suite != r.Suite {
 				continue
 			}
 			if r.CreatedAt.Sub(cl.start) <= publicRollupWindow {
-				cl.items = append(cl.items, r)
+				appendToCluster(i, r, false)
 				mergedLegacy = true
 			}
 			break
 		}
 		if !mergedLegacy {
-			clusters = append(clusters, runCluster{
-				start:       r.CreatedAt,
-				triggerType: r.TriggerType,
-				items:       []model.ProbeRun{r},
-			})
+			clusters = append(clusters, newCluster(r))
 		}
 	}
 	sort.SliceStable(clusters, func(i, j int) bool {
@@ -1167,11 +1247,22 @@ func rollupSuiteTimeline(
 	line model.VirtualLine,
 	maxPoints int,
 ) ([]PublicSuiteCheckDTO, int) {
+	return rollupSuiteTimelineWithWindow(runs, loc, sampleIDSet, line, maxPoints, 0)
+}
+
+func rollupSuiteTimelineWithWindow(
+	runs []model.ProbeRun,
+	loc *time.Location,
+	sampleIDSet map[string]struct{},
+	line model.VirtualLine,
+	maxPoints int,
+	candyRoundWindow time.Duration,
+) ([]PublicSuiteCheckDTO, int) {
 	if len(runs) == 0 {
 		return []PublicSuiteCheckDTO{}, 0
 	}
 
-	clusters := clusterProbeRuns(runs)
+	clusters := clusterProbeRunsWithWindow(runs, candyRoundWindow)
 
 	if maxPoints > 0 && len(clusters) > maxPoints {
 		clusters = clusters[len(clusters)-maxPoints:]
@@ -1215,7 +1306,7 @@ func rollupSuiteTimeline(
 			continue
 		}
 
-		// Multi-run burst inside the same batch window -> aggregate cleanly into 1 dot.
+		// Multi-run batch or staggered round -> aggregate cleanly into 1 dot.
 		var (
 			validCnt     int
 			passedCnt    int
@@ -1259,18 +1350,33 @@ func rollupSuiteTimeline(
 		}
 
 		// P0-06: Strictly desensitized public rollup copy — NEVER expose exact upstream channel counts.
+		tLocal := cl.start.In(loc)
+		endLocal := cl.end.In(loc)
+		isStaggerRound := cl.staggerMerged && cl.end.Sub(cl.start) > publicRollupWindow
 		var summary string
-		if validCnt == 0 {
-			summary = "同批次并发抽检遭遇临时网络波动（不计入降智）"
-		} else if infraCnt > 0 {
-			summary = fmt.Sprintf("同批次多节点并发汇总 · 有效通过率 %.0f%% · 均分 %.1f（含部分网络波动）",
-				float64(passedCnt)/float64(validCnt)*100, avgScore)
+		if isStaggerRound {
+			spanLabel := fmt.Sprintf("%s–%s", tLocal.Format("15:04"), endLocal.Format("15:04"))
+			if validCnt == 0 {
+				summary = fmt.Sprintf("本轮错峰抽检（%s）遭遇临时网络波动（不计入降智）", spanLabel)
+			} else if infraCnt > 0 {
+				summary = fmt.Sprintf("本轮错峰多节点汇总（%s）· 有效通过率 %.0f%% · 均分 %.1f（含部分网络波动）",
+					spanLabel, float64(passedCnt)/float64(validCnt)*100, avgScore)
+			} else {
+				summary = fmt.Sprintf("本轮错峰多节点汇总（%s）· 通过率 %.0f%% · 均分 %.1f · 平均思考 %d tok",
+					spanLabel, float64(passedCnt)/float64(validCnt)*100, avgScore, avgReason)
+			}
 		} else {
-			summary = fmt.Sprintf("同批次多节点并发汇总 · 通过率 %.0f%% · 均分 %.1f · 平均思考 %d tok",
-				float64(passedCnt)/float64(validCnt)*100, avgScore, avgReason)
+			if validCnt == 0 {
+				summary = "同批次并发抽检遭遇临时网络波动（不计入降智）"
+			} else if infraCnt > 0 {
+				summary = fmt.Sprintf("同批次多节点并发汇总 · 有效通过率 %.0f%% · 均分 %.1f（含部分网络波动）",
+					float64(passedCnt)/float64(validCnt)*100, avgScore)
+			} else {
+				summary = fmt.Sprintf("同批次多节点并发汇总 · 通过率 %.0f%% · 均分 %.1f · 平均思考 %d tok",
+					float64(passedCnt)/float64(validCnt)*100, avgScore, avgReason)
+			}
 		}
 
-		tLocal := cl.start.In(loc)
 		out = append(out, PublicSuiteCheckDTO{
 			ID:              latest.RunUID,
 			TimeLabel:       tLocal.Format("15:04"),
@@ -1286,6 +1392,10 @@ func rollupSuiteTimeline(
 }
 
 func rollupTrendPoints(merged []model.ProbeRun, loc *time.Location, maxPoints int) []PublicQualityTrendPoint {
+	return rollupTrendPointsWithWindow(merged, loc, maxPoints, 0)
+}
+
+func rollupTrendPointsWithWindow(merged []model.ProbeRun, loc *time.Location, maxPoints int, candyRoundWindow time.Duration) []PublicQualityTrendPoint {
 	valid := make([]model.ProbeRun, 0, len(merged))
 	for _, r := range merged {
 		if r.Verdict == "infra_error" {
@@ -1296,8 +1406,8 @@ func rollupTrendPoints(merged []model.ProbeRun, loc *time.Location, maxPoints in
 	if len(valid) == 0 {
 		return []PublicQualityTrendPoint{}
 	}
-	// R1-H03: Reuse the exact same CycleID-aware clustering for trend points as for timelines.
-	clusters := clusterProbeRuns(valid)
+	// R1-H03: Reuse the exact same CycleID & stagger-round clustering for trend points as for timelines.
+	clusters := clusterProbeRunsWithWindow(valid, candyRoundWindow)
 	if maxPoints > 0 && len(clusters) > maxPoints {
 		clusters = clusters[len(clusters)-maxPoints:]
 	}
